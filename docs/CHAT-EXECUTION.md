@@ -40,3 +40,11 @@ These limits deliberately match a bounded host service, rather than the unrestri
 Tests cover preparation/query/statistics/drawing through HTTP and the FIPS RPC adapter, reuse without new source reads, browser-worker bypass, per-session isolation, disabled tools, invalid snapshots/replies, unsupported hosts, offline mode, cancellation, and server grid limits. The FIPS test exercises the existing RPC routing adapter in-process; it is not a new live mesh performance test.
 
 The loopback browser fixture verifies that the checkbox actually connects and changes the displayed execution side. Production activation must wait for active map preparations; do not restart a running world build just to activate the checkbox.
+
+Live HTTP acceptance on 16 November 2026 used the published Lower Rhine West
+archive: a bounded Rotterdam workspace returned 3,266 buildings and the same
+count on a follow-up query. Workspace preparation took about 0.9 seconds **after
+the archive was opened**; this excludes cold archive verification and is not a
+whole-connection latency claim. The browser connected with the checkbox, restored
+its choice after reload, and kept the message box reachable in a 1280×720 window.
+No model inference was invoked during this acceptance check.
