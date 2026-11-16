@@ -1,3 +1,4 @@
+import { ChatServer, CHAT_IMPLEMENTATION } from "../../chat/src/server";
 import { OperationError, type OperationRef } from "./registry";
 import type { AtlasEngine } from "./index";
 export interface Invocation extends OperationRef {
@@ -8,7 +9,12 @@ export interface Invocation extends OperationRef {
 export class OperationHost {
   private pending = 0;
   private tail: Promise<unknown> = Promise.resolve();
-  constructor(readonly engine: AtlasEngine) {}
+  constructor(readonly engine: AtlasEngine) {
+    if (engine.registry.describe("chat_tools")) return;
+    const chat = new ChatServer(engine);
+    engine.registry.register(chat.plugin(), CHAT_IMPLEMENTATION);
+    engine.cleanups.add(() => chat.destroy());
+  }
   catalog() {
     return {
       ...this.engine.capabilities,

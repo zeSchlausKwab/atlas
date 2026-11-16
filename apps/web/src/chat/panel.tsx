@@ -1,3 +1,4 @@
+import type { RemoteOperations } from "../../../../packages/operations/src/index";
 import type { BrowserAcquisition } from "../acquisition-client";
 import { RecipePanel } from "./recipe-panel";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
@@ -145,7 +146,11 @@ function ToolCall({
       {result !== undefined && a?.progress && <p>{a.progress}</p>}
       {r?.execution && (
         <p className="chat-evidence">
-          This device · {bytes(r.execution.sourceBytes ?? 0)} source reads
+          {r.execution.side === "server" ? "Server" : "This device"} ·{" "}
+          {bytes(r.execution.sourceBytes ?? 0)} source reads
+          {r.execution.responseBytes > 0 && (
+            <> · {bytes(r.execution.responseBytes)} returned</>
+          )}
         </p>
       )}
       {r?.count !== undefined && <p>{r.count.toLocaleString()} results</p>}
@@ -200,8 +205,17 @@ export function mountChat(
   offline: () => boolean,
   onTransfer?: (event: ReadEvent) => void,
   acquisition?: BrowserAcquisition,
+  remotes?: Array<RemoteOperations | undefined>,
 ) {
-  const tools = new ChatTools(map, readers, enabled, offline, onTransfer, acquisition),
+  const tools = new ChatTools(
+      map,
+      readers,
+      enabled,
+      offline,
+      onTransfer,
+      acquisition,
+      remotes,
+    ),
     agent = new AtlasAgentSession(tools);
   let dead = false;
   const root = createRoot(element);
@@ -223,6 +237,60 @@ export function mountChat(
       ),
       [picking, setPicking] = useState(false);
     const [problem, setProblem] = useState("");
+    const [serverMode, setServerMode] = useState(() => {
+      try {
+        return (
+          tools.data.servers.some(Boolean) &&
+          localStorage.getItem("atlas.chat.serverTools") === "true"
+        );
+      } catch {
+        return false;
+      }
+    });
+    const [executionReady, setExecutionReady] = useState(!serverMode);
+    const [serverIndex, setServerIndex] = useState(tools.data.serverIndex);
+    const [changingMode, setChangingMode] = useState(false);
+    const modeAbort = useRef<AbortController | null>(null);
+    const changeMode = async (checked: boolean, index = serverIndex) => {
+      modeAbort.current?.abort();
+      const controller = new AbortController();
+      modeAbort.current = controller;
+      setChangingMode(true);
+      setServerMode(checked);
+      setExecutionReady(false);
+      setProblem("");
+      try {
+        await tools.configure(
+          checked ? "server" : "device",
+          index,
+          controller.signal,
+        );
+        setServerMode(checked);
+        setServerIndex(index);
+        setExecutionReady(true);
+        try {
+          localStorage.setItem("atlas.chat.serverTools", String(checked));
+        } catch {
+          /* Storage is optional. */
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) setProblem(String(error));
+      } finally {
+        if (!controller.signal.aborted) setChangingMode(false);
+      }
+    };
+    useEffect(() => {
+      try {
+        if (
+          localStorage.getItem("atlas.chat.serverTools") === "true" &&
+          tools.data.servers.some(Boolean)
+        )
+          void changeMode(true);
+      } catch {
+        /* Storage is optional. */
+      }
+      return () => modeAbort.current?.abort();
+    }, []);
     const [inspecting, setInspecting] = useState(false);
     const [dataBytes, setDataBytes] = useState(0);
     const byteBaseline = useRef(tools.sourceBytes);
@@ -255,9 +323,10 @@ export function mountChat(
       messages: state.messages,
       convertMessage: convert,
       isRunning: state.running,
-      isDisabled: !available || recipeRunning,
+      isDisabled:
+        !available || recipeRunning || changingMode || !executionReady,
       onNew: async (message) => {
-        if (recipeRunning) return;
+        if (recipeRunning || changingMode || !executionReady) return;
         const text = message.content
           .filter((p) => p.type === "text")
           .map((p) => p.text)
@@ -417,7 +486,9 @@ export function mountChat(
         <div className="chat-heading">
           <h2>Ask the map.</h2>
           <div className="chat-status">
-            <span className="chat-device">● Tools on this device</span>
+            <span className="chat-device">
+              ● Tools on {serverMode ? "server" : "this device"}
+            </span>
             <span>{status}</span>
           </div>
         </div>
@@ -431,7 +502,7 @@ export function mountChat(
           <div className="chat-row">
             <strong>Optional rectangle</strong>
             <button
-              disabled={state.running || recipeRunning}
+              disabled={state.running || recipeRunning || changingMode}
               onClick={() => {
                 tools.selectedBounds = undefined;
                 setScope(
@@ -450,11 +521,14 @@ export function mountChat(
             {picking ? "Click two corners on the map…" : scope}
           </p>
           <div className="chat-row">
-            <button disabled={state.running || recipeRunning} onClick={pick}>
+            <button
+              disabled={state.running || recipeRunning || changingMode}
+              onClick={pick}
+            >
               Draw rectangle
             </button>
             <button
-              disabled={state.running || recipeRunning}
+              disabled={state.running || recipeRunning || changingMode}
               onClick={() => select(map.viewBounds())}
             >
               Pin visible area
@@ -467,7 +541,7 @@ export function mountChat(
           ) && (
             <button
               className="chat-example-area"
-              disabled={state.running || recipeRunning}
+              disabled={state.running || recipeRunning || changingMode}
               onClick={testArea}
             >
               Use Vienna test area ↗
@@ -480,7 +554,7 @@ export function mountChat(
               <div className="chat-welcome">
                 <p className="eyebrow">TRY A QUESTION</p>
                 <button
-                  disabled={!available}
+                  disabled={!available || changingMode || !executionReady}
                   onClick={() =>
                     void agent.send(
                       "Find all mapped park benches inside Stadtpark in Vienna, excluding Stadtpark-Kinderpark, regardless of my current view. Resolve its mapped park boundary first; ask me if the place is ambiguous. Show the park and benches and report coverage.",
@@ -490,7 +564,7 @@ export function mountChat(
                   Benches in Stadtpark, from anywhere <span>↗</span>
                 </button>
                 <button
-                  disabled={!available}
+                  disabled={!available || changingMode || !executionReady}
                   onClick={() =>
                     void agent.send(
                       "In the analysis area, count buildings with known or estimated height at least 20 metres. Report unknown heights separately and highlight the tall buildings. Use the same cached workspace for the analysis.",
@@ -500,7 +574,7 @@ export function mountChat(
                   Count & highlight tall buildings <span>↗</span>
                 </button>
                 <button
-                  disabled={!available}
+                  disabled={!available || changingMode || !executionReady}
                   onClick={() =>
                     void agent.send(
                       "Find Handelskai 300 and Kaiserstraße in Vienna. Show the address candidates and draw a walking route between them if both are unambiguous.",
@@ -510,7 +584,7 @@ export function mountChat(
                   Walk across the two maps <span>↗</span>
                 </button>
                 <button
-                  disabled={!available}
+                  disabled={!available || changingMode || !executionReady}
                   onClick={() =>
                     void agent.send(
                       "Color the buildings in the analysis area by height: under 10 m, 10–20 m, 20–30 m, and 30 m or more; unknown heights in gray. Add a legend with counts and units. Label only the five tallest buildings with their heights and distinguish estimates. Reuse the cached workspace.",
@@ -520,7 +594,7 @@ export function mountChat(
                   Paint the skyline <span>↗</span>
                 </button>
                 <button
-                  disabled={!available}
+                  disabled={!available || changingMode || !executionReady}
                   onClick={() =>
                     void agent.send(
                       "In this analysis area, prepare water and buildings with geometry. Make a 100-metre water buffer, union it, and select buildings that intersect it. Show the water and selected buildings with a legend. Report retained counts and clarify this is proximity, not flood risk.",
@@ -530,7 +604,7 @@ export function mountChat(
                   Buildings near water <span>↗</span>
                 </button>
                 <button
-                  disabled={!available}
+                  disabled={!available || changingMode || !executionReady}
                   onClick={() =>
                     void agent.send(
                       "Measure the retained road and railway features in this analysis area after clipping them to its bounds. Compare their length distributions in linked histograms in metres. Explain that OSM ways and parallel tracks are separate features, not necessarily whole named streets or rail lines.",
@@ -540,7 +614,7 @@ export function mountChat(
                   Roads & rails, measured <span>↗</span>
                 </button>
                 <button
-                  disabled={!available}
+                  disabled={!available || changingMode || !executionReady}
                   onClick={() =>
                     void agent.send(
                       "What kinds of map data can you use here, and which operations can run from cached data on this device?",
@@ -557,7 +631,7 @@ export function mountChat(
             <InsightsPanel insights={tools.insights} />
             <RecipePanel
               recipes={tools.recipes}
-              disabled={state.running || recipeRunning}
+              disabled={state.running || recipeRunning || changingMode}
             />
             {state.running && (
               <p className="chat-working" role="status">
@@ -575,6 +649,60 @@ export function mountChat(
               {state.error || problem}
             </p>
           )}
+          <div className="chat-execution">
+            <label>
+              <input
+                type="checkbox"
+                checked={serverMode}
+                disabled={
+                  state.running ||
+                  recipeRunning ||
+                  changingMode ||
+                  !tools.data.servers.some(Boolean)
+                }
+                onChange={(e) => void changeMode(e.currentTarget.checked)}
+                aria-describedby="chat-execution-help"
+              />
+              Run tools on server
+            </label>
+            {serverMode && readers.length > 1 && (
+              <label className="chat-server-map">
+                Server map
+                <select
+                  value={serverIndex}
+                  disabled={state.running || recipeRunning || changingMode}
+                  onChange={(e) =>
+                    void changeMode(true, Number(e.currentTarget.value))
+                  }
+                >
+                  {readers.map(
+                    (reader, index) =>
+                      tools.data.servers[index] && (
+                        <option key={index} value={index}>
+                          {reader.index.manifest.name}
+                        </option>
+                      ),
+                  )}
+                </select>
+              </label>
+            )}
+            <small id="chat-execution-help" role="status">
+              {changingMode
+                ? "Connecting to server tools…"
+                : !executionReady
+                  ? "Server tools are unavailable. Retry or uncheck to use this device."
+                  : !tools.data.servers.some(Boolean)
+                    ? "Open a hosted map to use server tools."
+                    : serverMode
+                      ? `Queries and preparation run on ${readers[serverIndex]!.index.manifest.name}. Results stay there for follow-ups; server limits apply. Drawing and custom code stay on this device.`
+                      : "Tools use the selected maps on this device. Check to prepare and query data on a host."}
+            </small>
+            {!executionReady && !changingMode && (
+              <button type="button" onClick={() => void changeMode(serverMode)}>
+                Retry server connection
+              </button>
+            )}
+          </div>
           <ComposerPrimitive.Root className="chat-composer">
             <ComposerPrimitive.Input
               aria-label="Message Atlas"
@@ -582,7 +710,10 @@ export function mountChat(
               rows={2}
             />
             <div className="chat-row">
-              <small>Map tools stay local · model inference online</small>
+              <small>
+                {serverMode ? "Server tools" : "Device tools"} · model inference
+                online
+              </small>
               {state.running ? (
                 <ComposerPrimitive.Cancel aria-label="Stop reply">
                   Stop
@@ -597,7 +728,7 @@ export function mountChat(
         </ThreadPrimitive.Root>
         <div className="chat-metrics" aria-label="Chat measurements">
           <span>
-            <b>{bytes(dataBytes)}</b> map source reads
+            <b>{bytes(dataBytes)}</b> device source reads
           </span>
           <span>
             <b>{state.rounds}</b> model rounds
@@ -665,7 +796,7 @@ export function mountChat(
               </button>
               <button
                 aria-label={"Remove " + l.title}
-                disabled={state.running || recipeRunning}
+                disabled={state.running || recipeRunning || changingMode}
                 onClick={() =>
                   safely(() => {
                     tools.layers.undo(l.id);
@@ -678,7 +809,11 @@ export function mountChat(
           ))}
         </details>
         <div className="chat-footer">
-          <span>Cached results stay until you start a new chat.</span>
+          <span>
+            {serverMode
+              ? "Server results expire after 30 minutes of inactivity; workspaces last up to 30 minutes."
+              : "Cached results stay until you start a new chat."}
+          </span>
           <button
             disabled={!state.messages.length}
             onClick={exportJson}
@@ -687,7 +822,7 @@ export function mountChat(
             Export JSON ↓
           </button>
           <button
-            disabled={state.running || recipeRunning}
+            disabled={state.running || recipeRunning || changingMode}
             onClick={() => void clear().catch((e) => setProblem(String(e)))}
           >
             New chat

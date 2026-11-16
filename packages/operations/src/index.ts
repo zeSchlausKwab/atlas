@@ -28,6 +28,7 @@ export class AtlasEngine {
   get capabilities() {
     return operationCatalog(this.reader.index.manifest);
   }
+  readonly cleanups = new Set<() => void>();
   readonly registry: OperationRegistry;
   readonly workspace: AtlasWorkspace;
   readonly router: AtlasRouter;
@@ -79,6 +80,8 @@ export class AtlasEngine {
     return extract(this.reader, s, progress);
   }
   destroy() {
+    for (const cleanup of this.cleanups) cleanup();
+    this.cleanups.clear();
     this.router.destroy();
     this.workspace.clear();
   }

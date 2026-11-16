@@ -1,3 +1,6 @@
+import type { RemoteOperations } from "../../../../packages/operations/src/index";
+import { remoteForReader } from "../transport";
+import { RemoteChatData } from "./remote-data";
 import type {
   AtlasReader,
   ReadEvent,
@@ -17,11 +20,42 @@ export class ChatDataClient {
   >();
   private lifetime = new AbortController();
   sourceBytes = 0;
+  mode: "device" | "server" = "device";
+  serverIndex = 0;
+  readonly servers: Array<RemoteChatData | undefined>;
+  get server() {
+    return this.servers[this.serverIndex];
+  }
+  async configure(
+    mode: "device" | "server",
+    index: number,
+    signal: AbortSignal,
+  ) {
+    if (mode === "server") {
+      const server = this.servers[index];
+      if (!server)
+        throw new Error(
+          "This map has no server tool endpoint. Choose a hosted map.",
+        );
+      await server.call("__catalog", {}, signal);
+    }
+    signal.throwIfAborted();
+    this.serverIndex = index;
+    this.mode = mode;
+  }
   constructor(
     readonly readers: AtlasReader[],
     readonly offline: () => boolean,
     readonly onTransfer?: (event: ReadEvent) => void,
+    remotes?: Array<RemoteOperations | undefined>,
   ) {
+    // Resolve in the main bundle: class identities and transport-policy WeakMaps
+    // are not shared with this lazy Chat bundle.
+    this.servers = readers.map((r, i) => {
+      const remote = remotes ? remotes[i] : remoteForReader(r);
+      return remote ? new RemoteChatData(remote, offline) : undefined;
+    });
+    this.serverIndex = Math.max(0, this.servers.findIndex(Boolean));
     this.worker.onmessage = ({ data: m }) => {
       if (m.type === "transfer") {
         this.sourceBytes += m.event.bytes;
@@ -100,7 +134,7 @@ export class ChatDataClient {
         });
     }
   }
-  call(
+  async call(
     name: string,
     input: unknown,
     signal: AbortSignal,
@@ -108,6 +142,15 @@ export class ChatDataClient {
   ): Promise<any> {
     signal.throwIfAborted();
     this.lifetime.signal.throwIfAborted();
+    if (name === "__clear")
+      await Promise.all(this.servers.map((s) => s?.close()));
+    if (this.mode === "server" && name !== "__clear") {
+      progress?.(
+        "Running on server · " +
+          this.readers[this.serverIndex]!.index.manifest.name,
+      );
+      return this.server!.call(name, input, signal);
+    }
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {
       const cancel = () => {
@@ -133,6 +176,7 @@ export class ChatDataClient {
     });
   }
   destroy(message = "Map session closed") {
+    for (const server of this.servers) void server?.close();
     this.lifetime.abort();
     this.worker.terminate();
     for (const job of this.jobs.values()) {

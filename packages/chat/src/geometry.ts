@@ -98,6 +98,11 @@ export interface SavedGeometry {
   expiresAt: number;
 }
 export class GeometryResults {
+  constructor(
+    private maxBytes = Infinity,
+    private maxResults = Infinity,
+  ) {}
+  private retainedBytes = 0;
   private values = new Map<string, SavedGeometry>();
   private sweep() {
     for (const [key, v] of this.values)
@@ -106,6 +111,17 @@ export class GeometryResults {
   save(fc: FeatureCollection, meta: ResultMeta) {
     this.sweep();
     validateDrawing(fc);
+    const size = Number.isFinite(this.maxBytes)
+      ? new TextEncoder().encode(JSON.stringify({ fc, meta })).length
+      : 0;
+    if (
+      this.values.size >= this.maxResults ||
+      this.retainedBytes + size > this.maxBytes
+    )
+      throw new Error(
+        "Server derived-result budget reached. Start a new chat to release results.",
+      );
+    this.retainedBytes += size;
     const ref = "geo-" + crypto.randomUUID(),
       expiresAt = Number.MAX_SAFE_INTEGER;
     this.values.set(ref, {
@@ -129,5 +145,6 @@ export class GeometryResults {
   }
   clear() {
     this.values.clear();
+    this.retainedBytes = 0;
   }
 }

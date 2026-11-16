@@ -54,11 +54,18 @@ export class ChatDataRuntime {
     ),
   );
   readonly workspace: AtlasWorkspace;
-  readonly results = new GeometryResults();
+  readonly results: GeometryResults;
   readonly registry: OperationRegistry;
   readonly geocoders: AtlasGeocoder[];
-  constructor(readonly readers: AtlasReader[]) {
-    this.workspace = new AtlasWorkspace(readers, "interactive");
+  constructor(
+    readonly readers: AtlasReader[],
+    readonly policy: "bounded" | "interactive" = "interactive",
+  ) {
+    this.results =
+      policy === "bounded"
+        ? new GeometryResults(16 * 1024 ** 2, 64)
+        : new GeometryResults();
+    this.workspace = new AtlasWorkspace(readers, policy);
     this.registry = new OperationRegistry(readers[0]!.index.manifest, {
       scanFeatures: () => {
         throw new Error("Use a task workspace");
@@ -116,6 +123,24 @@ export class ChatDataRuntime {
     progress: (message: string) => void = () => {},
   ) {
     signal.throwIfAborted();
+    if (
+      this.policy === "bounded" &&
+      ["field_create", "spatial_grid"].includes(name)
+    ) {
+      const b = input.bounds,
+        cell = input.cellMeters;
+      const dx =
+        (b[2] - b[0]) * 111196 * Math.cos(((b[1] + b[3]) * Math.PI) / 360);
+      const dy = (b[3] - b[1]) * 111196;
+      if (
+        !Number.isFinite(cell) ||
+        cell <= 0 ||
+        (Math.ceil(dx / cell) + 2) * (Math.ceil(dy / cell) + 2) > 10000
+      )
+        throw new Error(
+          "Server analysis is limited to 10,000 cells or samples; increase cellMeters or narrow the bounds.",
+        );
+    }
     const start = performance.now(),
       before = this.bytesRead;
     let value: any;
@@ -275,6 +300,10 @@ export class ChatDataRuntime {
         scope: source ? "derived-from-retained-data" : "authored-geometry",
       });
     } else if (name === "field_create") {
+      if (this.policy === "bounded" && this.fields.size >= 4)
+        throw new Error(
+          "Server field limit reached. Release an existing field first.",
+        );
       const source = await this.resolve(input.result);
       const field = await createField(
         input,

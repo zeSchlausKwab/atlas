@@ -1,3 +1,8 @@
+import { RemoteMemberSource } from "../../../packages/format/src/composition";
+import {
+  RemoteSource,
+  type AtlasReader,
+} from "../../../packages/format/src/reader";
 import {
   HashtreeSource,
   type TreeOffer,
@@ -166,5 +171,29 @@ export function remoteForSource(
   if (choice.transport === "http" && source.apiUrl)
     return new RemoteOperations(source.apiUrl + prefix, snapshot);
   // HTTP fallback is a data-read permission, not consent to execute remote tools elsewhere.
+  return undefined;
+}
+
+/** The same operation endpoint for tool panels and Chat. */
+export function remoteForReader(reader: AtlasReader) {
+  const source = reader.source,
+    snapshot = reader.index.manifest.snapshot;
+  if (source instanceof HashtreeSource)
+    return remoteForSource(source, snapshot, sourceDelivery(source));
+  if (
+    source instanceof RemoteMemberSource &&
+    source.parent.source instanceof HashtreeSource
+  )
+    return remoteForSource(
+      source.parent.source,
+      snapshot,
+      sourceDelivery(source.parent.source),
+      `/members/${source.member.id}`,
+    );
+  if (source instanceof RemoteSource && /^https?:/.test(source.url))
+    return new RemoteOperations(
+      source.apiUrl ?? source.url.replace(/\.atlas(?:\?.*)?$/, "/api"),
+      snapshot,
+    );
   return undefined;
 }

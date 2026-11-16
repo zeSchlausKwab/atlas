@@ -1,6 +1,4 @@
-import { RemoteMemberSource } from "../../../packages/format/src/composition";
-import { HashtreeSource } from "../../../packages/hashtree/src/source";
-import { remoteForSource, sourceDelivery } from "./transport";
+import { remoteForReader } from "./transport";
 import { RoutingComposition } from "../../../packages/routing/src/composition";
 import type { RoutingBudget } from "../../../packages/routing/src/paged";
 import { requirementAvailable } from "../../../packages/operations/src/registry";
@@ -142,34 +140,7 @@ export class OperationSession {
     )
       ? "driving"
       : (this.transportProfiles[0] ?? "walking");
-    if (reader.source instanceof HashtreeSource)
-      this.remote = remoteForSource(
-        reader.source,
-        reader.index.manifest.snapshot,
-        sourceDelivery(reader.source),
-      );
-    else if (
-      reader.source instanceof RemoteMemberSource &&
-      reader.source.parent.source instanceof HashtreeSource
-    )
-      this.remote = remoteForSource(
-        reader.source.parent.source,
-        reader.index.manifest.snapshot,
-        sourceDelivery(reader.source.parent.source),
-        `/members/${reader.source.member.id}`,
-      );
-    else if (
-      reader.source instanceof RemoteSource &&
-      /^https?:/.test(reader.source.url)
-    )
-      this.remote = new RemoteOperations(
-        reader.source.apiUrl ??
-          new URL(reader.source.url, location.href).href.replace(
-            /\.atlas(?:\?.*)?$/,
-            "/api",
-          ),
-        reader.index.manifest.snapshot,
-      );
+    this.remote = remoteForReader(reader);
   }
   configure(mode: "device" | "server", enabled: Capability[]) {
     const nextMode = this.remote ? mode : "device";

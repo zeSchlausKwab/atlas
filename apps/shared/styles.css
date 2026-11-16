@@ -3644,3 +3644,11 @@ body[data-tab=map] .execution-control { display: none; }
     margin-bottom: 10px;
   }
 }
+
+/* Execution choice stays next to the Chat composer. */
+.chat-execution { flex-shrink: 0; padding: 12px 22px; border-top: 1px solid var(--line); background: #edf2e7; }
+.chat-execution > label { display: flex; align-items: center; gap: 9px; font-size: 13px; font-weight: 600; color: var(--green); cursor: pointer; }
+.chat-execution input { width: 17px; height: 17px; accent-color: var(--green); }
+.chat-execution small { display: block; margin-top: 7px; font-size: 11px; line-height: 1.5; color: var(--muted); }
+.chat-execution .chat-server-map { margin-top: 10px; flex-wrap: wrap; font-size: 11px; }
+.chat-server-map select { min-width: 0; width: 100%; padding: 7px; font: inherit; color: var(--ink); background: var(--paper); border: 1px solid var(--line); }

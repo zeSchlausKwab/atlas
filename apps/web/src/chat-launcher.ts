@@ -1,3 +1,4 @@
+import { remoteForReader } from "./transport";
 import type { BrowserAcquisition } from "./acquisition-client";
 import type { WorkspaceMap } from "../../../packages/renderer/src/workspace-map";
 import type {
@@ -52,6 +53,7 @@ export class ChatLauncher {
           this.offline,
           this.onTransfer,
           this.acquisition,
+          this.readers.map(remoteForReader),
         );
     } catch (e) {
       if (this.alive) element.textContent = "Could not open chat: " + String(e);
