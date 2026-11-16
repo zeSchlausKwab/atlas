@@ -3161,15 +3161,18 @@ body[data-tab="chat"] .sidebar-content { padding: 0; }
 .chat-layer-list[open] { max-height: 210px; overflow: auto; }
 .chat-layer-list[open] > .chat-row { margin-top: 12px; }
 .chat-footer { padding: 10px 24px; }
-.chat-composer { padding: 12px 22px; }
+.chat-composer { flex: 0 0 auto; padding: 12px 22px; }
 .chat-composer textarea { resize: none; min-height: 50px; max-height: 90px; }
 .chat-metrics { padding: 10px 24px; gap: 14px; }
 @media (min-width: 1000px) {
-  body[data-tab="chat"] .sidebar-content { overflow: hidden; }
+  body[data-tab="chat"] .sidebar-content { overflow: auto; }
   #panel-chat, #chat-root { height: 100%; min-height: 0; }
   #chat-root { display: flex; flex-direction: column; }
   #chat-root > * { flex-shrink: 0; }
-  #chat-root > .chat-thread { flex: 1; min-height: 120px; overflow: hidden; }
+  #chat-root > .chat-thread {
+    flex: 1; min-block-size: min-content;
+    display: grid; grid-template-rows: minmax(80px, 1fr); grid-auto-rows: max-content;
+  }
   .chat-viewport { flex: 1; min-height: 0; max-height: none; padding: 18px 24px; }
 }
 .chat-markdown { white-space: normal; }
