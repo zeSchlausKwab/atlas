@@ -8,6 +8,10 @@ import {
   type PreparedLease,
 } from "../../provisioning/src/preparation-store";
 import { boundarySelectionNote } from "../../boundaries/src/selection";
+import {
+  worldProfile,
+  worldProfileNotes,
+} from "../../provisioning/src/world-profile";
 import { routingAuthority } from "./routing-authority";
 import type { PreparedOcean } from "../../provisioning/src/ocean-source";
 import { oceanObjects } from "../../objects/src/ocean";
@@ -77,6 +81,7 @@ export async function compilePartitioned(o: PartitionedOptions) {
     signal = o.signal
       ? AbortSignal.any([o.signal, abort.signal])
       : abort.signal;
+  const compact = worldProfile(s);
   await mkdir(o.work, { recursive: true });
   const artifactRoot = o.artifacts ?? o.work;
   await mkdir(artifactRoot, { recursive: true });
@@ -160,7 +165,9 @@ export async function compilePartitioned(o: PartitionedOptions) {
     places: [],
     capabilities: [],
     limitations: [
-      ...boundarySelectionNote(s.boundaryMaxAdminLevel),
+      ...(compact
+        ? worldProfileNotes(compact)
+        : boundarySelectionNote(s.boundaryMaxAdminLevel)),
       "Prototype compiler: bounded source batches and spatial graph/search pages.",
       "Estimated transport costs; common via-node restrictions. Unsupported conditional/complex restrictions exclude incoming ways.",
       "Search includes explicit OSM house-number addresses; no interpolation or authoritative administrative hierarchy. Very broad text queries have a bounded candidate budget.",
@@ -177,7 +184,7 @@ export async function compilePartitioned(o: PartitionedOptions) {
   if (o.ocean) {
     if (o.ocean.simplificationDegrees)
       base.limitations.push(
-        `World ocean display simplified with ${o.ocean.simplificationDegrees} degree tolerance (quarter pixel at maximum display zoom). Administrative polygons retain source detail.`,
+        `World ocean display simplified with ${o.ocean.simplificationDegrees} degree tolerance (quarter pixel at maximum display zoom).`,
       );
     base.source = {
       ...base.source,
@@ -378,6 +385,7 @@ export async function compilePartitioned(o: PartitionedOptions) {
             ATLAS_SOURCE_OBJECTS: s.featureKinds.includes("objects")
               ? "1"
               : "0",
+            ATLAS_WORLD_PROFILE: compact ? JSON.stringify(compact) : "",
           },
         );
       };
@@ -395,6 +403,7 @@ export async function compilePartitioned(o: PartitionedOptions) {
               sourceHash: o.source?.sha256 ?? inputHash,
               executable: join(ROOT, "target/release/source-store"),
               objects: s.featureKinds.includes("objects"),
+              worldProfile: compact,
               scope: o.inputScope,
               signal,
               progress,
@@ -864,8 +873,14 @@ export async function compilePartitioned(o: PartitionedOptions) {
                   tileLayers: s.layers,
                   limitations: [
                     ...base.limitations,
-                    "Coarse display tiles (below z13) use zoom-aware simplification, including the highest requested zoom. Crowded legacy tiles use quarter-pixel (512-pixel tile) per-feature topology-preserving simplification; shared feature boundaries are not jointly simplified. Analysis geometry is unchanged.",
-                    "Display geometries larger than 32 MiB are simplified with per-feature topology preservation at a quarter pixel of the maximum zoom (256-pixel Web Mercator tiles). Analysis geometry is not generalized.",
+                    ...(compact
+                      ? [
+                          "Display tiles are derived from the compact world profile; analytical boundary geometry is also generalized, as recorded on each feature.",
+                        ]
+                      : [
+                          "Coarse display tiles (below z13) use zoom-aware simplification, including the highest requested zoom. Crowded legacy tiles use quarter-pixel (512-pixel tile) per-feature topology-preserving simplification; shared feature boundaries are not jointly simplified. Analysis geometry is unchanged.",
+                          "Display geometries larger than 32 MiB are simplified with per-feature topology preservation at a quarter pixel of the maximum zoom (256-pixel Web Mercator tiles). Analysis geometry is not generalized.",
+                        ]),
                   ],
                   buildingHeights: s.layers.includes("buildings")
                     ? heights

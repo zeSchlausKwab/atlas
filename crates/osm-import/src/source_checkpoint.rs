@@ -10,6 +10,12 @@ type Error = Box<dyn std::error::Error>;
 pub struct State {
     pub identity: String,
     #[serde(default)]
+    pub input_points: u64,
+    #[serde(default)]
+    pub stored_points: u64,
+    #[serde(default)]
+    pub omitted_overview: u64,
+    #[serde(default)]
     pub last_object_relation: i64,
     pub stage: usize,
     pub offset: u64,
@@ -35,6 +41,11 @@ impl State {
             meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos(),
             std::env::var("ATLAS_SOURCE_HASH").unwrap_or_default(),
         ))?;
+        let identity = if let Some(profile) = crate::world::WorldProfile::env()? {
+            serde_json::to_string(&(identity, profile))?
+        } else {
+            identity
+        };
         let old: Option<String> = db
             .query_row("SELECT state FROM source_checkpoint WHERE id=1", [], |r| {
                 r.get(0)

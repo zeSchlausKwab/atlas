@@ -83,6 +83,10 @@ export async function preparePackage(
   signal: AbortSignal,
   report: (p: PreparationProgress) => void,
 ) {
+  if (s.compactWorld)
+    throw new Error(
+      "Compact world preparation applies to a planet PBF; Atlas excerpts retain their source geometry and precision metadata",
+    );
   const p: PreparationProgress = {
     phase: "planning",
     message: "Reading directory pages…",

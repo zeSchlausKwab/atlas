@@ -2,7 +2,9 @@ import {
   prepareWorldInput,
   usesWorldInput,
   WORLD_INPUT_FILTERS,
+  prepareCompactWorldInput,
 } from "./world-input";
+import { worldProfile } from "./world-profile";
 import { PreparationStore, type PreparedLease } from "./preparation-store";
 import { preparedInput } from "./prepared-input";
 import type { SourceInputScope } from "./prepared-source";
@@ -70,6 +72,11 @@ export async function importPartitionedCached(
   let sharedInput: PreparedLease | undefined;
   let inputScope: SourceInputScope = { kind: "regional-extract", bounds };
   const filteredWorld = source.kind === "planet" && usesWorldInput(s);
+  const compact = worldProfile(s);
+  if (compact && source.kind !== "planet")
+    throw new Error(
+      "Compact world preparation requires the verified planet source",
+    );
   let completed = 0;
   let lastMeasured: Partial<PreparationProgress> | undefined;
   const progress = (
@@ -136,16 +143,35 @@ export async function importPartitionedCached(
         writtenBytes: cp.savedBytes,
       });
     if (filteredWorld) {
-      area = await prepareWorldInput(
-        source,
-        join(dirname(work), ".world-inputs"),
-        AbortSignal.any([signal, abort.signal]),
-        (line) => progress(line, "extracting"),
-      );
-      inputScope = {
-        kind: "filtered-world",
-        filters: [...WORLD_INPUT_FILTERS],
-      };
+      if (compact) {
+        sharedInput = await prepareCompactWorldInput(
+          source,
+          new PreparationStore(
+            storeRoot ?? join(work, "compact-input"),
+            BUILD_DISK_FLOOR,
+          ),
+          compact,
+          AbortSignal.any([signal, abort.signal]),
+          (line) => progress(line, "extracting"),
+        );
+        area = sharedInput.path;
+        inputScope = {
+          kind: "filtered-world",
+          filters: ["compact-world-v1"],
+          worldProfile: compact,
+        };
+      } else {
+        area = await prepareWorldInput(
+          source,
+          join(dirname(work), ".world-inputs"),
+          AbortSignal.any([signal, abort.signal]),
+          (line) => progress(line, "extracting"),
+        );
+        inputScope = {
+          kind: "filtered-world",
+          filters: [...WORLD_INPUT_FILTERS],
+        };
+      }
     } else if (!(await cp.reusable(name, hashProgress, signal))) {
       await check();
       if (storeRoot) {
@@ -238,7 +264,9 @@ export async function importPartitionedCached(
         extraction: {
           bounds: inputScope.bounds ?? bounds,
           strategy: filteredWorld
-            ? "world-families-v1; osmium tags-filter with referenced geometry; original OSM identities; display/labels clipped to supported world extent"
+            ? compact
+              ? "compact-world-v1; selected OSM roots and geometry dependencies; early generalized source geometry; original OSM IDs and tags"
+              : "world-families-v1; osmium tags-filter with referenced geometry; original OSM identities; display/labels clipped to supported world extent"
             : sharedInput || s.featureKinds.includes("boundaries")
               ? "smart; types=multipolygon,restriction,boundary; partitioned-build-v1"
               : "smart; types=multipolygon,restriction; partitioned-build-v1",

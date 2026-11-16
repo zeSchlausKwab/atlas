@@ -1,4 +1,5 @@
 import { includesAdminLevel } from "../../boundaries/src/selection";
+import { worldProfile } from "./world-profile";
 import { readSearchCell } from "../../geocoding/src/cell-pages";
 import { objectRecords } from "../../objects/src/index";
 import {
@@ -28,6 +29,8 @@ import {
   type Polygon,
 } from "../../offline/src/geometry";
 export interface PackageSelection {
+  /** Explicit lossy world profile: early selection and generalized geometry. */
+  compactWorld?: boolean;
   /** Optional administrative depth; does not simplify retained polygons. */
   boundaryMaxAdminLevel?: number;
   /** Optional, pinned server-configured assembled ocean source. */
@@ -228,6 +231,9 @@ export function validateSelectionScope(
     !s.peaks
   )
     throw new Error("Select at least one data capability.");
+  if (s.compactWorld !== undefined && typeof s.compactWorld !== "boolean")
+    throw new Error("Compact world preparation must be a boolean");
+  worldProfile(s);
 }
 export async function planPreparation(
   reader: AtlasReader,

@@ -43,13 +43,24 @@ pinned in the job's `shared-input.json` before work starts. A later cache additi
 cannot change that job's input on resume. Final map selection still applies its
 own polygon and capability filters.
 
-Source-stage identity excludes the output name, selected display layers, zooms,
-and output polygon. It includes the actual input's coverage and retention.
+For source-detail stages, identity excludes the output name, selected display
+layers, zooms and output polygon. Compact world profiles additionally pin maximum
+zoom, administrative depth and selected families because these change retained
+geometry. It includes the actual input's coverage and retention.
 Full-object and minimal-object modes currently require exact matches: the native
 importer also assembles extra semantic relations in full-object mode, so these
 are not interchangeable views. A filtered world stage cannot masquerade as a
 complete generic source. New compiler binaries create new entries; they do not
 overwrite old ones.
+
+## Compact world maps
+
+The two low-zoom OSM world presets filter selected roots before expanding their
+geometry references, then simplify features before writing the reusable source
+store. They do not require a whole-planet source database. Filtered PBF and source
+stages have exact profile identities, separate from source-detail artifacts.
+See [compact world preparation](COMPACT-WORLD-PREPARATION.md) for selection rules,
+precision metadata, estimates, limitations and the measured local rehearsal.
 
 ## Retention and future capabilities
 

@@ -3,12 +3,14 @@ import { realpath, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileHash } from "../../cli/src/source";
 import { runCompiler } from "./process";
+import type { WorldProfile } from "./world-profile";
 import { PreparationStore, type PreparationRecipe } from "./preparation-store";
 
 export interface SourceInputScope {
   kind: "provided-pbf" | "regional-extract" | "filtered-world";
   bounds?: [number, number, number, number];
   filters?: string[];
+  worldProfile?: WorldProfile;
 }
 /** Source-stage retention is independent of the output map's display selection.
  * Full object retention is optional and explicit, never inferred from a layer.
@@ -21,6 +23,7 @@ export async function preparedSource(o: {
   sourceHash: string;
   executable: string;
   objects: boolean;
+  worldProfile?: WorldProfile;
   scope?: SourceInputScope;
   signal: AbortSignal;
   progress: (message: string) => void;
@@ -32,16 +35,25 @@ export async function preparedSource(o: {
     source: o.sourceHash,
     implementation,
     inputs: { pbf: o.inputHash },
-    parameters: { objects },
+    parameters: {
+      objects,
+      ...(o.worldProfile ? { worldProfile: { ...o.worldProfile } } : {}),
+    },
     retention: {
       schema: "atlas-source-sqlite-v4",
-      input: { ...(o.scope ?? { kind: "provided-pbf" }) },
-      geometry:
-        "whole source geometry; importer-reported missing members and unsupported areas",
+      input: JSON.parse(JSON.stringify(o.scope ?? { kind: "provided-pbf" })),
+      geometry: o.worldProfile
+        ? "compact-world-v1 generalized geometry; selected admin levels, major places and water; small water polygons omitted; no precise analytical geometry"
+        : "whole source geometry; importer-reported missing members and unsupported areas",
       features: "display classes and administrative boundaries",
-      locations:
-        "named locations, explicit addresses and source street geometry",
-      peaks: "mapped peaks with known or unknown tagged elevations",
+      locations: o.worldProfile
+        ? o.worldProfile.places
+          ? "named city/town nodes only"
+          : "not retained"
+        : "named locations, explicit addresses and source street geometry",
+      peaks: o.worldProfile
+        ? "not retained"
+        : "mapped peaks with known or unknown tagged elevations",
       objects: objects
         ? "tagged nodes; all ways; relations with ordered references and original tags"
         : "not retained",
@@ -90,6 +102,9 @@ export async function preparedSource(o: {
           TMPDIR: work,
           ATLAS_SOURCE_HASH: o.inputHash,
           ATLAS_SOURCE_OBJECTS: selected.parameters.objects ? "1" : "0",
+          ATLAS_WORLD_PROFILE: o.worldProfile
+            ? JSON.stringify(o.worldProfile)
+            : "",
         },
       );
       const after = await stat(o.input);

@@ -157,45 +157,48 @@
         </form>
       </section>
       <section id="prepare" class="host-builder">
-        <form
-          id="world-overview-form"
-          class="host-source-step"
-          method="post"
-          action="/admin/preparations"
-          aria-labelledby="world-overview-title"
-        >
-          <h2 id="world-overview-title">A whole world, ready in moments.</h2>
-          <p>
-            Generalized countries, major places, oceans and lakes. A small
-            starting map for world-scale visualization, with country polygons
-            available for analysis and drawing.
-          </p>
-          <p class="quiet" id="world-overview-details">
-            Natural Earth v5.1.2 · 1:50m · zoom 0–6 · 8.3 MiB source download ·
-            about 3.3 MiB finished. Allow 1 GiB working space plus the server
-            reserve. Municipalities and routing use the detailed OSM builder
-            below.
-          </p>
-          <label class="host-field" for="world-overview-name"
-            ><span>Map name (required)</span></label
+        <details>
+          <summary>Alternative source · Natural Earth overview</summary>
+          <form
+            id="world-overview-form"
+            class="host-source-step"
+            method="post"
+            action="/admin/preparations"
+            aria-labelledby="world-overview-title"
           >
-          <input
-            id="world-overview-name"
-            name="name"
-            required
-            maxlength="80"
-            value="World overview · Natural Earth"
-            aria-describedby="world-overview-details"
-          />
-          <button type="submit" id="world-overview-start">
-            Prepare world overview
-          </button>
-          <p id="world-overview-status" role="status"></p>
-          <noscript
-            >This server console requires JavaScript to queue
-            preparations.</noscript
-          >
-        </form>
+            <h2 id="world-overview-title">Natural Earth overview</h2>
+            <p>
+              Generalized countries, major places, oceans and lakes. A small
+              starting map for world-scale visualization, with country polygons
+              available for analysis and drawing.
+            </p>
+            <p class="quiet" id="world-overview-details">
+              Natural Earth v5.1.2 · 1:50m · zoom 0–6 · 8.3 MiB source download
+              · about 3.3 MiB finished. Allow 1 GiB working space plus the
+              server reserve. For maps derived from your OSM PBF, choose a World
+              preset in the builder below.
+            </p>
+            <label class="host-field" for="world-overview-name"
+              ><span>Map name (required)</span></label
+            >
+            <input
+              id="world-overview-name"
+              name="name"
+              required
+              maxlength="80"
+              value="World overview · Natural Earth"
+              aria-describedby="world-overview-details"
+            />
+            <button type="submit" id="world-overview-start">
+              Prepare Natural Earth overview
+            </button>
+            <p id="world-overview-status" role="status"></p>
+            <noscript
+              >This server console requires JavaScript to queue
+              preparations.</noscript
+            >
+          </form>
+        </details>
         <section class="host-source-step" aria-labelledby="source-step-title">
           <div class="host-step-heading">
             <span class="host-step-number">01</span>
@@ -399,6 +402,25 @@
               <fieldset id="prepare-features">
                 <legend>GeoJSON categories</legend>
               </fieldset>
+              <div id="prepare-compact-world-row" hidden>
+                <label
+                  ><input
+                    type="checkbox"
+                    id="prepare-compact-world"
+                    aria-describedby="prepare-compact-world-note"
+                  />
+                  Compact world preparation</label
+                >
+                <p class="quiet" id="prepare-compact-world-note">
+                  Select only the chosen administrative levels, cities/towns and
+                  overview water from the OSM PBF. Simplify geometry before
+                  storage and omit water areas smaller than one pixel at the
+                  maximum zoom. All selected administrative areas remain. Turn
+                  off for original boundary detail and broader place/water
+                  coverage. Generalized polygons are for visualization, not
+                  precise boundary measurements.
+                </p>
+              </div>
               <label class="host-field" id="prepare-boundary-depth-row" hidden>
                 Administrative detail
                 <select id="prepare-boundary-depth">
@@ -418,8 +440,8 @@
                 </select>
                 <span class="quiet"
                   >Municipality levels vary by country. A depth limit omits
-                  missing or non-numeric levels. Retained polygons keep their
-                  original detail, independently of display zoom.</span
+                  missing or non-numeric levels. Compact world preparation also
+                  generalizes retained geometry.</span
                 >
               </label>
               <p class="quiet">

@@ -129,6 +129,9 @@ New PBF preparations can reuse a covering extract and indexed source geometry
 across different maps, zoom ranges and capability choices. The original PBF
 remains authoritative. See [reusable OSM preparation](docs/REUSABLE-PREPARATION.md)
 for retention, configuration, storage management and a reproducible local proof.
+The [compact OSM world presets](docs/COMPACT-WORLD-PREPARATION.md) select roots and
+generalize geometry before storage; small overview maps do not require a
+whole-planet source database.
 
 Each map card has **Capabilities to serve** checkboxes. Checked capabilities marked
 **In file** already exist; selecting **Build when applied** queues construction of
@@ -506,11 +509,9 @@ To upload an update while preparations are running, use
 `bun run deploy --stage-only`. This stages code without remote compilation or a
 service restart; activate it later with the printed `--resume` command.
 
-
 ### Acquire an offline area from multiple publishers
 
 **Host console → Network → Coverage & peers → Complete this area** uses your selected polygon and sources. Select multiple capabilities, review local/remote/missing coverage and block sizes, then acquire via Hashtree. Pause/resume keeps verified blocks; export one self-contained `.atlas` or add it to the local map library. Independently compiled, compatible OSM routing sources retain their native identities. [Workflow, API, verification and current limits](docs/AREA-ACQUISITION.md).
-
 
 The host workbench uses **Library / Prepare / Import / Network / Tools** tabs, with downloads and preparations in a persistent Activity rail (a bottom drawer on mobile). In the client, **Offline → Save an area here** reviews and pins selected capabilities in browser storage for later map and AI-tool reuse. It supports pause/resume and overlapping saved areas. The AI tools `acquisition_catalog`, `acquisition_plan`, `acquisition_save` and `acquisition_status` share that workflow. Browser saves are persistent caches; the host flow exports a portable `.atlas`. See [area acquisition](docs/AREA-ACQUISITION.md) for scope and offline limits.
 

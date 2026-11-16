@@ -1,4 +1,8 @@
 import type { Feature, Polygon, MultiPolygon } from "geojson";
+import {
+  geometryPrecision,
+  type GeometryPrecision,
+} from "../../format/src/geometry-precision";
 import booleanPointInPolygon from "@turf/boolean-point-in-polygon";
 import type { AtlasReader } from "../../format/src/reader";
 import {
@@ -19,6 +23,7 @@ export interface BoundaryRecord {
   coordinates: [number, number];
   relatedIds: string[];
   geometry: string;
+  geometryPrecision?: GeometryPrecision;
 }
 export interface BoundaryPage {
   key: string;
@@ -66,6 +71,7 @@ const contains = (outer: Bounds, inner: Bounds) =>
   outer[2] >= inner[2] &&
   outer[3] >= inner[3];
 export function validateBoundary(f: MapFeature) {
+  geometryPrecision(f.properties.geometryPrecision);
   if (
     !["Polygon", "MultiPolygon"].includes(f.geometry.type) ||
     f.properties.kind !== "boundaries" ||
@@ -163,8 +169,10 @@ export async function* boundaryRecords(
         data.records.length
     )
       throw new Error("Invalid boundary metadata page");
-    for (const record of data.records as BoundaryRecord[])
+    for (const record of data.records as BoundaryRecord[]) {
+      geometryPrecision(record.geometryPrecision);
       if (!bounds || overlaps(bounds, record.bbox)) yield record;
+    }
     progress(
       `Reading administrative areas · ${++done}/${pages.length} metadata pages`,
     );
@@ -189,6 +197,8 @@ export async function boundaryFeature(
     throw new Error("Boundary geometry does not match its metadata");
   validateBoundary(f);
   if (
+    JSON.stringify(geometryPrecision(f.properties.geometryPrecision)) !==
+      JSON.stringify(geometryPrecision(record.geometryPrecision)) ||
     f.properties.name !== record.name ||
     JSON.stringify(Object.entries(f.properties.tags).sort()) !==
       JSON.stringify(Object.entries(record.tags).sort())
@@ -214,6 +224,9 @@ export async function* readBoundaries(
         name: row.name,
         kind: "boundaries" as const,
         tags: row.tags,
+        ...(row.geometryPrecision
+          ? { geometryPrecision: row.geometryPrecision }
+          : {}),
       },
     };
     if (!predicate(f)) continue;

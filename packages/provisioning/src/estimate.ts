@@ -1,5 +1,6 @@
 import type { PackageSelection } from "./selection";
 import { bounds } from "../../offline/src/geometry";
+import { worldProfile } from "./world-profile";
 import { project } from "../../format/src/index";
 const MIB = 1024 ** 2,
   GIB = 1024 ** 3;
@@ -118,6 +119,7 @@ export function estimatePreparation(
       notes,
     };
   }
+  const compact = worldProfile(s);
   const components: PreparationEstimate["components"] = [];
   const add = (name: string, low: number, high: number) =>
     components.push({ name, bytes: multiply(crop, low, high) });
@@ -152,7 +154,12 @@ export function estimatePreparation(
       "Sea fill is a separate coastline source. Its input and clipping overhead are not included in the PBF estimate; filled ocean tile counts grow rapidly with zoom.",
     );
   }
-  if (s.placeNames) add("Place labels", 0.001, 0.02);
+  if (s.placeNames)
+    add(
+      compact ? "City & town labels" : "Place labels",
+      compact ? 0.0001 : 0.001,
+      compact ? 0.002 : 0.02,
+    );
   if (s.streetNames) add("Street labels", 0.03, 0.3);
   if (s.pois) add("POI labels", 0.02, 0.25);
   for (const mode of s.profiles) add(`${mode} routing & isochrones`, 0.5, 3);
@@ -174,11 +181,13 @@ export function estimatePreparation(
                 : 1;
       add(
         `Administrative polygons · ${s.boundaryMaxAdminLevel ? `levels 1–${max}` : "all levels"}`,
-        0.01 * factor,
-        0.2 * factor,
+        0.01 * factor * (compact ? 0.05 : 1),
+        0.2 * factor * (compact ? 0.2 : 1),
       );
       notes.push(
-        "Administrative geometry is retained at source detail. Lower display zoom does not shrink these polygons. Missing OSM boundaries are not synthesized.",
+        compact
+          ? "Administrative geometry is generalized before storage; small administrative areas and holes remain. Exact boundary measurements require source-detail preparation."
+          : "Administrative geometry is retained at source detail. Lower display zoom does not shrink these polygons. Missing OSM boundaries are not synthesized.",
       );
     } else if (kind === "objects")
       add("Full tagged object archive & relationships", 1.5, 10);
@@ -191,7 +200,46 @@ export function estimatePreparation(
   }
   const data = sum(components.map((c) => c.bytes));
   const output = range(64 * 1024 + data.low * 1.05, MIB + data.high * 1.2);
-  // The source importer still reads and indexes geometry even for a lean recipe.
+  if (compact) {
+    // Profile-specific planning assumptions, NOT planet measurements or hard caps.
+    // Count filtered PBF copies, selected coordinate/member scratch, and relation
+    // skeletons. The importer no longer builds a whole-planet source database.
+    const level = compact.maxAdminLevel;
+    const admin =
+      level === 0
+        ? [0, 0]
+        : level <= 2
+          ? [0.002, 0.015]
+          : level <= 4
+            ? [0.005, 0.03]
+            : level <= 6
+              ? [0.01, 0.06]
+              : [0.03, 0.15];
+    const selected = multiply(
+      crop,
+      admin[0]! + (compact.water ? 0.02 : 0) + (compact.places ? 0.0003 : 0),
+      admin[1]! + (compact.water ? 0.1 : 0) + (compact.places ? 0.001 : 0),
+    );
+    notes[1] =
+      "Compact world preparation filters selected administrative levels, cities/towns and overview water before resolving coordinates. Temporary space models the selected PBF and its geometry, plus a compressed relation-skeleton spool; no full-planet source database is required.";
+    notes.push(
+      "Compact profile estimates are uncalibrated: selected geometry is modeled as a fraction of the PBF, with 2–10× workspace expansion and a 2–12% relation-skeleton allowance. Municipalities can still be substantial. Small output size does not imply zero scratch space.",
+      "The first build still makes sequential passes over the original PBF. Verified filtered inputs and generalized source stores are reusable for the same source and profile; changing depth or zoom creates another profile. No time estimate or fixed cache size is promised.",
+    );
+    return {
+      output,
+      temporary: range(
+        256 * MIB + selected.low * 2 + crop.low * 0.02 + output.low,
+        GIB + selected.high * 10 + crop.high * 0.12 + output.high,
+      ),
+      downloadBytes: source.download ? source.bytes : 0,
+      sourceReadBytes: source.bytes,
+      components,
+      candidateTiles,
+      notes,
+    };
+  }
+  // Source-detail preparation indexes retained geometry before display reduction.
   const expansion = s.featureKinds.includes("objects")
     ? 18
     : s.profiles.length

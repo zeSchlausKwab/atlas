@@ -8,6 +8,7 @@ export interface PreparationPreset {
   maxZoom: number;
   world?: boolean;
   boundaryMaxAdminLevel?: number;
+  compactWorld?: boolean;
 }
 const geometry = [
   "layer-land",
@@ -22,6 +23,7 @@ const display = [...geometry, "places", "streets", "pois"];
 export const PREPARATION_PRESETS: readonly PreparationPreset[] = [
   {
     id: "world-overview",
+    compactWorld: true,
     label: "World · country overview",
     group: "World",
     world: true,
@@ -29,10 +31,11 @@ export const PREPARATION_PRESETS: readonly PreparationPreset[] = [
     boundaryMaxAdminLevel: 2,
     fields: ["layer-water", "ocean", "places", "feature-boundaries"],
     description:
-      "A lightweight base for country comparisons and choropleths: countries, place labels, lakes, rivers and sea fill at z0–6. Boundary polygons are available to analysis and drawing tools; they are not a styled border overlay. No routing or object archive.",
+      "Compact OSM country map: national borders and polygons, cities/towns, large lakes, named rivers and sea fill at z0–6. Selects country-level data early and generalizes geometry before storage. Suitable for visual comparisons, not precise boundary measurements.",
   },
   {
     id: "world-admin",
+    compactWorld: true,
     label: "World · information visualization",
     group: "World",
     world: true,
@@ -40,7 +43,7 @@ export const PREPARATION_PRESETS: readonly PreparationPreset[] = [
     boundaryMaxAdminLevel: 10,
     fields: ["layer-water", "ocean", "places", "feature-boundaries"],
     description:
-      "Countries, regions and local administrative areas through OSM level 10, plus place labels and water at z0–6. A compact selection of families, not a fixed small file: worldwide local boundaries can occupy several GiB. Polygons retain their original detail for analysis and drawing. Municipality levels and coverage vary by country.",
+      "Compact OSM information map: countries, regions and local administrative areas through level 10, cities/towns and overview water at z0–6. Geometry is generalized before storage; tiny administrative areas remain. Country-specific levels and coverage vary. Choose fewer administrative levels for a smaller file; precise measurements need original geometry.",
   },
   {
     id: "world-geometry",

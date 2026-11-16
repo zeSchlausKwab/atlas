@@ -12,6 +12,6 @@ export function boundarySelectionNote(max?: number) {
   return max === undefined
     ? []
     : [
-        `Administrative boundaries retain original geometry; only numeric OSM admin_level 1–${max} are included. Missing levels and finer divisions are omitted. Municipality levels and source coverage vary by country.`,
+        `Administrative boundaries retain the geometry supplied by their source (including any declared generalization); only numeric OSM admin_level 1–${max} are included. Missing levels and finer divisions are omitted. Municipality levels and source coverage vary by country.`,
       ];
 }

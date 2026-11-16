@@ -1,4 +1,8 @@
 import { readObjects } from "../../objects/src/index";
+import {
+  geometryPrecision,
+  type GeometryPrecision,
+} from "../../format/src/geometry-precision";
 import { readBoundaries } from "../../boundaries/src/index";
 import { readFeatureCell } from "./pages";
 import type { Feature, FeatureCollection, Geometry, Position } from "geojson";
@@ -21,7 +25,13 @@ export type FeatureKind = (typeof FEATURE_KINDS)[number];
 export type Bounds = [number, number, number, number];
 export type MapFeature = Feature<
   Geometry,
-  { id: string; name: string; kind: FeatureKind; tags: Record<string, string> }
+  {
+    id: string;
+    name: string;
+    kind: FeatureKind;
+    tags: Record<string, string>;
+    geometryPrecision?: GeometryPrecision;
+  }
 > & { id: string; bbox: Bounds };
 export interface FeatureQuery {
   kind: FeatureKind;
@@ -185,6 +195,8 @@ export function validateFeatures(data: any): MapFeature[] {
     )
   )
     throw new Error("Invalid feature geometry block");
+  for (const f of data.features)
+    geometryPrecision(f.properties.geometryPrecision);
   return data.features;
 }
 export class AtlasFeatures {

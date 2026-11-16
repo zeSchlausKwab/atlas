@@ -1,4 +1,5 @@
 import { BorderDisplayWriter } from "./display-build";
+import { geometryPrecision } from "../../format/src/geometry-precision";
 import { includesAdminLevel } from "./selection";
 import type { Feature, Polygon, MultiPolygon } from "geojson";
 import type { BlockWriter } from "../../cli/src/stream-writer";
@@ -31,6 +32,7 @@ export class BoundaryWriter {
     if (source.properties?.tags?.boundary !== "administrative") return;
     if (!includesAdminLevel(source.properties.tags, this.maxAdminLevel)) return;
     if (!["Polygon", "MultiPolygon"].includes(source.geometry.type)) return;
+    const precision = geometryPrecision(source.properties?.geometryPrecision);
     const geometry = source.geometry as Polygon | MultiPolygon,
       id = String(source.id ?? source.properties?.id);
     const feature: MapFeature = {
@@ -45,6 +47,7 @@ export class BoundaryWriter {
         ),
         kind: "boundaries",
         tags: source.properties!.tags,
+        ...(precision ? { geometryPrecision: precision } : {}),
       },
     };
     const data = { schema: "features-v1", features: [feature] };
@@ -70,6 +73,9 @@ export class BoundaryWriter {
       coordinates,
       relatedIds: source.properties?.boundaryRefs ?? [],
       geometry: key,
+      ...(feature.properties.geometryPrecision
+        ? { geometryPrecision: feature.properties.geometryPrecision }
+        : {}),
     };
     if (
       this.records.length &&

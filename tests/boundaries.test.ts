@@ -188,7 +188,20 @@ test("client chat and server registry resolve the same boundary across overlappi
   b.dispose();
 });
 test("extracting an archive keeps whole intersecting boundaries and links, but omission removes capability", async () => {
-  const reader = await fixture(),
+  const precision = {
+    schema: "generalized-geometry-v1",
+    method: "visvalingam-whyatt",
+    projection: "EPSG:3857",
+    areaTolerance: 10000,
+    maxZoom: 6,
+    coverageTopology: "per-feature",
+  } as const;
+  const reader = await fixture([
+      {
+        ...district,
+        properties: { ...district.properties, geometryPrecision: precision },
+      },
+    ]),
     dir = await mkdtemp("/tmp/atlas-boundaries-");
   const selection: PackageSelection = {
     snapshot: reader.index.manifest.snapshot,
@@ -228,6 +241,15 @@ test("extracting an archive keeps whole intersecting boundaries and links, but o
     expect((await findBoundary(slice, "node/1"))!.geometry).toEqual(
       district.geometry,
     );
+    expect(
+      (await findBoundary(slice, "node/1"))!.properties.geometryPrecision,
+    ).toEqual(precision);
+    for await (const feature of readBoundaries(
+      slice,
+      [16, 48, 16.2, 48.2],
+      false,
+    ))
+      expect(feature.properties.geometryPrecision).toEqual(precision);
     slice.dispose();
   } finally {
     reader.dispose();

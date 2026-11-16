@@ -5,6 +5,7 @@ use crate::{
     node_store::{NodeStore, NodeWriter},
     objects,
     source_checkpoint::{discard_legacy, Progress, State},
+    world::WorldProfile,
 };
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use osmpbfreader::blocks;
@@ -21,6 +22,25 @@ fn pack(value: &impl Serialize) -> Result<Vec<u8>, Error> {
 }
 fn unpack<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     Ok(serde_json::from_reader(GzDecoder::new(bytes))?)
+}
+fn store_feature(
+    db: &Connection,
+    feature: &Value,
+    profile: Option<&WorldProfile>,
+    state: &mut State,
+) -> Result<(), Error> {
+    if let Some(profile) = profile {
+        state.input_points += crate::world::points(&feature["geometry"]["coordinates"]);
+        if let Some(reduced) = profile.reduce(feature)? {
+            state.stored_points += crate::world::points(&reduced["geometry"]["coordinates"]);
+            put_feature(db, &reduced)?;
+        } else {
+            state.omitted_overview += 1;
+        }
+        Ok(())
+    } else {
+        put_feature(db, feature)
+    }
 }
 fn put_feature(db: &Connection, feature: &Value) -> Result<(), Error> {
     fn bounds(v: &Value, b: &mut [f64; 4]) {
@@ -158,6 +178,9 @@ fn create_store(output: &str) -> Result<Connection, Error> {
         [],
         |r| r.get(0),
     )?;
+    if !initialized && WorldProfile::env()?.is_some() {
+        db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
+    }
     db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE; PRAGMA cache_size=-65536; PRAGMA mmap_size=0; BEGIN IMMEDIATE;")?;
     if initialized {
         return Ok(db);
@@ -175,6 +198,10 @@ fn create_store(output: &str) -> Result<Connection, Error> {
     Ok(db)
 }
 pub fn import(source: &str, output: &str) -> Result<(), Error> {
+    let profile = WorldProfile::env()?;
+    if profile.is_some() && objects::enabled() {
+        return Err("Compact world sources cannot claim full object retention".into());
+    }
     discard_legacy(output)?;
     let db = create_store(output)?;
     let mut state = State::open(&db, source)?;
@@ -222,25 +249,32 @@ pub fn import(source: &str, output: &str) -> Result<(), Error> {
                                     put_object(&db, &v)?;
                                 }
                             }
-                            if let Some(location) = display::node_location(&node) {
-                                db.prepare_cached("INSERT INTO locations VALUES(?,?,?,?,?,?)")?
-                                    .execute(params![
-                                        node.id.0,
-                                        p[0],
-                                        p[1],
-                                        location["category"].as_str(),
-                                        location["kind"].as_str(),
-                                        location.to_string()
-                                    ])?;
-                                if location["kind"] == "place"
-                                    && ["city", "town", "village", "hamlet"]
-                                        .contains(&location["category"].as_str().unwrap_or(""))
-                                {
-                                    db.prepare_cached("INSERT INTO places VALUES(?,?,?,?,?)")?
-                                        .execute(params![node.id.0, p[0], p[0], p[1], p[1]])?;
+                            if profile
+                                .as_ref()
+                                .is_none_or(|p| p.selected(&OsmObj::Node(node.clone())))
+                            {
+                                if let Some(location) = display::node_location(&node) {
+                                    db.prepare_cached("INSERT INTO locations VALUES(?,?,?,?,?,?)")?
+                                        .execute(params![
+                                            node.id.0,
+                                            p[0],
+                                            p[1],
+                                            location["category"].as_str(),
+                                            location["kind"].as_str(),
+                                            location.to_string()
+                                        ])?;
+                                    if location["kind"] == "place"
+                                        && ["city", "town", "village", "hamlet"]
+                                            .contains(&location["category"].as_str().unwrap_or(""))
+                                    {
+                                        db.prepare_cached("INSERT INTO places VALUES(?,?,?,?,?)")?
+                                            .execute(params![node.id.0, p[0], p[0], p[1], p[1]])?;
+                                    }
                                 }
                             }
-                            if node.tags.get("natural").map(|v| v.as_str()) == Some("peak") {
+                            if profile.is_none()
+                                && node.tags.get("natural").map(|v| v.as_str()) == Some("peak")
+                            {
                                 let elevation = node
                                     .tags
                                     .get("ele")
@@ -268,8 +302,14 @@ pub fn import(source: &str, output: &str) -> Result<(), Error> {
                                     .execute([id.0])?;
                                 }
                             }
-                            let class =
-                                areas::class(&r.tags).or_else(|| objects::enabled().then_some(8));
+                            let class = if profile
+                                .as_ref()
+                                .is_none_or(|p| p.selected(&OsmObj::Relation(r.clone())))
+                            {
+                                areas::class(&r.tags).or_else(|| objects::enabled().then_some(8))
+                            } else {
+                                None
+                            };
                             db.prepare_cached("INSERT INTO relations VALUES(?,?,?)")?
                                 .execute(params![r.id.0, class, pack(&r)?])?;
                         }
@@ -332,10 +372,17 @@ pub fn import(source: &str, output: &str) -> Result<(), Error> {
                         if objects::enabled() {
                             put_object(&db, &objects::way(&way, &nodes))?;
                         }
-                        match display::way_feature(&way, &nodes) {
-                            Ok(Some(f)) => put_feature(&db, &f)?,
-                            Ok(None) => {}
-                            Err(()) => state.skipped_ways += 1,
+                        if profile
+                            .as_ref()
+                            .is_none_or(|p| p.selected(&OsmObj::Way(way.clone())))
+                        {
+                            match display::way_feature(&way, &nodes) {
+                                Ok(Some(f)) => {
+                                    store_feature(&db, &f, profile.as_ref(), &mut state)?
+                                }
+                                Ok(None) => {}
+                                Err(()) => state.skipped_ways += 1,
+                            }
                         }
                         Ok(())
                     })();
@@ -443,9 +490,11 @@ pub fn import(source: &str, output: &str) -> Result<(), Error> {
                             .iter()
                             .map(|(k, v)| (k.to_string(), json!(v.as_str())))
                             .collect();
-                        put_feature(
+                        store_feature(
                             &db,
                             &json!({"type":"Feature","geometry":{"type":"MultiPolygon","coordinates":coordinates},"properties":{"id":format!("relation/{id}"),"class":class,"boundaryRefs":boundary_refs,"name":relation.tags.get("name").map(|v|v.as_str()).unwrap_or(""),"tags":tags}}),
+                            profile.as_ref(),
+                            &mut state,
                         )?;
                         state.assembled += 1;
                     }
@@ -595,7 +644,7 @@ pub fn import(source: &str, output: &str) -> Result<(), Error> {
         if check != "ok" {
             return Err(format!("Source database integrity check failed: {check}").into());
         }
-        let stats = json!({"schema":"source-store-v1","coordinates":state.coordinates,"skippedWays":state.skipped_ways,"assembledRelations":state.assembled,"skippedRelations":state.skipped});
+        let stats = json!({"schema":"source-store-v1","coordinates":state.coordinates,"skippedWays":state.skipped_ways,"assembledRelations":state.assembled,"skippedRelations":state.skipped,"worldProfile":profile,"inputPoints":state.input_points,"storedPoints":state.stored_points,"omittedOverviewFeatures":state.omitted_overview});
         db.execute(
             "INSERT INTO metadata VALUES('stats',?)",
             [stats.to_string()],
@@ -605,6 +654,16 @@ pub fn import(source: &str, output: &str) -> Result<(), Error> {
         eprintln!("Source store complete: {stats}");
     }
     db.execute_batch("COMMIT;")?;
+    if profile.is_some() {
+        progress.report(
+            "source-compaction",
+            "Reclaiming compact world preparation scratch pages",
+            0,
+            0,
+            "bytes",
+        );
+        db.execute_batch("PRAGMA incremental_vacuum;")?;
+    }
     drop(db);
     Ok(())
 }

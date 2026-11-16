@@ -1,3 +1,4 @@
+import { canCompactWorld } from "../../../packages/provisioning/src/world-profile";
 import {
   PREPARATION_PRESETS,
   preparationPreset,
@@ -374,6 +375,8 @@ function update() {
       preset?.description ??
       "Your individual choices below define the package.";
     el("boundary-depth-row").hidden = !s.featureKinds.includes("boundaries");
+    el("compact-world-row").hidden =
+      !canCompactWorld(s) || !sourceValue().startsWith("cached:");
     const unavailable =
       preset && preset.fields !== "all"
         ? preset.fields.filter((key) => fields.get(key)?.disabled)
@@ -498,7 +501,7 @@ async function switchPreview() {
   }
 }
 function selection(): PackageSelection {
-  return {
+  const s: PackageSelection = {
     ...(checked("feature-boundaries") &&
     el<HTMLSelectElement>("boundary-depth").value
       ? {
@@ -539,6 +542,13 @@ function selection(): PackageSelection {
     paddingCells: Number(el<HTMLSelectElement>("padding").value),
     maxBytes: NO_SIZE_LIMIT,
   };
+  if (
+    el<HTMLInputElement>("compact-world").checked &&
+    canCompactWorld(s) &&
+    sourceValue().startsWith("cached:")
+  )
+    s.compactWorld = true;
+  return s;
 }
 const request = storageRequest;
 const composition = new Set<string>();
@@ -1040,6 +1050,7 @@ function configureSource() {
     for (const row of el(k).querySelectorAll("label")) row.remove();
   fields.clear();
   el<HTMLSelectElement>("boundary-depth").value = "";
+  el<HTMLInputElement>("compact-world").checked = false;
   el("source").textContent = cached()
     ? (cachedSource()?.name ?? "No verified PBF yet")
     : remotePbf()
@@ -1365,11 +1376,12 @@ export async function startBuilder() {
     el<HTMLSelectElement>("boundary-depth").value = String(
       preset.boundaryMaxAdminLevel ?? "",
     );
+    el<HTMLInputElement>("compact-world").checked = !!preset.compactWorld;
     el<HTMLSelectElement>("preset").value = preset.id;
     update();
     if (preset.world) await switchPreview();
   };
-  for (const id of ["min", "max", "boundary-depth"])
+  for (const id of ["min", "max", "boundary-depth", "compact-world"])
     el(id).addEventListener("input", () => {
       el<HTMLSelectElement>("preset").value = "custom";
       update();
