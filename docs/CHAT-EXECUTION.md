@@ -47,4 +47,6 @@ count on a follow-up query. Workspace preparation took about 0.9 seconds **after
 the archive was opened**; this excludes cold archive verification and is not a
 whole-connection latency claim. The browser connected with the checkbox, restored
 its choice after reload, and kept the message box reachable in a 1280×720 window.
-No model inference was invoked during this acceptance check.
+A composition containing two maps also exposed the Server map selector, which
+switched execution scope successfully. No model inference was invoked during
+this acceptance check.

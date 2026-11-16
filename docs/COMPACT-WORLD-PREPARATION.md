@@ -89,7 +89,7 @@ also retain source coordinates until the existing clipping stage. This validatio
 is **per feature**: adjacent boundaries are not simplified together and can differ
 along shared borders. Use source-detail preparation for precise border/area
 measurements. Existing unsupported relation and oversized-feature limits remain;
-full planet acceptance is still needed.
+the full-source measurements below include sampled acceptance and report omissions.
 
 Generalized features and boundary metadata pages carry `geometryPrecision`:
 
@@ -194,3 +194,78 @@ was slower than the old path; no planet speedup is inferred from its runtime.
 
 References: [Osmium getid](https://docs.osmcode.org/osmium/latest/osmium-getid.html)
 and [geo SimplifyVwPreserve](https://docs.rs/geo/0.33.1/geo/algorithm/simplify_vw/trait.SimplifyVwPreserve.html).
+
+## Full-source measurements, 16 November 2026
+
+Both compact presets were built from the same **2026-10-05 planet PBF**:
+95,244,184,503 bytes (88.70 GiB), SHA-256
+`1f0255832803e73280b634f0cd5767d287a9b63c15220388c7862efca393f9ef`.
+The source PBF was on a MyCloud NAS; writable SQLite stages were on the server's
+local SSD. The server ran Linux x86-64 on an AMD Ryzen 9 4900HS (16 logical CPUs,
+30.77 GiB visible RAM). The map profile was world bounds, z0–6, named city/town
+labels, selected inland water, the separately pinned OSM coastline, and
+administrative levels 1–2 for overview or 1–10 for information visualization.
+
+| Measurement | Country overview | Information visualization |
+| --- | ---: | ---: |
+| Finished Atlas file | 101.68 MiB | 1143.25 MiB |
+| Selected PBF retained | 6.05 GiB | 7.06 GiB |
+| Compact source database retained | 3.05 GiB | 4.75 GiB |
+| Total reusable cache | 9.10 GiB | 11.80 GiB |
+| Peak build footprint, repaired run | 23.10 GiB | 27.87 GiB |
+| Largest observed native-process RSS | 12.95 GiB | 13.83 GiB |
+| Administrative polygons | 251 | 762,798 |
+| Border display records | 244 | 763,406 |
+
+The retained cache includes a reference-complete selected PBF and its generalized
+source database. It is reusable for compatible output builds. Neither the cache
+nor peak footprint includes the unchanged 88.70 GiB planet, shared coastline
+source, older maps or unrelated preparation caches. Peak footprint includes the
+selected input, temporary coordinate/SQLite work, this job's local/NAS workspace
+and output; it is not a measure of temporary files alone. These are sampled
+logical file sizes, taken every ten seconds; short peaks can be missed. Native
+RSS is the largest observed native subprocess, not total service memory.
+No OS caches were dropped, and small diagnostic/client checks ran concurrently.
+These are observations on this host, not new hard storage or time guarantees.
+
+| Phase | Country overview | Information visualization |
+| --- | ---: | ---: |
+| Initial planet selection and reference resolution | 2 h 34 min | 2 h 40 min |
+| Repaired build from saved selected PBF, including ocean preparation | 54 min | 1 h 55 min |
+
+The initial filtering phases ran with selector implementation
+`5b03b51a7f145ae8c0920e42e804b170d1afa87382a04315147779808b621dd7`.
+Country verification exposed the Netherlands point-touching-ring defect after
+the first overview completed. The info job was stopped only after its filtered
+input was committed. The repaired compiler (`aac8eeb378b4`) reused both verified
+input receipts, then rebuilt the source stages and finished both outputs.
+Consequently the repaired-build times exclude planet filtering; adding the
+separately measured phases is an estimate, not one uninterrupted cold run.
+The initial overview took 3 h 29 min end-to-end but used the old area assembler;
+it is superseded by the verified repaired output. A fully warm output-only build
+reusing the completed source databases was not timed here.
+
+Both outputs passed HTTP byte-range reads, source/profile provenance,
+generalized-precision metadata, country-border display and nine sampled water
+blocks at z0, z3 and z6. Country polygon checks covered DE, GB, NL, FI, NO, SE,
+US, CA, BR, ZA, IN, CN, AU and RU; the Netherlands retained 12 exterior polygons
+and 22 holes. The information map additionally exposed local administrative
+polygons near Liechtenstein. Browser inspection confirmed blue ocean, country
+borders and local boundary rendering.
+
+This is a full-planet-source build with sampled output validation, not an
+exhaustive geographic correctness audit. The importer reported these omissions:
+
+- **Country overview:** 898,295 area relations assembled; 726 incomplete or unsupported area relations skipped; 0 ways with missing nodes skipped.
+- **Information visualization:** 1,646,603 area relations assembled; 3,525 incomplete or unsupported area relations skipped; 0 ways with missing nodes skipped.
+
+These counts cover selected water and administrative area relations together;
+they must not be interpreted as counts of missing countries. Open or ambiguous
+relations still need further importer work. OSM IDs and original snapshot
+provenance remain available for investigating them.
+
+The world scan and area assembly still dominate the cold path. The measurements
+show that these presets do not require a terabyte-scale all-capability index.
+They do not eliminate sequential planet reads or the cost of assembling every
+selected administrative level. Changes to source identity, profile or compiler
+can require new stages; changing only an output name can reuse compatible ones.
