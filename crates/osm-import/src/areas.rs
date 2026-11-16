@@ -107,39 +107,93 @@ pub fn flatten(
     Ok(result)
 }
 fn stitch(parts: Vec<Vec<NodeId>>) -> Result<Vec<Vec<NodeId>>, &'static str> {
+    let mut adjacent: HashMap<NodeId, Vec<usize>> = HashMap::new();
+    for (i, part) in parts.iter().enumerate() {
+        if part.len() < 2 {
+            return Err("Short member");
+        }
+        adjacent.entry(part[0]).or_default().push(i);
+        adjacent.entry(*part.last().unwrap()).or_default().push(i);
+    }
+    if adjacent.values().any(|edges| edges.len() % 2 != 0) {
+        return Err("Open or ambiguous ring");
+    }
+    let touching = adjacent.values().any(|edges| edges.len() > 2);
+    for edges in adjacent.values_mut() {
+        edges.reverse();
+    }
     let mut used = vec![false; parts.len()];
     let mut result = Vec::new();
     for i in 0..parts.len() {
         if used[i] {
             continue;
         }
-        used[i] = true;
-        let mut ring = parts[i].clone();
-        if ring.len() < 2 {
-            return Err("Short member");
-        }
-        while ring.first() != ring.last() {
-            let end = *ring.last().unwrap();
-            let candidates: Vec<_> = parts
-                .iter()
-                .enumerate()
-                .filter(|(j, p)| !used[*j] && (p.first() == Some(&end) || p.last() == Some(&end)))
-                .collect();
-            if candidates.len() != 1 {
-                return Err("Open or ambiguous ring");
+        let mut path = vec![parts[i][0]];
+        let mut positions = HashMap::from([(parts[i][0], 0)]);
+        let mut edge = i;
+        loop {
+            used[edge] = true;
+            let part = &parts[edge];
+            let forward = part.first() == path.last();
+            for k in 1..part.len() {
+                let node = part[if forward { k } else { part.len() - 1 - k }];
+                if let Some(&at) = positions.get(&node) {
+                    // Point-touching rings share a junction, not their interiors.
+                    // Close each simple cycle instead of rejecting a degree-four
+                    // junction or producing a self-touching figure-eight ring.
+                    let mut ring = path[at..].to_vec();
+                    ring.push(node);
+                    if ring.len() < 4 {
+                        return Err("Degenerate ring");
+                    }
+                    for removed in path.drain(at + 1..) {
+                        positions.remove(&removed);
+                    }
+                    result.push(ring);
+                } else {
+                    positions.insert(node, path.len());
+                    path.push(node);
+                }
             }
-            let (j, part) = candidates[0];
-            used[j] = true;
-            if part.first() == Some(&end) {
-                ring.extend(part.iter().skip(1));
-            } else {
-                ring.extend(part.iter().rev().skip(1));
+            if path.len() == 1 {
+                break;
+            }
+            let edges = adjacent.get_mut(path.last().unwrap()).unwrap();
+            edge = loop {
+                let next = edges.pop().ok_or("Open or ambiguous ring")?;
+                if !used[next] {
+                    break next;
+                }
+            };
+        }
+    }
+    if touching {
+        // Only recover point-touching cycle components. A cycle in the ring/
+        // junction incidence graph has competing decompositions (e.g. four
+        // distinct paths between two junctions); do not guess its filled area.
+        fn root(parents: &mut [usize], mut n: usize) -> usize {
+            while parents[n] != n {
+                parents[n] = parents[parents[n]];
+                n = parents[n];
+            }
+            n
+        }
+        let mut parents: Vec<_> = (0..result.len()).collect();
+        let mut owners = HashMap::new();
+        for (i, ring) in result.iter().enumerate() {
+            for node in &ring[..ring.len() - 1] {
+                if let Some(&owner) = owners.get(node) {
+                    let a = root(&mut parents, i);
+                    let b = root(&mut parents, owner);
+                    if a == b {
+                        return Err("Ambiguous intersecting rings");
+                    }
+                    parents[a] = b;
+                } else {
+                    owners.insert(*node, i);
+                }
             }
         }
-        if ring.len() < 4 || ring[..ring.len() - 1].iter().collect::<HashSet<_>>().len() < 3 {
-            return Err("Degenerate ring");
-        }
-        result.push(ring);
     }
     Ok(result)
 }
@@ -314,6 +368,77 @@ mod tests {
         assert_eq!(area(&polygons[0][1]), -1.);
         ways.remove(&WayId(2));
         assert!(assemble(&relation, &ways, &|id| nodes.get(id).copied()).is_err());
+    }
+    #[test]
+    fn point_touching_holes_keep_both_rings_independent_of_member_order() {
+        use geo::{LineString, Polygon, Validation};
+        // The Netherlands country relation contains this topology: two inner
+        // rings meet at one node, giving four possible member ends there.
+        let nodes: HashMap<_, _> = [
+            [0., 0.],
+            [10., 0.],
+            [10., 10.],
+            [0., 10.],
+            [2., 2.],
+            [4., 2.],
+            [4., 4.],
+            [2., 4.],
+            [6., 4.],
+            [6., 6.],
+            [4., 6.],
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| (NodeId(i as i64 + 1), p))
+        .collect();
+        let ids = |v: &[i64]| v.iter().copied().map(NodeId).collect::<Vec<_>>();
+        for order in [[11, 12, 13, 14], [11, 13, 14, 12], [14, 12, 11, 13]] {
+            for reversed in 0..16 {
+                let mut ways = HashMap::from([
+                    (WayId(1), ids(&[1, 2, 3, 4, 1])),
+                    (WayId(11), ids(&[5, 6, 7])),
+                    (WayId(12), ids(&[7, 8, 5])),
+                    (WayId(13), ids(&[7, 9, 10])),
+                    (WayId(14), ids(&[10, 11, 7])),
+                ]);
+                for bit in 0..4 {
+                    if reversed & (1 << bit) != 0 {
+                        ways.get_mut(&WayId(11 + bit)).unwrap().reverse();
+                    }
+                }
+                let relation = Relation {
+                    id: RelationId(1),
+                    tags: Tags::new(),
+                    refs: std::iter::once((1, "outer"))
+                        .chain(order.map(|id| (id, "inner")))
+                        .map(|(id, role)| Ref {
+                            member: OsmId::Way(WayId(id)),
+                            role: role.into(),
+                        })
+                        .collect(),
+                };
+                let p = assemble(&relation, &ways, &|id| nodes.get(id).copied()).unwrap();
+                assert_eq!(p.len(), 1);
+                assert_eq!(p[0].len(), 3);
+                assert_eq!(area(&p[0][0]), 100.);
+                assert_eq!(area(&p[0][1]), -4.);
+                assert_eq!(area(&p[0][2]), -4.);
+                assert!(Polygon::new(
+                    LineString::from(p[0][0].clone()),
+                    p[0][1..].iter().cloned().map(LineString::from).collect(),
+                )
+                .is_valid());
+            }
+        }
+    }
+    #[test]
+    fn competing_cycles_are_rejected_instead_of_guessing_filled_area() {
+        let parts = [[1, 3, 2], [1, 4, 2], [1, 5, 2], [1, 6, 2]]
+            .into_iter()
+            .map(|v| v.into_iter().map(NodeId).collect())
+            .collect();
+        assert_eq!(stitch(parts), Err("Ambiguous intersecting rings"));
+        assert!(stitch(vec![vec![NodeId(1), NodeId(2), NodeId(1)]]).is_err());
     }
 }
 
