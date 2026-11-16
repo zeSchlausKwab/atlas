@@ -5,6 +5,11 @@ contract. New semantic schemas are additive. Current readers accept both the
 regional schemas and these paged schemas. Older clients need an update to read
 the new semantic roots; geometry and routing codecs are unchanged.
 
+New server PBF jobs keep covering extracts and indexed source stages in a
+[shared preparation store](REUSABLE-PREPARATION.md). The sections below describe
+the per-map compiler; source assembly can now be skipped when a compatible,
+checksum-verified shared stage exists. Routing and output stages remain per-map.
+
 ## Graph construction
 
 `transport-partitioned` first scans routing references and restrictions into a

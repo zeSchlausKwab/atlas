@@ -1,4 +1,12 @@
 import { copyArchiveBlocks } from "./archive-copy";
+import {
+  preparedSource,
+  type SourceInputScope,
+} from "../../provisioning/src/prepared-source";
+import {
+  PreparationStore,
+  type PreparedLease,
+} from "../../provisioning/src/preparation-store";
 import { boundarySelectionNote } from "../../boundaries/src/selection";
 import { routingAuthority } from "./routing-authority";
 import type { PreparedOcean } from "../../provisioning/src/ocean-source";
@@ -56,6 +64,9 @@ export interface PartitionedOptions {
   progress?: (message: string) => void;
   reserveBytes?: number;
   workers?: number;
+  /** Shared local-disk source stages, independently managed from this job. */
+  preparationStore?: string;
+  inputScope?: SourceInputScope;
 }
 /** Whole-source identity and durable stage artifacts; no per-partition graph identities. */
 export async function compilePartitioned(o: PartitionedOptions) {
@@ -352,8 +363,9 @@ export async function compilePartitioned(o: PartitionedOptions) {
       (needsSem && !state.completed["semantics.atlas"]) ||
       (s.layers.length && !state.completed["display.atlas"]);
     let source: Database | undefined;
+    let sharedSource: PreparedLease | undefined;
     if (needsSource) {
-      const path = await stage("source-v4.sqlite", async (path) => {
+      const buildSource = async (path: string) => {
         await runCompiler(
           [join(ROOT, "target/release/source-store"), o.input, path],
           ROOT,
@@ -368,26 +380,51 @@ export async function compilePartitioned(o: PartitionedOptions) {
               : "0",
           },
         );
-      });
-      source = new Database(path, { readonly: true });
-      source.run(
-        "PRAGMA cache_size=-32768; PRAGMA temp_store=FILE; PRAGMA mmap_size=0;",
-      );
-      const stats = JSON.parse(
-        source
-          .query<
-            { json: string },
-            []
-          >("SELECT json FROM metadata WHERE key='stats'")
-          .get()!.json,
-      );
-      base.areas = {
-        assembledRelations: stats.assembledRelations,
-        skippedRelations: stats.skippedRelations,
       };
-      base.limitations.push(
-        `${stats.assembledRelations} area relations assembled; ${stats.skippedRelations} incomplete or unsupported area relations skipped; ${stats.skippedWays} ways with missing nodes skipped.`,
-      );
+      // Older jobs keep their verified local checkpoint. New jobs share a source
+      // stage whose identity is independent of name, polygon and output options.
+      const path =
+        o.preparationStore && !state.completed["source-v4.sqlite"]
+          ? (sharedSource = await preparedSource({
+              store: new PreparationStore(
+                o.preparationStore,
+                o.reserveBytes ?? 2 * 1024 ** 3,
+              ),
+              input: o.input,
+              inputHash,
+              sourceHash: o.source?.sha256 ?? inputHash,
+              executable: join(ROOT, "target/release/source-store"),
+              objects: s.featureKinds.includes("objects"),
+              scope: o.inputScope,
+              signal,
+              progress,
+            })).path
+          : await stage("source-v4.sqlite", buildSource);
+      try {
+        source = new Database(path, { readonly: true });
+        source.run(
+          "PRAGMA cache_size=-32768; PRAGMA temp_store=FILE; PRAGMA mmap_size=0;",
+        );
+        const stats = JSON.parse(
+          source
+            .query<
+              { json: string },
+              []
+            >("SELECT json FROM metadata WHERE key='stats'")
+            .get()!.json,
+        );
+        base.areas = {
+          assembledRelations: stats.assembledRelations,
+          skippedRelations: stats.skippedRelations,
+        };
+        base.limitations.push(
+          `${stats.assembledRelations} area relations assembled; ${stats.skippedRelations} incomplete or unsupported area relations skipped; ${stats.skippedWays} ways with missing nodes skipped.`,
+        );
+      } catch (error) {
+        source?.close();
+        sharedSource?.release();
+        throw error;
+      }
     }
     try {
       // Finish and receipt source objects before allocating search/label/feature spools.
@@ -848,6 +885,7 @@ export async function compilePartitioned(o: PartitionedOptions) {
         );
     } finally {
       source?.close();
+      sharedSource?.release();
     }
     // Derived stage archives now contain everything needed; release source/fragment spools before assembly.
     for (const name of ["source-v4.sqlite", "display-fragments.sqlite"]) {

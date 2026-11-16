@@ -182,6 +182,22 @@ export function cachedSourceDate(
     ? `20${date[1]}-${date[2]}-${date[3]}`
     : source.lastModified.slice(0, 10);
 }
+/** New cached-source jobs use the bounded shared pipeline, including small maps.
+ * Existing regional checkpoints keep their original compiler on resume.
+ */
+export async function usesPartitionedCachedBuild(
+  selection: PackageSelection,
+  work: string,
+  artifacts?: string,
+) {
+  return !!(
+    planCachedBuild(selection).partitioned ||
+    selection.ocean ||
+    artifacts ||
+    (process.env.ATLAS_PREPARATION_STORE !== "off" &&
+      !(await Bun.file(join(work, "build.json")).exists()))
+  );
+}
 export async function importCachedPbf(
   source: VerifiedBuildSource,
   selection: PackageSelection,
@@ -196,7 +212,7 @@ export async function importCachedPbf(
     throw new Error(
       "Verified PBF changed on disk. Select a verified source again.",
     );
-  if (plan.partitioned || selection.ocean || artifacts)
+  if (await usesPartitionedCachedBuild(selection, work, artifacts))
     return importPartitionedCached(
       source,
       selection,

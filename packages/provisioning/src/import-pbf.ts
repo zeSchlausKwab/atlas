@@ -1,5 +1,6 @@
 import { NO_SIZE_LIMIT } from "./capacity";
-import { mkdir } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
+import { importCachedPbf } from "./cached-build";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { project } from "../../format/src/index";
@@ -54,6 +55,29 @@ export async function importPbf(
         writtenBytes: 0,
       }),
   );
+  if (process.env.ATLAS_PREPARATION_STORE !== "off") {
+    const info = await stat(downloaded.path);
+    return importCachedPbf(
+      {
+        id: plan.id,
+        kind: "regional",
+        name: plan.region.name,
+        url: downloaded.receipt.url,
+        path: downloaded.path,
+        bytes: downloaded.receipt.bytes,
+        sha256: downloaded.receipt.sha256,
+        mtimeMs: info.mtimeMs,
+        lastModified: plan.lastModified,
+        etag: plan.etag ?? "",
+        md5: "",
+        inspectedAt: new Date().toISOString(),
+      },
+      selection,
+      work,
+      signal,
+      report,
+    );
+  }
   const stage = (phase: "extracting" | "compiling", message: string) =>
     report({
       phase,

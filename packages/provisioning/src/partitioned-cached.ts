@@ -1,8 +1,15 @@
-import { prepareWorldInput, usesWorldInput } from "./world-input";
+import {
+  prepareWorldInput,
+  usesWorldInput,
+  WORLD_INPUT_FILTERS,
+} from "./world-input";
+import { PreparationStore, type PreparedLease } from "./preparation-store";
+import { preparedInput } from "./prepared-input";
+import type { SourceInputScope } from "./prepared-source";
 import { prepareOcean } from "./ocean-source";
 import { BUILD_DISK_FLOOR, DISK_RESERVE, BUILD_STOP_MARGIN } from "./capacity";
 import { mkdir, rename, rm, statfs } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   BuildCheckpoints,
@@ -42,6 +49,26 @@ export async function importPartitionedCached(
     name = "area.osm.pbf",
     partial = join(cp.directory, name) + ".part.osm.pbf";
   let area = join(cp.directory, name);
+  const configuredStore = process.env.ATLAS_PREPARATION_STORE;
+  const storeRoot =
+    configuredStore === "off"
+      ? undefined
+      : resolve(configuredStore || join(dirname(work), ".osm-preparation"));
+  if (
+    storeRoot &&
+    [work, artifacts].some((p) => {
+      const child = relative(resolve(p), storeRoot);
+      return (
+        child === "" ||
+        (child !== ".." && !child.startsWith("../") && !child.startsWith("/"))
+      );
+    })
+  )
+    throw new Error(
+      "Shared preparation store must be outside individual job workspaces",
+    );
+  let sharedInput: PreparedLease | undefined;
+  let inputScope: SourceInputScope = { kind: "regional-extract", bounds };
   const filteredWorld = source.kind === "planet" && usesWorldInput(s);
   let completed = 0;
   let lastMeasured: Partial<PreparationProgress> | undefined;
@@ -115,41 +142,61 @@ export async function importPartitionedCached(
         AbortSignal.any([signal, abort.signal]),
         (line) => progress(line, "extracting"),
       );
+      inputScope = {
+        kind: "filtered-world",
+        filters: [...WORLD_INPUT_FILTERS],
+      };
     } else if (!(await cp.reusable(name, hashProgress, signal))) {
       await check();
-      progress(
-        "Extracting selected area from the verified local PBF (three passes)…",
-        "extracting",
-      );
-      await runCompiler(
-        [
-          "osmium",
-          "extract",
-          source.path,
-          `--bbox=${bounds.join(",")}`,
-          "--strategy=smart",
-          "-S",
-          s.featureKinds.includes("boundaries")
-            ? "types=multipolygon,restriction,boundary"
-            : "types=multipolygon,restriction",
-          "--set-bounds",
-          "--overwrite",
-          "--progress",
-          "-o",
-          partial,
-        ],
-        ROOT,
-        AbortSignal.any([signal, abort.signal]),
-        (line) => progress(line, "extracting"),
-      );
-      await runCompiler(
-        ["osmium", "check-refs", partial],
-        ROOT,
-        signal,
-        (line) => progress(line, "extracting"),
-      );
-      await rename(partial, area);
-      await cp.complete(name);
+      if (storeRoot) {
+        sharedInput = await preparedInput({
+          store: new PreparationStore(storeRoot, BUILD_DISK_FLOOR),
+          source,
+          bounds,
+          pin: join(work, "shared-input.json"),
+          signal: AbortSignal.any([signal, abort.signal]),
+          progress: (line) => progress(line, "extracting"),
+        });
+        area = sharedInput.path;
+        inputScope = {
+          kind: "regional-extract",
+          bounds: sharedInput.receipt.recipe.parameters.bounds as typeof bounds,
+        };
+      } else {
+        progress(
+          "Extracting selected area from the verified local PBF (three passes)…",
+          "extracting",
+        );
+        await runCompiler(
+          [
+            "osmium",
+            "extract",
+            source.path,
+            `--bbox=${bounds.join(",")}`,
+            "--strategy=smart",
+            "-S",
+            s.featureKinds.includes("boundaries")
+              ? "types=multipolygon,restriction,boundary"
+              : "types=multipolygon,restriction",
+            "--set-bounds",
+            "--overwrite",
+            "--progress",
+            "-o",
+            partial,
+          ],
+          ROOT,
+          AbortSignal.any([signal, abort.signal]),
+          (line) => progress(line, "extracting"),
+        );
+        await runCompiler(
+          ["osmium", "check-refs", partial],
+          ROOT,
+          signal,
+          (line) => progress(line, "extracting"),
+        );
+        await rename(partial, area);
+        await cp.complete(name);
+      }
     }
     progress("Verified regional PBF is ready; compiling bounded stages…");
     await runCompiler(
@@ -172,6 +219,8 @@ export async function importPartitionedCached(
       output: join(artifacts, "source.atlas"),
       artifacts: join(artifacts, "compiler"),
       work: join(work, "compiler"),
+      preparationStore: storeRoot,
+      inputScope,
       selection: s,
       signal: AbortSignal.any([signal, abort.signal]),
       reserveBytes: BUILD_DISK_FLOOR,
@@ -187,10 +236,10 @@ export async function importPartitionedCached(
           { url: source.url, bytes: source.bytes, sha256: source.sha256 },
         ],
         extraction: {
-          bounds,
+          bounds: inputScope.bounds ?? bounds,
           strategy: filteredWorld
             ? "world-families-v1; osmium tags-filter with referenced geometry; original OSM identities; display/labels clipped to supported world extent"
-            : s.featureKinds.includes("boundaries")
+            : sharedInput || s.featureKinds.includes("boundaries")
               ? "smart; types=multipolygon,restriction,boundary; partitioned-build-v1"
               : "smart; types=multipolygon,restriction; partitioned-build-v1",
           sourceDate: cachedSourceDate(source),
@@ -201,6 +250,7 @@ export async function importPartitionedCached(
     throw failure ?? e;
   } finally {
     clearInterval(timer);
+    sharedInput?.release();
     await rm(partial, { force: true });
   }
 }

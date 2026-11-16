@@ -125,6 +125,11 @@ files or server code. See [server/client configuration](docs/SERVER-CLIENT.md).
 
 ## Amend an existing map
 
+New PBF preparations can reuse a covering extract and indexed source geometry
+across different maps, zoom ranges and capability choices. The original PBF
+remains authoritative. See [reusable OSM preparation](docs/REUSABLE-PREPARATION.md)
+for retention, configuration, storage management and a reproducible local proof.
+
 Each map card has **Capabilities to serve** checkboxes. Checked capabilities marked
 **In file** already exist; selecting **Build when applied** queues construction of
 missing data. **Review changes** shows dependencies; **Apply & queue** creates a new,

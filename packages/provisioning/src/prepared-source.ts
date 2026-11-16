@@ -1,0 +1,130 @@
+import { Database } from "bun:sqlite";
+import { realpath, rm, stat } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { fileHash } from "../../cli/src/source";
+import { runCompiler } from "./process";
+import { PreparationStore, type PreparationRecipe } from "./preparation-store";
+
+export interface SourceInputScope {
+  kind: "provided-pbf" | "regional-extract" | "filtered-world";
+  bounds?: [number, number, number, number];
+  filters?: string[];
+}
+/** Source-stage retention is independent of the output map's display selection.
+ * Full object retention is optional and explicit, never inferred from a layer.
+ * Routing still reads the verified PBF; this database is not a routing graph.
+ */
+export async function preparedSource(o: {
+  store: PreparationStore;
+  input: string;
+  inputHash: string;
+  sourceHash: string;
+  executable: string;
+  objects: boolean;
+  scope?: SourceInputScope;
+  signal: AbortSignal;
+  progress: (message: string) => void;
+}) {
+  const implementation = await fileHash(o.executable, undefined, o.signal);
+  const recipe = (objects: boolean): PreparationRecipe => ({
+    stage: "osm-source",
+    version: 1,
+    source: o.sourceHash,
+    implementation,
+    inputs: { pbf: o.inputHash },
+    parameters: { objects },
+    retention: {
+      schema: "atlas-source-sqlite-v4",
+      input: { ...(o.scope ?? { kind: "provided-pbf" }) },
+      geometry:
+        "whole source geometry; importer-reported missing members and unsupported areas",
+      features: "display classes and administrative boundaries",
+      locations:
+        "named locations, explicit addresses and source street geometry",
+      peaks: "mapped peaks with known or unknown tagged elevations",
+      objects: objects
+        ? "tagged nodes; all ways; relations with ordered references and original tags"
+        : "not retained",
+      omissions: [
+        "per-object OSM versions and timestamps",
+        "standalone untagged coordinate nodes",
+        "external elevation and imagery",
+      ],
+      routing: "requires the input PBF; graph preparation remains separate",
+    },
+  });
+  // Full-object mode also assembles additional semantic relations. Until the
+  // importer separates those views, retain exact profile matching rather than
+  // treating richer retention as an interchangeable geometric superset.
+  const selected = recipe(o.objects);
+  return o.store.acquire(
+    selected,
+    async (path, work, signal) => {
+      // The receipt is the publication boundary. Keep the native cursor at a stable
+      // path even if cancellation happens during the final checksum/publication.
+      const database = path;
+      const s = await stat(o.input);
+      const location = JSON.stringify({
+        path: await realpath(o.input),
+        bytes: s.size,
+        mtimeMs: s.mtimeMs,
+      });
+      const locationPath = join(work, "input.json");
+      // Native cursors pin the physical file as well as its hash. If an identical
+      // input moved, only unfinished derived work is discarded; receipts survive.
+      if (
+        (await Bun.file(locationPath).exists()) &&
+        (await Bun.file(locationPath).text()) !== location
+      ) {
+        for (const suffix of ["", "-journal", ".coordinates"])
+          await rm(database + suffix, { force: true });
+      }
+      await Bun.write(locationPath, location);
+      await runCompiler(
+        [o.executable, o.input, database],
+        dirname(o.executable),
+        signal,
+        o.progress,
+        {
+          ...process.env,
+          TMPDIR: work,
+          ATLAS_SOURCE_HASH: o.inputHash,
+          ATLAS_SOURCE_OBJECTS: selected.parameters.objects ? "1" : "0",
+        },
+      );
+      const after = await stat(o.input);
+      if (
+        s.size !== after.size ||
+        s.mtimeMs !== after.mtimeMs ||
+        s.ino !== after.ino
+      )
+        throw new Error(
+          "Input PBF changed while preparing its shared source store",
+        );
+      const db = new Database(database, { readonly: true });
+      try {
+        const state = db
+          .query<
+            { state: string },
+            []
+          >("SELECT state FROM source_checkpoint WHERE id=1")
+          .get();
+        const stats = db
+          .query<
+            { json: string },
+            []
+          >("SELECT json FROM metadata WHERE key='stats'")
+          .get();
+        if (!state || JSON.parse(state.state).stage !== 7 || !stats)
+          throw new Error(
+            "Source importer did not finish its indexed source stage",
+          );
+      } finally {
+        db.close();
+      }
+      signal.throwIfAborted();
+    },
+    o.signal,
+    o.progress,
+  );
+}

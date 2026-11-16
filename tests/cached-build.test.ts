@@ -6,6 +6,7 @@ import {
   planCachedBuild,
   ownsDetailTile,
   DETAIL_PARTITION_ZOOM,
+  usesPartitionedCachedBuild,
 } from "../packages/provisioning/src/cached-build";
 import {
   verifiedSource,
@@ -36,6 +37,28 @@ const selection: PackageSelection = {
   paddingCells: 1,
   maxBytes: 8 * 1024 ** 3,
 };
+test("new small jobs share preparation while legacy regional checkpoints retain their compiler", async () => {
+  const dir = await mkdtemp("/tmp/atlas-pipeline-choice-");
+  const old = process.env.ATLAS_PREPARATION_STORE;
+  const small = { ...selection, maxZoom: 6, profiles: [] };
+  try {
+    delete process.env.ATLAS_PREPARATION_STORE;
+    expect(planCachedBuild(small).partitioned).toBeFalsy();
+    expect(await usesPartitionedCachedBuild(small, dir)).toBe(true);
+    await Bun.write(`${dir}/build.json`, "{}");
+    expect(await usesPartitionedCachedBuild(small, dir)).toBe(false);
+    await rm(`${dir}/build.json`);
+    process.env.ATLAS_PREPARATION_STORE = "off";
+    expect(await usesPartitionedCachedBuild(small, dir)).toBe(false);
+    expect(
+      await usesPartitionedCachedBuild(small, dir, `${dir}/artifacts`),
+    ).toBe(true);
+  } finally {
+    if (old === undefined) delete process.env.ATLAS_PREPARATION_STORE;
+    else process.env.ATLAS_PREPARATION_STORE = old;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 test("regional plan has exclusive detail-tile ownership across every partition seam", () => {
   const plan = planCachedBuild(selection);
   expect(plan.partitions.length).toBeGreaterThan(1);

@@ -31,7 +31,7 @@ import {
 } from "../../packages/provisioning/src/amend";
 import {
   importCachedPbf,
-  planCachedBuild,
+  usesPartitionedCachedBuild,
   type VerifiedBuildSource,
 } from "../../packages/provisioning/src/cached-build";
 import { rm, rename } from "node:fs/promises";
@@ -379,8 +379,14 @@ process.on(
               )
             : data.source;
         if (
-          data.cachedSource &&
-          (planCachedBuild(data.selection).partitioned || data.workspace)
+          (data.cachedSource ||
+            (data.sourcePlan &&
+              process.env.ATLAS_PREPARATION_STORE !== "off")) &&
+          (await usesPartitionedCachedBuild(
+            data.selection,
+            work,
+            data.workspace?.artifacts,
+          ))
         ) {
           // The partitioned compiler already applies the exact capability/polygon selection.
           // Move the completed archive; avoid rewriting Europe through the regional excerpt path.
