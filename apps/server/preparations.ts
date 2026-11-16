@@ -922,6 +922,13 @@ export class Preparations {
       ? await verifiedSource(this.sourceDirectory, cachedId)
       : undefined;
     if (
+      (value as PackageSelection)?.compactInputId !== undefined &&
+      cached?.kind !== "planet"
+    )
+      throw new Error(
+        "A compact input pin requires the verified cached planet source",
+      );
+    if (
       [extra?.cachedSourceId, extra?.sourcePlanId, extra?.sourceAtlasId].filter(
         Boolean,
       ).length > 1

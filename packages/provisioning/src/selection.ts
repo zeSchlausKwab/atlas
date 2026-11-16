@@ -31,6 +31,8 @@ import {
 export interface PackageSelection {
   /** Explicit lossy world profile: early selection and generalized geometry. */
   compactWorld?: boolean;
+  /** Explicitly reuse this verified compact input recipe, including its original selector identity. */
+  compactInputId?: string;
   /** Optional administrative depth; does not simplify retained polygons. */
   boundaryMaxAdminLevel?: number;
   /** Optional, pinned server-configured assembled ocean source. */
@@ -138,6 +140,15 @@ export function validateSelectionScope(
   if (!value || typeof value !== "object")
     throw new Error("Invalid package selection");
   const s = value as PackageSelection;
+  if (
+    s.compactInputId !== undefined &&
+    (typeof s.compactInputId !== "string" ||
+      !/^[a-f0-9]{64}$/.test(s.compactInputId) ||
+      s.compactWorld !== true)
+  )
+    throw new Error(
+      "A compact input pin requires compact world preparation and a valid preparation identity",
+    );
   if (
     s.boundaryMaxAdminLevel !== undefined &&
     (!Number.isInteger(s.boundaryMaxAdminLevel) ||

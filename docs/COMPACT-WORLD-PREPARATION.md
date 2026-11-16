@@ -129,6 +129,24 @@ source checkpoints; incomplete selection restarts. Receipts are hash-verified on
 reuse. Explicit eviction uses the existing preparation-store command. No planet
 cache is created just because a preset is selected.
 
+For a compiler repair, the host preparation API also accepts an explicit
+`compactInputId` alongside `compactWorld: true` and `cachedSourceId`. This pins
+an existing completed `osm-world-input` v2 receipt. The original planet hash and
+every profile parameter must match, and the artifact is checksum-verified under
+a lease before use. A missing, corrupt or incompatible pin fails without
+rescanning the planet. The pin retains the original selector implementation
+identity; it does not relabel old bytes as output from the new selector. The new
+source compiler still gets its own cache identity. The archive's extraction
+provenance records the input receipt, content hash and selector hash.
+
+This recovery option is useful when selection is sound but assembly needs a
+fix. For example, Netherlands relation `2323309` contains inner rings touching
+at one node. The importer now separates these simple cycles instead of rejecting
+the whole country. Open rings and ambiguous competing cycles still fail.
+The synthetic regression checks member order/direction permutations. A
+reference-complete sample from the pinned 2026-10-05 planet verifies that the
+Netherlands' 12 exterior polygons and 22 holes assemble successfully.
+
 Compact estimates use a selected-input model instead of expanding the entire
 planet into a source database. They remain **uncalibrated planning ranges**, not
 measured requirements or hard limits. The first full-source scan is still shown.

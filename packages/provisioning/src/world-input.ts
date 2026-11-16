@@ -28,7 +28,45 @@ export async function prepareCompactWorldInput(
   profile: WorldProfile,
   signal: AbortSignal,
   progress: (message: string) => void,
+  pinnedInputId?: string,
 ) {
+  if (pinnedInputId !== undefined) {
+    if (!/^[a-f0-9]{64}$/.test(pinnedInputId))
+      throw new Error("Invalid compact input pin");
+    // An explicit pin selects the old recipe as an input, not as the output of
+    // today's selector. Keep its original implementation identity and verify
+    // the complete artifact while holding the normal store lease.
+    const entry = (await store.list()).find(
+      (item) => item.id === pinnedInputId,
+    );
+    const recipe = entry?.receipt?.recipe;
+    if (
+      !recipe ||
+      recipe.stage !== "osm-world-input" ||
+      recipe.version !== 2 ||
+      recipe.source !== source.sha256 ||
+      recipe.inputs.pbf !== source.sha256 ||
+      recipe.retention.profile !== "compact-world-v1" ||
+      Object.keys(recipe.parameters).length !== Object.keys(profile).length ||
+      Object.entries(profile).some(
+        ([key, value]) => recipe.parameters[key] !== value,
+      )
+    )
+      throw new Error(
+        "Pinned compact input is unavailable or does not match this PBF and world profile",
+      );
+    progress(`Using explicitly pinned compact input ${pinnedInputId}`);
+    return store.acquire(
+      recipe,
+      async () => {
+        throw new Error(
+          "Pinned compact input is unavailable; choose an existing verified input or remove the pin to select again",
+        );
+      },
+      signal,
+      progress,
+    );
+  }
   const root = fileURLToPath(new URL("../../../", import.meta.url));
   const executable = join(root, "target/release/world-select"),
     osmium = Bun.which("osmium");

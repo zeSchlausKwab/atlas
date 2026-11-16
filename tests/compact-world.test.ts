@@ -4,7 +4,10 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { fileHash } from "../packages/cli/src/source";
 import { prepareCompactWorldInput } from "../packages/provisioning/src/world-input";
-import { PreparationStore } from "../packages/provisioning/src/preparation-store";
+import {
+  PreparationStore,
+  type PreparationRecipe,
+} from "../packages/provisioning/src/preparation-store";
 import { preparedSource } from "../packages/provisioning/src/prepared-source";
 import {
   worldProfile,
@@ -43,6 +46,66 @@ const s: PackageSelection = {
   compactWorld: true,
 };
 const profile = worldProfile(s)!;
+test("explicit compact input pins verify content and exact provenance without invoking a newer selector", async () => {
+  const root = await mkdtemp("/tmp/atlas-compact-pin-test-");
+  try {
+    const store = new PreparationStore(root);
+    const source = { sha256: "a".repeat(64) } as VerifiedBuildSource;
+    const signal = new AbortController().signal;
+    const recipe: PreparationRecipe = {
+      stage: "osm-world-input",
+      version: 2,
+      source: source.sha256,
+      implementation: "b".repeat(64),
+      inputs: { pbf: source.sha256, osmium: "c".repeat(64) },
+      parameters: { ...profile },
+      retention: { profile: "compact-world-v1" },
+    };
+    let builds = 0;
+    const saved = await store.acquire(recipe, async (path) => {
+      builds++;
+      await Bun.write(path, "verified fixture bytes");
+    });
+    saved.release();
+    const pin = (id: string, p = profile, src = source) =>
+      prepareCompactWorldInput(src, store, p, signal, () => {}, id);
+    const reused = await pin(saved.receipt.id);
+    expect(reused.reused).toBe(true);
+    expect(reused.receipt).toEqual(saved.receipt);
+    expect(builds).toBe(1);
+    reused.release();
+    await expect(
+      pin(saved.receipt.id, { ...profile, maxAdminLevel: 10 }),
+    ).rejects.toThrow("does not match");
+    await expect(
+      pin(saved.receipt.id, profile, { ...source, sha256: "d".repeat(64) }),
+    ).rejects.toThrow("does not match");
+    await expect(pin("e".repeat(64))).rejects.toThrow("unavailable");
+    await expect(pin("../receipt")).rejects.toThrow("Invalid");
+    for (const change of [
+      { stage: "osm-source" },
+      { version: 1 },
+      { inputs: { pbf: "d".repeat(64) } },
+      { parameters: { ...profile, extra: true } },
+      { retention: { profile: "full" } },
+    ]) {
+      const other = await store.acquire(
+        { ...recipe, ...change },
+        async (path) => {
+          await Bun.write(path, "other bytes");
+        },
+      );
+      other.release();
+      await expect(pin(other.receipt.id)).rejects.toThrow("does not match");
+    }
+    await Bun.write(saved.path, "corrupt fixture bytes!");
+    await expect(pin(saved.receipt.id)).rejects.toThrow("changed on disk");
+    await store.remove(saved.receipt.id);
+    await expect(pin(saved.receipt.id)).rejects.toThrow("unavailable");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 const executable = resolve("target/release/source-store");
 const native = !!Bun.which("osmium") && (await Bun.file(executable).exists());
 async function run(args: string[]) {

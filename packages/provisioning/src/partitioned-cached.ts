@@ -153,6 +153,7 @@ export async function importPartitionedCached(
           compact,
           AbortSignal.any([signal, abort.signal]),
           (line) => progress(line, "extracting"),
+          s.compactInputId,
         );
         area = sharedInput.path;
         inputScope = {
@@ -265,7 +266,7 @@ export async function importPartitionedCached(
           bounds: inputScope.bounds ?? bounds,
           strategy: filteredWorld
             ? compact
-              ? "compact-world-v1; selected OSM roots and geometry dependencies; early generalized source geometry; original OSM IDs and tags"
+              ? `compact-world-v1; selected OSM roots and geometry dependencies; early generalized source geometry; original OSM IDs and tags; input receipt ${sharedInput!.receipt.id}; input SHA-256 ${sharedInput!.receipt.sha256}; selector ${sharedInput!.receipt.recipe.implementation}`
               : "world-families-v1; osmium tags-filter with referenced geometry; original OSM identities; display/labels clipped to supported world extent"
             : sharedInput || s.featureKinds.includes("boundaries")
               ? "smart; types=multipolygon,restriction,boundary; partitioned-build-v1"
