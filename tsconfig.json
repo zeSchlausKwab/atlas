@@ -20,6 +20,7 @@
     "scripts/**/*.ts",
     "tests/**/*.ts",
     "experiments/river-reach/*.ts",
+    "experiments/regional-scene/*.ts",
     "deploy/**/*.ts"
   ]
 }

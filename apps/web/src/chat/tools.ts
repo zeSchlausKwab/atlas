@@ -23,6 +23,8 @@ import { ChatDataClient } from "./data-client";
 import { ChatInsights } from "./insights";
 import { ChatLayers } from "./layers";
 import { CodeClient } from "./code-client";
+import { hasRegion } from "../../../../packages/scene/src/regional";
+import { sceneSpecs } from "../../../../packages/scene/src/tools";
 export class ChatTools implements AgentTools {
   readonly code = new CodeClient();
   readonly data: ChatDataClient;
@@ -118,6 +120,12 @@ export class ChatTools implements AgentTools {
         name: r.index.manifest.name,
         snapshot: r.index.manifest.snapshot,
         sourceRevision: r.index.manifest.source.sha256,
+        ...(this.mode === "device" && hasRegion(r.index.manifest)
+          ? {
+              regionalScene:
+                "Use scene_read for the directory and its evidence pages, then scene_geometry and map_draw for grounded drawings.",
+            }
+          : {}),
         bounds: r.index.manifest.bounds,
         capabilities: r.index.manifest.capabilities,
         featureKinds: r.index.manifest.featureKinds,
@@ -178,7 +186,13 @@ export class ChatTools implements AgentTools {
           parameters: d.inputSchema,
         },
       })),
-      ...chatSpecs.map(([name, description, parameters]) => ({
+      ...[
+        ...chatSpecs,
+        ...(this.mode === "device" &&
+        this.readers.some((r) => hasRegion(r.index.manifest))
+          ? sceneSpecs
+          : []),
+      ].map(([name, description, parameters]) => ({
         type: "function" as const,
         function: {
           name,
@@ -230,7 +244,11 @@ export class ChatTools implements AgentTools {
       for (const f of i.families)
         requirePurpose(f === "locations" ? "search" : "features");
     if (name === "search" || name === "reverse") requirePurpose("search");
-    if (name === "place_geometry" || name.startsWith("boundary_"))
+    if (
+      name === "place_geometry" ||
+      name.startsWith("boundary_") ||
+      name.startsWith("scene_")
+    )
       requirePurpose("features");
     if (name === "route" || name === "isochrone") requirePurpose("routing");
     let result: any;

@@ -1,3 +1,4 @@
+import { hasRegion } from "../../../../packages/scene/src/regional";
 import type { RemoteOperations } from "../../../../packages/operations/src/index";
 import type { BrowserAcquisition } from "../acquisition-client";
 import { RecipePanel } from "./recipe-panel";
@@ -197,6 +198,20 @@ function AssistantMessage() {
     </MessagePrimitive.Root>
   );
 }
+const regionalPrompts = [
+  [
+    "Make a three-panel water postcard",
+    "Create a three-panel map postcard called Ways of meeting water. Read the regional scene. Draw the mapped island in Vienna, one bridge in Bratislava and a reedbed on Neusiedler See / Fertő. Give each panel a short caption and cite its OSM ID.",
+  ],
+  [
+    "Draw an imaginary ferry festival",
+    "On the Vienna reach, imagine 80 passengers on the west passage and 40 on the east. Draw both prepared passages, use a distinct color for each, and label the scenario counts. Explain which passes under the mapped bridge and which conditions are unknown.",
+  ],
+  [
+    "Find where the map falls silent",
+    "Compare what the scene establishes about walking across the Vienna island paving, passing beneath a Bratislava bridge and paddling from a lake marina to a reedbed. Draw one piece of mapped evidence for each and name the first fact you would need to check in the field.",
+  ],
+] as const;
 export function mountChat(
   element: HTMLElement,
   map: WorkspaceMap,
@@ -247,6 +262,8 @@ export function mountChat(
         return false;
       }
     });
+    const showRegionalPrompts =
+      !serverMode && readers.some((r) => hasRegion(r.index.manifest));
     const [executionReady, setExecutionReady] = useState(!serverMode);
     const [serverIndex, setServerIndex] = useState(tools.data.serverIndex);
     const [changingMode, setChangingMode] = useState(false);
@@ -550,7 +567,21 @@ export function mountChat(
         </details>
         <ThreadPrimitive.Root className="chat-thread">
           <ThreadPrimitive.Viewport className="chat-viewport">
-            {!state.messages.length && (
+            {!state.messages.length && showRegionalPrompts && (
+              <div className="chat-welcome">
+                <p className="eyebrow">TRY A QUESTION</p>
+                {regionalPrompts.map(([title, prompt]) => (
+                  <button
+                    key={title}
+                    disabled={!available || changingMode || !executionReady}
+                    onClick={() => void agent.send(prompt)}
+                  >
+                    {title} <span>↗</span>
+                  </button>
+                ))}
+              </div>
+            )}
+            {!state.messages.length && !showRegionalPrompts && (
               <div className="chat-welcome">
                 <p className="eyebrow">TRY A QUESTION</p>
                 <button

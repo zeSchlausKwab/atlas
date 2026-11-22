@@ -39,6 +39,11 @@ import {
   fieldContours,
   type SampledField,
 } from "../../spatial/src/fields";
+import {
+  hasRegion,
+  sceneDrawing,
+  sceneSummary,
+} from "../../scene/src/regional";
 export class ChatDataRuntime {
   private readonly fields = new Map<
     string,
@@ -144,7 +149,33 @@ export class ChatDataRuntime {
     const start = performance.now(),
       before = this.bytesRead;
     let value: any;
-    if (name === "recipe_define") value = this.recipes.define(input);
+    if (name === "scene_read" || name === "scene_geometry") {
+      const sources = this.readers.filter(
+        (r) =>
+          hasRegion(r.index.manifest) &&
+          (!input.dataset || r.index.manifest.snapshot === input.dataset),
+      );
+      if (sources.length !== 1)
+        throw Error(
+          "Choose exactly one compatible regional scene by dataset snapshot.",
+        );
+      const r = sources[0];
+      const snapshot = r.index.manifest.snapshot;
+      if (name === "scene_read")
+        value = { snapshot, ...(await sceneSummary(r, input.area)) };
+      else {
+        const fc = await sceneDrawing(r, input.area, input.ids);
+        signal.throwIfAborted();
+        value = this.results.save(fc, {
+          operation: name,
+          snapshot,
+          source: r.index.manifest.source.sha256,
+          area: input.area,
+          ids: input.ids,
+          scope: "prepared-regional-scene",
+        });
+      }
+    } else if (name === "recipe_define") value = this.recipes.define(input);
     else if (name === "recipe_run")
       value = await this.recipes.run(
         input.recipe,

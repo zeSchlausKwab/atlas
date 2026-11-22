@@ -279,6 +279,8 @@ existing coastal package while preserving its routing, search and other layers.
 
 ## Try the demo
 
+The [regional AI scene experiment](experiments/regional-scene/README.md) opens Vienna, Bratislava and Neusiedler See / Fertő in Atlas chat with drawable OSM landmarks and prepared spatial relationships.
+
 The wider sidebar has **Explore**, **Route**, **Extract**, **Offline**, **Style**, and **Data** tabs. **Run tools on** switches between this device and the server for routing, forward/reverse geocoding, peak queries, feature extraction and offline export. Local files use this device. The Data tab enables each optional capability without preloading its data.
 
 **Extract** adds buildings, water, railways, roads or landscape areas from the current view as a selectable overlay. Click shapes or list entries, inspect their OSM tags, then download the selection as GeoJSON or polylines. Full source shapes and courtyard holes are preserved. Use an optional exact tag filter such as `water=lake`, `water=oxbow` or `railway=tram`. Source geometry loads only when requested.

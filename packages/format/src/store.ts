@@ -21,6 +21,7 @@ const eligible = (key: string) =>
   key.startsWith("search/") ||
   key.startsWith("features/") ||
   key.startsWith("scene/river-reach/") ||
+  key.startsWith("scene/regional/") ||
   key.startsWith("boundaries/") ||
   key.startsWith("boundary-display/") ||
   key.startsWith("objects/") ||
