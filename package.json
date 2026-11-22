@@ -43,6 +43,7 @@
     "demo:workspace": "bun scripts/workspace-demo.ts",
     "benchmark:addresses": "bun scripts/benchmark-addresses.ts",
     "verify:workspace-build": "bun scripts/verify-workspace-build.ts",
+    "demo:river-reach": "bun experiments/river-reach/run.ts",
     "demo:pair": "bun scripts/two-chunk-demo.ts",
     "benchmark:hashtree": "bun scripts/benchmark-hashtree.ts",
     "source:register": "bun scripts/register-source.ts",

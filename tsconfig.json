@@ -19,6 +19,7 @@
     "packages/**/*.ts",
     "scripts/**/*.ts",
     "tests/**/*.ts",
+    "experiments/river-reach/*.ts",
     "deploy/**/*.ts"
   ]
 }

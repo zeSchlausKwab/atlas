@@ -20,6 +20,7 @@ const eligible = (key: string) =>
   key.startsWith("labels/") ||
   key.startsWith("search/") ||
   key.startsWith("features/") ||
+  key.startsWith("scene/river-reach/") ||
   key.startsWith("boundaries/") ||
   key.startsWith("boundary-display/") ||
   key.startsWith("objects/") ||

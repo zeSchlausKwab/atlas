@@ -44,7 +44,11 @@ export function purposeOf(key: string): TransferPurpose {
     key.startsWith("boundary-display/")
   )
     return "map";
-  if (key.startsWith("boundaries/") || key.startsWith("objects/"))
+  if (
+    key.startsWith("boundaries/") ||
+    key.startsWith("objects/") ||
+    key.startsWith("scene/river-reach/")
+  )
     return "features";
   if (key.startsWith("features/") && key !== "features/geojson")
     return "features";
