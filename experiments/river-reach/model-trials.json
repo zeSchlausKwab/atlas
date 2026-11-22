@@ -1,0 +1,133 @@
+{
+  "modelWeights": "DeepSeek-R1-Distill-Qwen-14B Q4_K_M",
+  "modelFileSha256": "67a7933cf2ad596a393c8e13b30bc4da2d50b283e250b78554aed18817eca31c",
+  "runtime": "Local llama-server, LM Studio llama.cpp backend 2.79.0, 8192-token context, 1 slot",
+  "model": "river-pilot",
+  "seed": 24,
+  "temperature": 0,
+  "maxTokens": 1024,
+  "trials": [
+    {
+      "task": "walk",
+      "arm": "lookup",
+      "correct": 2,
+      "total": 4,
+      "answer": {
+        "straight": "yes",
+        "customerOpen": "yes",
+        "closedExit": "yes",
+        "noncustomer": "no"
+      },
+      "expected": {
+        "straight": "no",
+        "customerOpen": "yes",
+        "closedExit": "no",
+        "noncustomer": "no"
+      },
+      "promptTokens": 501,
+      "completionTokens": 697,
+      "finish": "stop"
+    },
+    {
+      "task": "walk",
+      "arm": "scene",
+      "correct": 3,
+      "total": 4,
+      "answer": {
+        "straight": "yes",
+        "customerOpen": "yes",
+        "closedExit": "no",
+        "noncustomer": "no"
+      },
+      "expected": {
+        "straight": "no",
+        "customerOpen": "yes",
+        "closedExit": "no",
+        "noncustomer": "no"
+      },
+      "promptTokens": 156,
+      "completionTokens": 608,
+      "finish": "stop"
+    },
+    {
+      "task": "water",
+      "arm": "scene",
+      "correct": 4,
+      "total": 4,
+      "answer": {
+        "fasterA": "west",
+        "fasterB": "east",
+        "underBridge": "west",
+        "knownDepth": "no"
+      },
+      "expected": {
+        "fasterA": "west",
+        "fasterB": "east",
+        "underBridge": "west",
+        "knownDepth": "no"
+      },
+      "promptTokens": 472,
+      "completionTokens": 826,
+      "finish": "stop"
+    },
+    {
+      "task": "water",
+      "arm": "lookup",
+      "correct": 4,
+      "total": 4,
+      "answer": {
+        "fasterA": "west",
+        "fasterB": "east",
+        "underBridge": "west",
+        "knownDepth": "no"
+      },
+      "expected": {
+        "fasterA": "west",
+        "fasterB": "east",
+        "underBridge": "west",
+        "knownDepth": "no"
+      },
+      "promptTokens": 2728,
+      "completionTokens": 967,
+      "finish": "stop"
+    },
+    {
+      "task": "flow",
+      "arm": "lookup",
+      "correct": 3,
+      "total": 3,
+      "answer": {
+        "westPixels": "8",
+        "eastPixels": "2",
+        "observed": "no"
+      },
+      "expected": {
+        "westPixels": "8",
+        "eastPixels": "2",
+        "observed": "no"
+      },
+      "promptTokens": 2678,
+      "completionTokens": 729,
+      "finish": "stop"
+    },
+    {
+      "task": "flow",
+      "arm": "scene",
+      "correct": 2,
+      "total": 3,
+      "answer": {
+        "westPixels": "8",
+        "eastPixels": "2",
+        "observed": "yes"
+      },
+      "expected": {
+        "westPixels": "8",
+        "eastPixels": "2",
+        "observed": "no"
+      },
+      "promptTokens": 422,
+      "completionTokens": 605,
+      "finish": "stop"
+    }
+  ]
+}

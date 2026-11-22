@@ -98,6 +98,41 @@ for (const [i, features] of flows.entries())
     join(out, "flows-" + (i ? "changed" : "initial") + ".geojson"),
     JSON.stringify({ type: "FeatureCollection", features }),
   );
+// Resolve the model's actual width choices onto the same path handles. Never
+// substitute the reference drawing for an invalid or missing model answer.
+if (process.argv[3]) {
+  const evaluation = await Bun.file(process.argv[3]).json();
+  for (const arm of ["lookup", "scene"]) {
+    const trial = evaluation.trials.find(
+      (r: { task: string; arm: string }) => r.task === "flow" && r.arm === arm,
+    );
+    const geometry = arm === "scene" ? ai.result.lines : base.result.lines;
+    const features = (["west", "east"] as const).flatMap((side) => {
+      const width = trial?.answer?.[side + "Pixels"];
+      if (!["2", "4", "8"].includes(width)) return [];
+      return [
+        {
+          type: "Feature",
+          id: side,
+          geometry: geometry[side],
+          properties: {
+            passage: side,
+            model: evaluation.model,
+            evidence: arm,
+            modelDescribedAsObserved: trial.answer.observed,
+            schematic: true,
+            stroke: side === "west" ? "#007686" : "#ad4c25",
+            "stroke-width": Number(width),
+          },
+        },
+      ];
+    });
+    await Bun.write(
+      join(out, "flows-model-" + arm + ".geojson"),
+      JSON.stringify({ type: "FeatureCollection", features }),
+    );
+  }
+}
 await Bun.write(
   join(out, "paths.geojson"),
   JSON.stringify({
