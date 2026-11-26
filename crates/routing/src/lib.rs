@@ -243,6 +243,11 @@ impl Graph {
         self.way_meta = way_meta;
         self
     }
+    /// Maximum admissible edge speed (m/s) per mode, matching `crates/osm-import/src/transport.rs`
+    /// (`walking=4.8 km/h`, `cycling=18 km/h`, `driving=100 km/h`). Shared by graph/MLD decoders
+    /// and A* heuristics so every valid archive is strictly admissible.
+    pub(crate) const MAX_PROFILE_SPEEDS: [f64; 3] = [4.8 / 3.6, 18.0 / 3.6, 100.0 / 3.6];
+
     /// Mode IDs: walking=0, cycling=1, driving=2. Costs are seconds per full edge.
     pub fn with_costs(
         mut self,
@@ -253,7 +258,7 @@ impl Graph {
         if profile > 2 || costs.len() != self.segments.len() || turns.len() > 500_000 {
             return Err("Invalid transport profile or cost count".into());
         }
-        let max_speed = [4.8 / 3.6, 25. / 3.6, 200. / 3.6][profile as usize];
+        let max_speed = Self::MAX_PROFILE_SPEEDS[profile as usize];
         for (i, pair) in costs.iter().enumerate() {
             if pair.iter().any(|s| {
                 !s.is_finite() || *s < 0. || *s > 1e7 || *s + 1e-4 < self.lengths[i] / max_speed

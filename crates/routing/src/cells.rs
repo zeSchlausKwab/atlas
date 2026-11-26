@@ -117,8 +117,15 @@ impl Search {
         for e in popped {
             self.queue.push(e);
         }
-        let mut keys: Vec<String> = missing.into_iter().map(key_at).collect();
-        keys.sort();
+        let mut rest: Vec<String> = missing
+            .into_iter()
+            .filter(|&a| a != first_addr)
+            .map(key_at)
+            .collect();
+        rest.sort();
+        let mut keys = Vec::with_capacity(1 + rest.len());
+        keys.push(key_at(first_addr));
+        keys.extend(rest);
         keys
     }
 }
@@ -128,6 +135,7 @@ impl Search {
 pub enum Step {
     NeedBlocks {
         keys: Vec<String>,
+        mandatory: usize,
         visited: usize,
     },
     Running {
@@ -275,7 +283,7 @@ impl PagedRouter {
     }
 
     fn max_speed(&self) -> f64 {
-        [4.8 / 3.6, 25.0 / 3.6, 200.0 / 3.6][self.profile as usize]
+        crate::Graph::MAX_PROFILE_SPEEDS[self.profile as usize]
     }
 
     pub fn used_keys(&self) -> Vec<String> {
@@ -357,8 +365,10 @@ impl PagedRouter {
                 .collect();
             missing.sort();
             if !missing.is_empty() {
+                let mandatory = missing.len();
                 return Ok(Step::NeedBlocks {
                     keys: missing,
+                    mandatory,
                     visited: 0,
                 });
             }
@@ -511,6 +521,7 @@ impl PagedRouter {
                 let keys = s.collect_missing_batch(addr, &self.cells, profile);
                 return Ok(Step::NeedBlocks {
                     keys,
+                    mandatory: 1,
                     visited: s.visited,
                 });
             }
@@ -963,7 +974,7 @@ mod tests {
                 });
             }
         }
-        let speed = 200.0 / 3.6;
+        let speed = crate::Graph::MAX_PROFILE_SPEEDS[2];
         let costs = segments
             .iter()
             .map(|e| {
@@ -1115,7 +1126,7 @@ mod tests {
                 });
             }
         }
-        let speed = 200.0 / 3.6;
+        let speed = crate::Graph::MAX_PROFILE_SPEEDS[2];
         let costs = segments
             .iter()
             .map(|e| {
@@ -1363,7 +1374,7 @@ mod tests {
                     });
                 }
             }
-            let speed = [4.8 / 3.6, 25. / 3.6, 200. / 3.6][profile as usize];
+            let speed = crate::Graph::MAX_PROFILE_SPEEDS[profile as usize];
             let costs = segments
                 .iter()
                 .map(|e| {
@@ -1808,5 +1819,107 @@ mod tests {
         };
         assert_eq!(seconds, 60.);
         assert!(meters > distance([16., 48.], [16.002, 48.]) * 1.3);
+    }
+
+    #[test]
+    fn tight_speed_bound_prunes_backward_corridor_and_marks_mandatory_first() {
+        // Corridor running north from A (47.80) to B (48.20) at 100 km/h, PLUS a 100 km/h
+        // spur extending 25 km SOUTH behind A down to 47.58. With tight 100 km/h A* and
+        // individual-node lower-bound pruning, driving A -> B never expands far south behind A.
+        let mut nodes = Vec::new();
+        let mut segments = Vec::new();
+        let mut costs = Vec::new();
+        // Northbound spine: 40 hops of 0.01 deg lat (~1.11 km each) from 47.80 to 48.20.
+        for i in 0..=40 {
+            nodes.push(Node {
+                id: i as i64 + 1,
+                position: [16.20, 47.80 + i as f64 * 0.01],
+            });
+        }
+        // Southbound spur behind A: 24 hops of 0.01 deg lat from 47.79 down to 47.56.
+        for j in 1..=24 {
+            nodes.push(Node {
+                id: 100 + j as i64,
+                position: [16.20, 47.80 - j as f64 * 0.01],
+            });
+        }
+        let motorway = 100.0 / 3.6;
+        let city = 40.0 / 3.6;
+        for i in 0..40 {
+            let spd = if i >= 35 { city } else { motorway };
+            let secs = distance(nodes[i].position, nodes[i + 1].position) / spd;
+            segments.push(Segment {
+                a: i as u32,
+                b: (i + 1) as u32,
+                way: 1,
+                directions: 3,
+            });
+            costs.push([secs, secs]);
+        }
+        for j in 0..24 {
+            let a = if j == 0 { 0 } else { 40 + j };
+            let b = 41 + j;
+            let secs = distance(nodes[a].position, nodes[b].position) / motorway;
+            segments.push(Segment {
+                a: a as u32,
+                b: b as u32,
+                way: 2,
+                directions: 3,
+            });
+            costs.push([secs, secs]);
+        }
+        let g = Graph::new(nodes, segments)
+            .unwrap()
+            .with_costs(2, costs, vec![])
+            .unwrap();
+        let data = payloads(&g);
+        let far_south_key = key(cell([16.20, 47.56]));
+
+        let mut r = PagedRouter::new(16 * 1024 * 1024, 100_000);
+        r.set_profile(2).unwrap();
+        r.begin([16.20, 47.80], [16.20, 48.20]).unwrap();
+        let mut saw_search_need = false;
+        let result = loop {
+            match r.step(4096).unwrap() {
+                Step::NeedBlocks {
+                    keys,
+                    mandatory,
+                    visited,
+                } => {
+                    if visited == 0 {
+                        assert_eq!(mandatory, keys.len());
+                    } else {
+                        saw_search_need = true;
+                        assert_eq!(mandatory, 1);
+                        // Mandatory key must never be the far-south boundary cell behind A.
+                        assert_ne!(keys[0], far_south_key);
+                    }
+                    // Simulate missing far-south cell if ever speculatively peeked: only load available cells.
+                    for k in keys {
+                        if k == far_south_key {
+                            continue;
+                        }
+                        if let Some(bytes) = data.get(&k) {
+                            r.load(bytes).unwrap();
+                        } else {
+                            let mut p = k.split('/');
+                            let z = p.next().unwrap().parse().unwrap();
+                            let x = p.next().unwrap().parse().unwrap();
+                            let y = p.next().unwrap().parse().unwrap();
+                            r.empty_at(z, x, y);
+                        }
+                    }
+                }
+                Step::Running { .. } => {}
+                Step::Complete { result } => break result,
+                _ => panic!("unexpected step"),
+            }
+        };
+        assert!(saw_search_need);
+        assert!(matches!(result, Route::Found { .. }));
+        assert!(
+            !r.used_keys().contains(&far_south_key),
+            "driving A* should not expand 25 km south behind A"
+        );
     }
 }

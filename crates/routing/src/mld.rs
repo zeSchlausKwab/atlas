@@ -117,7 +117,7 @@ impl MldCell {
         {
             return Err("Invalid MLD macro-cell header or bounds".into());
         }
-        let max_speed = [4.8 / 3.6, 25.0 / 3.6, 200.0 / 3.6][profile as usize];
+        let max_speed = crate::Graph::MAX_PROFILE_SPEEDS[profile as usize];
         let mut by_id = FastMap::with_capacity_and_hasher(nodes.len(), Default::default());
         for (i, n) in nodes.iter().enumerate() {
             if !valid_position(n.position) || by_id.insert(n.id, i).is_some() {

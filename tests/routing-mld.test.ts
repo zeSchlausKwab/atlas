@@ -711,4 +711,248 @@ describe("Phase 3: MLD/CRP, RCL4, Maneuvers, Waypoints, Isodistance & Cancellati
       f2.router.destroy();
     }
   });
+
+  test("PagedRouter ignores missing speculative prefetches and only pauses when a mandatory cell is missing", async () => {
+    // Northbound main route (48.00 -> 48.10) plus a slower eastbound side branch into a
+    // cell that is outside coverage (`missing: true`). Speculative prefetch may peek the
+    // missing side cell, yet the optimal route finishes cleanly without false missing-data.
+    const nodes: RawNode[] = [
+      { id: 1, position: [16.20, 48.00] },
+      { id: 2, position: [16.20, 48.03] },
+      { id: 3, position: [16.20, 48.06] },
+      { id: 4, position: [16.20, 48.09] },
+      { id: 5, position: [16.24, 48.00] }, // side branch into a missing z14 cell
+      { id: 6, position: [16.28, 48.00] },
+    ];
+    const edges: Array<[number, number, number, number]> = [
+      [0, 1, 101, 25],
+      [1, 2, 101, 25],
+      [2, 3, 101, 25],
+      [0, 4, 102, 12],
+      [4, 5, 102, 12],
+    ];
+    const cellSegs = new Map<string, number[]>();
+    for (let i = 0; i < edges.length; i++) {
+      const [ai, bi] = edges[i]!;
+      const a = cellAt(14, nodes[ai]!.position);
+      const b = cellAt(14, nodes[bi]!.position);
+      for (let x = Math.min(a[0], b[0]); x <= Math.max(a[0], b[0]); x++) {
+        for (let y = Math.min(a[1], b[1]); y <= Math.max(a[1], b[1]); y++) {
+          const k = `routing/driving/cells/14/${x}/${y}`;
+          cellSegs.set(k, [...(cellSegs.get(k) ?? []), i]);
+        }
+      }
+    }
+    const blocks = new Map<string, Uint8Array>();
+    for (const [key, idxs] of cellSegs) {
+      const parts = key.split("/");
+      const x = Number(parts[4]);
+      const y = Number(parts[5]);
+      const localNodeIdxs = [
+        ...new Set(idxs.flatMap((i) => [edges[i]![0], edges[i]![1]])),
+      ].sort((a, b) => a - b);
+      const localNodes = localNodeIdxs.map((idx) => nodes[idx]!);
+      const localSegs: RawSeg[] = idxs.map((i) => {
+        const [ai, bi, way, speed] = edges[i]!;
+        const m = haversine(nodes[ai]!.position, nodes[bi]!.position);
+        const sec = Math.fround(m / speed) + 0.001;
+        return {
+          a: localNodeIdxs.indexOf(ai),
+          b: localNodeIdxs.indexOf(bi),
+          way,
+          directions: 3,
+          costs: [sec, sec],
+          ordinal: i,
+        };
+      });
+      blocks.set(key, encodeRcl4(x, y, 2, localNodes, localSegs));
+    }
+    const missingSide = cellAt(14, nodes[4]!.position);
+    const missingSideKey = `routing/driving/cells/14/${missingSide[0]}/${missingSide[1]}`;
+    const missingEnd = cellAt(14, nodes[5]!.position);
+    const missingEndKey = `routing/driving/cells/14/${missingEnd[0]}/${missingEnd[1]}`;
+
+    const router = new PagedRouter(
+      "speculative-missing",
+      async (key): Promise<CellRead> => {
+        if (key === missingSideKey || key === missingEndKey) {
+          return { missing: true, reason: "Outside coverage", fetchedBytes: 0 };
+        }
+        const bytes = blocks.get(key);
+        return bytes
+          ? { bytes, fetchedBytes: bytes.byteLength }
+          : { empty: true, noOverlay: true, fetchedBytes: 0 };
+      },
+      () => {},
+      async () => {},
+    );
+    try {
+      // Main route succeeds even though the side-branch cell is missing!
+      const ok = await router.route(
+        nodes[0]!.position,
+        nodes[3]!.position,
+        "driving",
+        "routing/driving/cells",
+      );
+      expect(ok.status).toBe("found");
+
+      // Routing INTO the genuinely missing side cell must still pause with missing-data.
+      const paused = await router.route(
+        nodes[0]!.position,
+        nodes[5]!.position,
+        "driving",
+        "routing/driving/cells",
+      );
+      expect(paused.status).toBe("missing-data");
+      if (paused.status === "missing-data") {
+        expect(paused.missing).toContain(missingEndKey);
+      }
+    } finally {
+      router.destroy();
+    }
+  });
+
+  test("RoutingComposition serves seam-straddling z11 MLD macro-cells when the chunk union covers all z14 children", async () => {
+    const { AtlasReader, FileSource } = await import(
+      "../packages/format/src/reader"
+    );
+    const { encodePackage } = await import("../packages/format/src/writer");
+    const { unproject } = await import("../packages/format/src/index");
+    const { OSM_ROUTING_CONTRACT } = await import(
+      "../packages/format/src/routing-contract"
+    );
+
+    // Pick one z11 macro-cell and split it down the middle between a west chunk and an east
+    // chunk with a narrow 2-cell z14 overlap (smaller than the z11 macro-cell width).
+    const [mx, my] = cellAt(11, [16.25, 48.10]);
+    const sw = unproject(mx / 2048, (my + 1) / 2048);
+    const ne = unproject((mx + 1) / 2048, my / 2048);
+    const midLon = (sw[0] + ne[0]) / 2;
+    const padLon = (ne[0] - sw[0]) * 0.15;
+    const completeBounds: [number, number, number, number] = [
+      sw[0] - 0.1,
+      sw[1] - 0.1,
+      ne[0] + 0.1,
+      ne[1] + 0.1,
+    ];
+    const westBox: [number, number, number, number] = [
+      sw[0] - 0.05,
+      sw[1] - 0.05,
+      midLon + padLon,
+      ne[1] + 0.05,
+    ];
+    const eastBox: [number, number, number, number] = [
+      midLon - padLon,
+      sw[1] - 0.05,
+      ne[0] + 0.05,
+      ne[1] + 0.05,
+    ];
+    const poly = (b: [number, number, number, number]): [number, number][] => [
+      [b[0], b[1]],
+      [b[2], b[1]],
+      [b[2], b[3]],
+      [b[0], b[3]],
+    ];
+    const mldKey = `routing/driving/cells/11/${mx}/${my}`;
+    const mldBytes = encodeMld1({
+      z: 11,
+      x: mx,
+      y: my,
+      profile: 2,
+      nodes: [{ id: 1, position: [midLon, (sw[1] + ne[1]) / 2], entry: true, exit: true }],
+      portals: [{ nodeIdx: 0, way: 0, before: 0 }],
+      shortcuts: [],
+      crossOut: [],
+      crossIn: [],
+    });
+    const rev = "a".repeat(64);
+    const makeChunk = async (
+      name: string,
+      b: [number, number, number, number],
+      bytes: Uint8Array,
+    ) => {
+      const pkg = await encodePackage(
+        {
+          format: "atlas",
+          version: 1,
+          name,
+          source: { url: "test", sha256: rev, attribution: "test" },
+          bounds: b,
+          minZoom: 0,
+          maxZoom: 0,
+          features: 0,
+          peaks: 0,
+          places: [],
+          capabilities: ["transport-routing"],
+          limitations: [],
+          selection: {
+            polygon: poly(b),
+            parentSnapshot: rev,
+            boundaryPolicy: "padded-whole-routing-cells",
+            routingPaddingCells: 0,
+          },
+          transport: {
+            version: 1,
+            federation: {
+              version: 1,
+              namespace: "openstreetmap",
+              sourceRevision: rev,
+              contract: OSM_ROUTING_CONTRACT,
+              segmentIdentity: "osm-way-segment-v1",
+              completeBounds,
+            },
+            profiles: {
+              driving: {
+                prefix: "routing/driving/cells",
+                zoom: 14,
+                zooms: [14, 11],
+                count: 1,
+                codec: "rcl4",
+                overlayCodec: "mld1",
+                nodes: 1,
+                segments: 0,
+                turns: 0,
+                skippedWays: 0,
+                unsupportedRestrictions: 0,
+                excludedRestrictionWays: 0,
+              },
+            },
+          },
+        },
+        [{ key: mldKey, bytes }],
+        { paged: true },
+      );
+      return new AtlasReader(new FileSource(new Blob([pkg]))).open();
+    };
+
+    const westReader = await makeChunk("West", westBox, mldBytes);
+    const eastReader = await makeChunk("East", eastBox, mldBytes);
+    const tampered = mldBytes.slice();
+    tampered[tampered.length - 1] ^= 1;
+    const badEastReader = await makeChunk("BadEast", eastBox, tampered);
+    try {
+      // Neither chunk alone covers all 4 corners of the z11 macro-cell -> falls back to empty.
+      const onlyWest = new RoutingComposition([{ id: "w", reader: westReader }]);
+      expect((await onlyWest.read(mldKey)).empty).toBe(true);
+
+      // Together their union covers all 64 z14 children and both hashes agree -> serves MLD1!
+      const combined = new RoutingComposition([
+        { id: "w", reader: westReader },
+        { id: "e", reader: eastReader },
+      ]);
+      const res = await combined.read(mldKey);
+      expect(res.bytes).toEqual(mldBytes);
+
+      // Conflicting seam macro-cell hashes are still rejected!
+      const conflicting = new RoutingComposition([
+        { id: "w", reader: westReader },
+        { id: "e", reader: badEastReader },
+      ]);
+      await expect(conflicting.read(mldKey)).rejects.toThrow("Conflicting cells");
+    } finally {
+      westReader.dispose();
+      eastReader.dispose();
+      badEastReader.dispose();
+    }
+  });
 });

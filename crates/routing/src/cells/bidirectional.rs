@@ -115,6 +115,8 @@ impl UnpackState {
 pub(super) struct Bidirectional {
     start: Endpoint,
     end: Endpoint,
+    start_anchors: Vec<([f64; 2], f64)>,
+    end_anchors: Vec<([f64; 2], f64)>,
     fronts: [Frontier; 2],
     speed: f64,
     best: f64,
@@ -147,6 +149,8 @@ impl Bidirectional {
         let mut s = Self {
             start,
             end,
+            start_anchors: Vec::new(),
+            end_anchors: Vec::new(),
             speed,
             fronts: Default::default(),
             best: f64::INFINITY,
@@ -170,6 +174,7 @@ impl Bidirectional {
             s.best_meters = delta.abs() * s.start.length;
         }
         for (key, p, g, meters) in s.start.connections() {
+            s.start_anchors.push((p, g));
             let potential = s.potential(p);
             s.fronts[0].insert(
                 key,
@@ -187,6 +192,7 @@ impl Bidirectional {
             );
         }
         for (node, p, g, meters, next) in s.end.goals() {
+            s.end_anchors.push((p, g));
             let key = Key {
                 node,
                 way: if g <= 1e-12 { 0 } else { s.end.snap_way() },
@@ -215,6 +221,27 @@ impl Bidirectional {
     fn potential(&self, p: [f64; 2]) -> f64 {
         (distance(p, self.end.snap.coordinates) - distance(self.start.snap.coordinates, p))
             / (2.0 * self.speed)
+    }
+
+    /// Exact admissible lower bound on remaining travel time from `pos` to the opposite endpoint.
+    #[inline]
+    fn remaining_lower_bound(&self, side: usize, pos: [f64; 2]) -> f64 {
+        let anchors = if side == 0 {
+            &self.end_anchors
+        } else {
+            &self.start_anchors
+        };
+        anchors
+            .iter()
+            .map(|&(q, tail)| distance(pos, q) / self.speed + tail)
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// True iff no path through `(side, g, pos)` can improve on the incumbent `self.best`.
+    #[inline]
+    fn pruned(&self, side: usize, g: f64, pos: [f64; 2]) -> bool {
+        self.best.is_finite()
+            && (g > self.best || g + self.remaining_lower_bound(side, pos) >= self.best + 1e-6)
     }
 
     pub(super) fn memory(&self) -> usize {
@@ -289,8 +316,9 @@ impl Bidirectional {
         }
     }
 
-    /// Collect up to `MAX_NEED_BATCH` distinct missing cell addresses from the top of both
-    /// frontiers without mutating their priority queue contents.
+    /// Collect `first_addr` (mandatory, always at index 0) plus up to `MAX_NEED_BATCH - 1`
+    /// distinct speculative missing cell addresses from the top of both frontiers without
+    /// losing unpruned priority queue entries.
     fn collect_missing_batch(
         &mut self,
         first_addr: CellAddr,
@@ -311,15 +339,18 @@ impl Bidirectional {
                 let Some(e) = self.fronts[side].queue.pop() else {
                     break;
                 };
-                let rec = &self.fronts[side].records[&e.key];
-                if e.g > rec.g {
-                    continue; // discard stale entry permanently
+                let (rec_g, rec_p) = {
+                    let rec = &self.fronts[side].records[&e.key];
+                    (rec.g, rec.p)
+                };
+                if e.g > rec_g || self.pruned(side, e.g, rec_p) {
+                    continue; // discard stale or provably suboptimal entry permanently
                 }
                 if self.best.is_finite() && e.f + other_f >= self.best - 1e-7 {
                     popped.push(e);
                     break;
                 }
-                let addr = self.active_cell(rec.p, cells, profile, mld_enabled);
+                let addr = self.active_cell(rec_p, cells, profile, mld_enabled);
                 if !cells.contains(profile, &addr) && !cells.is_empty(profile, &addr) {
                     missing.insert(addr);
                 }
@@ -329,8 +360,15 @@ impl Bidirectional {
                 self.fronts[side].queue.push(e);
             }
         }
-        let mut keys: Vec<String> = missing.into_iter().map(key_at).collect();
-        keys.sort();
+        let mut rest: Vec<String> = missing
+            .into_iter()
+            .filter(|&a| a != first_addr)
+            .map(key_at)
+            .collect();
+        rest.sort();
+        let mut keys = Vec::with_capacity(1 + rest.len());
+        keys.push(key_at(first_addr));
+        keys.extend(rest);
         keys
     }
 
@@ -385,6 +423,10 @@ impl Bidirectional {
                 record.meters,
                 record.shortcut.map(|sc| sc.addr),
             );
+            if self.pruned(side, entry.g, pos) {
+                self.fronts[side].queue.pop();
+                continue;
+            }
             let addr = self.active_cell(pos, cells, profile, mld_enabled);
             if !cells.contains(profile, &addr) {
                 if cells.is_empty(profile, &addr) {
@@ -393,6 +435,7 @@ impl Bidirectional {
                 let keys = self.collect_missing_batch(addr, cells, profile, mld_enabled);
                 return Ok(Step::NeedBlocks {
                     keys,
+                    mandatory: 1,
                     visited: self.visited,
                 });
             }
@@ -443,7 +486,7 @@ impl Bidirectional {
                         way: if restricted { seg.way } else { 0 },
                         before: if restricted { entry.key.node } else { 0 },
                     };
-                    if g > self.best
+                    if self.pruned(side, g, n.position)
                         || self.fronts[side]
                             .records
                             .get(&key)
@@ -506,7 +549,7 @@ impl Bidirectional {
                             way: if e.to_restricted { e.way } else { 0 },
                             before: if e.to_restricted { entry.key.node } else { 0 },
                         };
-                        if g > self.best
+                        if self.pruned(0, g, e.to_position)
                             || self.fronts[0]
                                 .records
                                 .get(&key)
@@ -550,7 +593,7 @@ impl Bidirectional {
                                 let to_key = m.portal_key(sc.to_portal);
                                 let to_pos = m.nodes[m.portals[sc.to_portal as usize].node_idx as usize].position;
                                 let g = entry.g + sc.seconds;
-                                if g > self.best
+                                if self.pruned(0, g, to_pos)
                                     || self.fronts[0]
                                         .records
                                         .get(&to_key)
@@ -624,7 +667,7 @@ impl Bidirectional {
                                 0
                             },
                         };
-                        if g > self.best
+                        if self.pruned(1, g, e.from_position)
                             || self.fronts[1]
                                 .records
                                 .get(&key)
@@ -676,7 +719,7 @@ impl Bidirectional {
                                 [m.portals[sc.from_portal as usize].node_idx as usize]
                                 .position;
                             let g = entry.g + sc.seconds;
-                            if g > self.best
+                            if self.pruned(1, g, from_pos)
                                 || self.fronts[1]
                                     .records
                                     .get(&first_key)
@@ -888,6 +931,7 @@ impl Bidirectional {
                     }
                     return Ok(Step::NeedBlocks {
                         keys: vec![key_at(addr)],
+                        mandatory: 1,
                         visited: self.visited,
                     });
                 }
@@ -1061,6 +1105,9 @@ impl Bidirectional {
                     finished_key = Some(entry.key);
                     break;
                 }
+                if entry.f > max_g {
+                    continue;
+                }
                 let (pos, meters, via_shortcut_addr) =
                     (rec.p, rec.meters, rec.shortcut.map(|s| s.addr));
                 let addr = Self::unpack_active_cell(sc.addr, pos, cells, profile);
@@ -1069,7 +1116,7 @@ impl Bidirectional {
                         return Err("Missing child cell while unpacking MLD shortcut".into());
                     }
                     state.queue.push(entry);
-                    // Batch missing child cells along the unpacking corridor.
+                    // Batch missing child cells along the unpacking corridor (`addr` is mandatory at index 0).
                     let mut missing = FastSet::<CellAddr>::default();
                     missing.insert(addr);
                     let mut popped = Vec::with_capacity(MAX_PEEK_SCAN);
@@ -1078,7 +1125,7 @@ impl Bidirectional {
                             break;
                         };
                         let r = &state.records[&e.key];
-                        if e.g > r.g {
+                        if e.g > r.g || e.f > max_g {
                             continue;
                         }
                         let a = Self::unpack_active_cell(sc.addr, r.p, cells, profile);
@@ -1090,10 +1137,18 @@ impl Bidirectional {
                     for e in popped {
                         state.queue.push(e);
                     }
-                    let mut keys: Vec<String> = missing.into_iter().map(key_at).collect();
-                    keys.sort();
+                    let mut rest: Vec<String> = missing
+                        .into_iter()
+                        .filter(|&a| a != addr)
+                        .map(key_at)
+                        .collect();
+                    rest.sort();
+                    let mut keys = Vec::with_capacity(1 + rest.len());
+                    keys.push(key_at(addr));
+                    keys.extend(rest);
                     return Ok(Step::NeedBlocks {
                         keys,
+                        mandatory: 1,
                         visited: self.visited,
                     });
                 }

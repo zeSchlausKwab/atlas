@@ -126,6 +126,81 @@ export class RoutingComposition implements RoutingCellProvider {
     return profilePrefix(available[0]!.reader, mode);
   }
 
+  private sourcePolygon(m: Manifest): [number, number][] {
+    const [w, s, e, n] = m.bounds;
+    return (
+      m.selection?.polygon ?? [
+        [w, s],
+        [e, s],
+        [e, n],
+        [w, n],
+      ]
+    );
+  }
+
+  private coversSingleSource(
+    reader: AtlasReader,
+    mode: TransportMode,
+    z: number,
+    x: number,
+    y: number,
+    requireOverlay: boolean,
+    prefix: string,
+  ) {
+    const m = reader.index.manifest;
+    if (!m.transport?.profiles[mode]) return false;
+    if (requireOverlay && !readerHasOverlay(reader, prefix, z)) return false;
+    if (m.transport.federation) {
+      const owns =
+        z === 14
+          ? ownsRoutingCell(m.transport.federation, x, y)
+          : ownsRoutingMacroCell(m.transport.federation, z, x, y);
+      if (!owns) return false;
+    }
+    return coversMacroSelection(
+      this.sourcePolygon(m),
+      z,
+      x,
+      y,
+      m.selection?.routingPaddingCells ?? 0,
+    );
+  }
+
+  /** True iff every z14 child cell of `(z, x, y)` is covered by at least one compatible source. */
+  private unionCoversMacroCell(
+    mode: TransportMode,
+    prefix: string,
+    z: number,
+    x: number,
+    y: number,
+  ): boolean {
+    if (z === 14) {
+      return this.sources.some(({ reader }) =>
+        this.coversSingleSource(reader, mode, 14, x, y, false, prefix),
+      );
+    }
+    const childZ = z === 8 ? 11 : 14;
+    const bx = x << 3;
+    const by = y << 3;
+    for (let dx = 0; dx < 8; dx++) {
+      for (let dy = 0; dy < 8; dy++) {
+        const cx = bx + dx;
+        const cy = by + dy;
+        const single = this.sources.some(({ reader }) =>
+          this.coversSingleSource(reader, mode, childZ, cx, cy, false, prefix),
+        );
+        if (single) continue;
+        if (
+          childZ === 14 ||
+          !this.unionCoversMacroCell(mode, prefix, childZ, cx, cy)
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   async read(key: string): Promise<CellRead> {
     const parsed = parseRoutingCellKey(key);
     const modeMatch = /^routing\/(walking|cycling|driving)\/cells$/.exec(
@@ -137,6 +212,14 @@ export class RoutingComposition implements RoutingCellProvider {
     const { prefix, z, x, y } = parsed;
     const isOverlay = z === 11 || z === 8;
 
+    for (const { reader } of this.sources) {
+      if (
+        reader.options.purposes &&
+        !reader.options.purposes.includes("routing")
+      )
+        throw new Error("Routing is disabled");
+    }
+
     if (
       isOverlay &&
       !this.sources.some(({ reader }) => readerHasOverlay(reader, prefix, z))
@@ -144,36 +227,33 @@ export class RoutingComposition implements RoutingCellProvider {
       return { empty: true, noOverlay: true, fetchedBytes: 0 };
     }
 
-    const sources = this.sources.filter(({ reader }) => {
-      if (
-        reader.options.purposes &&
-        !reader.options.purposes.includes("routing")
-      )
-        throw new Error("Routing is disabled");
-      const m = reader.index.manifest;
-      if (!m.transport?.profiles[mode]) return false;
-      if (isOverlay && !readerHasOverlay(reader, prefix, z)) return false;
-      if (m.transport.federation) {
-        const owns = isOverlay
-          ? ownsRoutingMacroCell(m.transport.federation, z, x, y)
-          : ownsRoutingCell(m.transport.federation, x, y);
-        if (!owns) return false;
-      }
-      const [w, s, e, n] = m.bounds;
-      const poly: [number, number][] = m.selection?.polygon ?? [
-        [w, s],
-        [e, s],
-        [e, n],
-        [w, n],
-      ];
-      return coversMacroSelection(
-        poly,
-        z,
-        x,
-        y,
-        m.selection?.routingPaddingCells ?? 0,
-      );
-    });
+    let sources = this.sources.filter(({ reader }) =>
+      this.coversSingleSource(reader, mode, z, x, y, isOverlay, prefix),
+    );
+    let unionOverlay = false;
+
+    // Allow verified z11/z8 MLD macro-cells straddling chunk seams whenever the union of
+    // selected chunks covers all underlying z14 cells (so shortcut unpacking always succeeds)
+    // and at least one chunk owns the complete federation macro-cell.
+    if (
+      isOverlay &&
+      !sources.length &&
+      this.sources.length > 1 &&
+      this.unionCoversMacroCell(mode, prefix, z, x, y)
+    ) {
+      sources = this.sources.filter(({ reader }) => {
+        const m = reader.index.manifest;
+        if (!m.transport?.profiles[mode]) return false;
+        if (!readerHasOverlay(reader, prefix, z)) return false;
+        if (
+          m.transport.federation &&
+          !ownsRoutingMacroCell(m.transport.federation, z, x, y)
+        )
+          return false;
+        return selectedCell(this.sourcePolygon(m), z, x, y, 1);
+      });
+      unionOverlay = sources.length > 0;
+    }
 
     if (!sources.length) {
       if (isOverlay) return { empty: true, fetchedBytes: 0 };
@@ -204,15 +284,21 @@ export class RoutingComposition implements RoutingCellProvider {
       }),
     );
 
-    const candidates = spatialResults
+    const allCandidates = spatialResults
       .filter((r) => r.ok)
       .map((r) => ({ ...r.source, block: r.block }));
+    const candidates = unionOverlay
+      ? allCandidates.filter((c) => c.block)
+      : allCandidates;
 
     const hashes = new Set(candidates.map((c) => c.block?.hash ?? "empty"));
     if (hashes.size > 1)
       throw new Error(
         `Conflicting cells in the routing composition: ${key}. Source revision, topology, costs or restrictions disagree.`,
       );
+    if (unionOverlay && !candidates.length) {
+      return { empty: true, fetchedBytes: 0 };
+    }
     if (candidates.length && !candidates[0]!.block)
       return { empty: true, fetchedBytes: 0 };
     candidates.sort(

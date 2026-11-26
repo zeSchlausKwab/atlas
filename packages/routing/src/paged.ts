@@ -211,7 +211,7 @@ export async function readRoutingCell(
 }
 
 type Step =
-  | { status: "need-blocks"; keys: string[]; visited: number }
+  | { status: "need-blocks"; keys: string[]; mandatory?: number; visited: number }
   | { status: "running" | "budget-exceeded"; visited: number }
   | { status: "complete"; result: WalkingResult }
   | { status: "reachable"; result: Reachable };
@@ -686,6 +686,9 @@ export class PagedRouter {
     }
     this.pending = signature;
     let lastYield = performance.now();
+    // Remember speculative prefetches that were outside coverage/unavailable during this
+    // run so repeated queue peeks don't re-hit the reader until/unless they become mandatory.
+    const speculativeMissing = new Map<string, CellRead>();
     try {
       while (!this.dead) {
         if (signal?.aborted) throw makeAbortError(signal);
@@ -721,13 +724,26 @@ export class PagedRouter {
         }
         if (step.status === "need-blocks") {
           const keys = step.keys.map((k) => this.address(k));
-          for (const key of keys) this.states.set(key, "loading");
+          const mandatoryCount = Math.min(
+            keys.length,
+            Math.max(1, step.mandatory ?? keys.length),
+          );
+          for (let i = 0; i < keys.length; i++) {
+            const key = keys[i]!;
+            if (i < mandatoryCount || !speculativeMissing.has(key)) {
+              this.states.set(key, "loading");
+            }
+          }
           this.progress("searching");
           // Fetch all needed frontier cells concurrently (up to FETCH_CONCURRENCY in parallel).
           const reads = await raceAbort(
-            mapBounded(keys, FETCH_CONCURRENCY, signal, (key) =>
-              this.read(key),
-            ),
+            mapBounded(keys, FETCH_CONCURRENCY, signal, (key, i) => {
+              if (i >= mandatoryCount) {
+                const cachedMissing = speculativeMissing.get(key);
+                if (cachedMissing) return Promise.resolve(cachedMissing);
+              }
+              return this.read(key);
+            }),
             signal,
           );
           if (this.dead) throw new Error("Router disposed");
@@ -740,9 +756,20 @@ export class PagedRouter {
             this.fetchedBytes += data.fetchedBytes;
             const parsed = parseRoutingCellKey(key);
             if (data.missing) {
-              missing.push(key);
-              reason = data.reason ?? "";
-              this.states.set(key, "missing");
+              if (i < mandatoryCount) {
+                missing.push(key);
+                reason = data.reason ?? "";
+                this.states.set(key, "missing");
+              } else {
+                // Speculative prefetch outside coverage: do not abort unless this cell
+                // actually reaches the top of the frontier as a mandatory read.
+                speculativeMissing.set(key, {
+                  missing: true,
+                  reason: data.reason,
+                  fetchedBytes: 0,
+                });
+                this.states.delete(key);
+              }
             } else if (data.empty) {
               if (!parsed) throw new Error("Invalid cell address");
               if (data.noOverlay && (parsed.z === 11 || parsed.z === 8)) {
