@@ -1752,6 +1752,50 @@ body[data-inspector="closed"] .inspector {
   margin-top: 14px;
 }
 
+.route-endpoint-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.route-endpoint-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.endpoint-badge {
+  border-radius: 50%;
+  background: var(--green);
+  color: var(--paper);
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  font: 600 11px var(--mono);
+  flex: none;
+}
+
+.endpoint-badge-end {
+  background: var(--accent-ink);
+}
+
+.route-endpoint-input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid #cbd3c0;
+  background: var(--surface);
+  border-radius: 4px;
+  font-size: 12px;
+  padding: 8px 9px;
+  color: var(--ink);
+}
+
+.route-endpoint-input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .endpoint {
   background: var(--surface);
   border: 1px solid #d4d8c8;
@@ -1766,6 +1810,21 @@ body[data-inspector="closed"] .inspector {
   font-size: 12px;
 }
 
+.endpoint.endpoint-pick {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  justify-content: center;
+  flex: none;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.endpoint.endpoint-pick:hover:not(:disabled) {
+  background: #e6ece0;
+  border-color: var(--green);
+}
+
 .endpoint b {
   border-radius: 50%;
   background: var(--green);
@@ -1778,13 +1837,119 @@ body[data-inspector="closed"] .inspector {
   flex: none;
 }
 
-.endpoint:last-child b {
+#route-end b {
   background: var(--accent-ink);
 }
 
 .endpoint[aria-pressed="true"] {
   border-color: var(--accent);
   background: #fff0df;
+  color: var(--accent-ink);
+}
+
+.route-endpoint-results {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  max-height: 185px;
+  overflow-y: auto;
+  border: 1px solid #cbd3c0;
+  border-radius: 4px;
+  background: var(--surface);
+}
+
+.route-endpoint-results li + li {
+  border-top: 1px solid var(--line);
+}
+
+.route-endpoint-results button {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: none;
+  padding: 7px 9px;
+  text-align: left;
+  color: var(--ink);
+}
+
+.route-endpoint-results button:hover,
+.route-endpoint-results button:focus-visible,
+.route-endpoint-results button.is-active {
+  background: #dde5d4;
+}
+
+.route-endpoint-results strong,
+.route-endpoint-results span {
+  display: block;
+}
+
+.route-endpoint-results strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.route-endpoint-results span {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.45;
+  margin-top: 1px;
+}
+
+.route-endpoint-results .route-picklist-note {
+  padding: 7px 9px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.route-endpoint-results .route-picklist-note[data-state="error"] {
+  color: var(--accent-ink);
+}
+
+.route-waypoints {
+  display: grid;
+  gap: 6px;
+}
+
+.route-waypoints:empty {
+  display: none;
+}
+
+.route-waypoint-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--paper-raised);
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.route-waypoint-row span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#route-add-stop {
+  justify-self: start;
+}
+
+.route-snap-limit {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.route-snap-limit select {
+  padding: 5px 8px;
+  font-size: 12px;
 }
 
 .route-actions {
@@ -1810,6 +1975,32 @@ body[data-inspector="closed"] .inspector {
 #route-result strong {
   font: normal 25px var(--serif);
   display: block;
+}
+
+#route-result .route-missing-title {
+  font: 600 14px/1.35 var(--sans);
+  color: var(--accent-ink);
+}
+
+#route-result .route-missing-coords {
+  font: 11px/1.5 var(--mono);
+  color: var(--ink);
+  margin-top: 6px;
+}
+
+#route-result .route-missing-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--green);
+  text-decoration: underline;
+}
+
+#route-result .route-missing-action:hover {
+  color: var(--green-hover);
 }
 
 #route-result p {

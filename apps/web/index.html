@@ -520,30 +520,90 @@
                 <button id="route-example" class="primary-button" disabled>
                   Try Vaduz → Schaan <span>↗</span>
                 </button>
-                <div class="route-endpoints">
-                  <button
-                    id="route-start"
-                    class="endpoint"
-                    disabled
-                    aria-label="Choose start on map"
-                    aria-pressed="false"
-                  >
-                    <b>A</b
-                    ><span id="route-start-label">Choose start on map</span>
-                  </button>
-                  <button
-                    id="route-end"
-                    class="endpoint"
-                    disabled
-                    aria-label="Choose destination on map"
-                    aria-pressed="false"
-                  >
-                    <b>B</b
-                    ><span id="route-end-label">Choose destination on map</span>
-                  </button>
+                <div id="route-endpoints" class="route-endpoints">
+                  <div class="route-endpoint-field" data-endpoint="start">
+                    <div class="route-endpoint-row">
+                      <span
+                        class="endpoint-badge endpoint-badge-start"
+                        aria-hidden="true"
+                        >A</span
+                      >
+                      <input
+                        id="route-start-input"
+                        class="route-endpoint-input"
+                        type="search"
+                        placeholder="Start place, street, or lat, lon"
+                        aria-label="Start A place, street, or coordinates"
+                        autocomplete="off"
+                        maxlength="120"
+                        disabled
+                      />
+                      <button
+                        id="route-start"
+                        type="button"
+                        class="endpoint endpoint-pick"
+                        disabled
+                        aria-label="Choose start on map"
+                        aria-pressed="false"
+                        title="Pick start A on map"
+                      >
+                        <span aria-hidden="true">⌖</span
+                        ><span id="route-start-label" class="sr-only"
+                          >Choose start on map</span
+                        >
+                      </button>
+                    </div>
+                    <ul
+                      id="route-start-results"
+                      class="route-endpoint-results"
+                      role="listbox"
+                      aria-label="Start A matches"
+                      hidden
+                    ></ul>
+                  </div>
+                  <div class="route-endpoint-field" data-endpoint="end">
+                    <div class="route-endpoint-row">
+                      <span
+                        class="endpoint-badge endpoint-badge-end"
+                        aria-hidden="true"
+                        >B</span
+                      >
+                      <input
+                        id="route-end-input"
+                        class="route-endpoint-input"
+                        type="search"
+                        placeholder="Destination place, street, or lat, lon"
+                        aria-label="Destination B place, street, or coordinates"
+                        autocomplete="off"
+                        maxlength="120"
+                        disabled
+                      />
+                      <button
+                        id="route-end"
+                        type="button"
+                        class="endpoint endpoint-pick"
+                        disabled
+                        aria-label="Choose destination on map"
+                        aria-pressed="false"
+                        title="Pick destination B on map"
+                      >
+                        <span aria-hidden="true">⌖</span
+                        ><span id="route-end-label" class="sr-only"
+                          >Choose destination on map</span
+                        >
+                      </button>
+                    </div>
+                    <ul
+                      id="route-end-results"
+                      class="route-endpoint-results"
+                      role="listbox"
+                      aria-label="Destination B matches"
+                      hidden
+                    ></ul>
+                  </div>
                 </div>
                 <p id="route-hint" class="route-hint">
-                  Pick A and B on the map, or try the example.
+                  Search, enter lat, lon, or pick A and B on the map.
                 </p>
                 <div class="route-actions">
                   <button id="route-calculate" class="text-button" disabled>

@@ -149,7 +149,11 @@ import {
   MAX_VIEW_ZOOM,
   type MapStats,
 } from "../../../packages/renderer/src/map";
-import { RouteControls } from "./routing";
+import {
+  RouteControls,
+  shouldPreserveRouteState,
+  type RouteStateSnapshot,
+} from "./routing";
 import { SearchControls } from "./search";
 import { OfflineControls } from "./offline";
 import {
@@ -569,8 +573,12 @@ async function open(source: ByteSource) {
       el<HTMLButtonElement>("open-file").disabled = false;
   }
 }
-function bindTools() {
+function bindTools(preserveRoute = false) {
   if (!map || !reader?.index) return;
+  const prevRouteState: RouteStateSnapshot | undefined =
+    preserveRoute && routing ? routing.snapshotState() : undefined;
+  const prevOperations = preserveRoute ? operations : undefined;
+  const prevProfile = preserveRoute ? operations?.profile : undefined;
   closeTools();
   const m = reader.index.manifest;
   el("read-scope").textContent = "Reads from this map package.";
@@ -710,6 +718,17 @@ function bindTools() {
     },
     compositionSources?.map((s) => ({ id: s.id, reader: s.reader })),
   );
+  const keepRoute =
+    !!prevRouteState &&
+    !!prevOperations &&
+    shouldPreserveRouteState(prevOperations, operations);
+  if (
+    keepRoute &&
+    prevProfile &&
+    operations.transportProfiles.includes(prevProfile)
+  ) {
+    operations.profile = prevProfile;
+  }
   el("execution-status").textContent = "No computation requested.";
   el("api-transfer").textContent = "0 API responses · 0 KB";
   el<HTMLSelectElement>("execution-mode").querySelector<HTMLOptionElement>(
@@ -717,7 +736,12 @@ function bindTools() {
   )!.disabled = !operations.remote;
   if (!operations.remote)
     el<HTMLSelectElement>("execution-mode").value = "device";
-  routing = new RouteControls(reader, map, operations);
+  routing = new RouteControls(
+    reader,
+    map,
+    operations,
+    keepRoute ? prevRouteState : undefined,
+  );
   reachability = new ReachabilityControls(map, operations, () =>
     routing?.profileChanged(),
   );
@@ -927,7 +951,7 @@ async function openComposition(local?: ByteSource, preserveError = false) {
         reader = focus;
         next.reader = focus;
         const signature = `${focus.index.manifest.snapshot}|${sources.map((s) => s.id).join("|")}`;
-        if (signature !== toolSignature) bindTools();
+        if (signature !== toolSignature) bindTools(true);
         next.setOffline(el<HTMLInputElement>("offline").checked);
         void refreshCacheView();
         telemetry();
