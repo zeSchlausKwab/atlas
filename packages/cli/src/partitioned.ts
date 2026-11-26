@@ -310,34 +310,38 @@ export async function compilePartitioned(o: PartitionedOptions) {
             const filtered: BlockWriter = {
               add: async (b) => {
                 const parts = b.key.split("/"),
-                  mode = parts[1] as TransportMode;
+                  mode = parts[1] as TransportMode,
+                  z = Number(parts[3]);
                 if (
                   !selectedCell(
                     s.polygon,
-                    14,
+                    z,
                     Number(parts[4]),
                     Number(parts[5]),
-                    s.paddingCells,
+                    z === 14 ? s.paddingCells : 1,
                   )
                 )
                   return;
-                const v = new DataView(
+                const c = counts[mode];
+                c.count++;
+                if (z === 14) {
+                  const v = new DataView(
                     b.bytes.buffer,
                     b.bytes.byteOffset,
                     b.bytes.byteLength,
-                  ),
-                  c = counts[mode];
-                c.count++;
-                c.nodes += v.getUint32(20, true);
-                c.segments += v.getUint32(24, true);
-                c.turns += v.getUint32(28, true);
+                  );
+                  c.nodes += v.getUint32(20, true);
+                  c.segments += v.getUint32(24, true);
+                  c.turns += v.getUint32(28, true);
+                }
                 await w.add(b);
               },
             };
             // A resumed RCL2 spool remains RCL2. Never relabel its ordinals as OSM IDs.
-            const federation = (await Bun.file(
+            const legacySpool = await Bun.file(
               join(o.work, "routing-v2.sqlite"),
-            ).exists())
+            ).exists();
+            const federation = legacySpool
               ? undefined
               : routingAuthority(base.source);
             const transport = await addPartitionedTransport(
@@ -349,6 +353,7 @@ export async function compilePartitioned(o: PartitionedOptions) {
               progress,
               inputHash,
               federation,
+              legacySpool ? {} : { codec: "rcl4", mld: true },
             );
             for (const mode of s.profiles)
               Object.assign(transport.profiles[mode]!, counts[mode]);
