@@ -170,7 +170,7 @@ async function smoke(target: string, settings: Settings, id: string) {
       "/catalog",
       "/wasm/atlas_renderer_bg.wasm",
       ...(standalone
-        ? ["/host-config.json", "/maplibre.css"]
+        ? ["/host-config.json", "/maplibre.css", "/workbench.css"]
         : ["/main.js", "/wasm/atlas_routing_wasm_bg.wasm"]),
     ]) {
       const response = await fetch(url + path, {
@@ -205,12 +205,17 @@ async function smoke(target: string, settings: Settings, id: string) {
       )
         throw new Error("Public API cross-origin preflight failed");
     }
-    const range = await fetch(url + "/maps/demo.atlas", {
-      headers: { Range: "bytes=0-31" },
-      signal: AbortSignal.timeout(5000),
-    });
-    if (range.status !== 206 || (await range.arrayBuffer()).byteLength !== 32)
-      throw new Error("Candidate does not serve correct Atlas byte ranges");
+    if (settings.mapPath) {
+      const range = await fetch(url + "/maps/demo.atlas", {
+        headers: { Range: "bytes=0-31" },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (
+        range.status !== 206 ||
+        (await range.arrayBuffer()).byteLength !== 32
+      )
+        throw new Error("Candidate does not serve correct Atlas byte ranges");
+    }
     const admin = await fetch(url + "/admin/preparations", {
       signal: AbortSignal.timeout(5000),
     });
@@ -408,7 +413,7 @@ async function main() {
     )
       throw new Error(`Transfer verification failed: ${file.path}`);
   }
-  let mapPath: string;
+  let mapPath = "";
   if (metadata.map) {
     mapPath = join(root, "shared/maps", metadata.map.sha256 + ".atlas");
     if (await Bun.file(mapPath).exists()) {
@@ -418,10 +423,13 @@ async function main() {
     } else await rename(join(release, metadata.map.path), mapPath);
   } else {
     const old = await currentPath();
-    if (!old) throw new Error("First deploy requires --map FILE.atlas");
-    mapPath = (
-      (await Bun.file(join(old, "deploy/settings.json")).json()) as Settings
-    ).mapPath;
+    if (old) {
+      const priorPath = (
+        (await Bun.file(join(old, "deploy/settings.json")).json()) as Settings
+      ).mapPath;
+      if (priorPath && (await Bun.file(priorPath).exists()))
+        mapPath = priorPath;
+    }
   }
   const current = await currentPath();
   if (current) {
@@ -445,6 +453,15 @@ async function main() {
   );
   await run(
     [join(release, ".runtime/bin/bun"), "scripts/build-web.ts", "host"],
+    release,
+    env,
+  );
+  await run(
+    [
+      join(release, ".runtime/bin/bun"),
+      "-e",
+      "import { buildPlugins } from './scripts/plugins'; await buildPlugins(process.cwd());",
+    ],
     release,
     env,
   );

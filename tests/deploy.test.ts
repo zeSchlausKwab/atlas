@@ -67,6 +67,7 @@ describe("deployment input and isolation", () => {
       "../outside.ts",
       "/tmp/outside.ts",
       "packages/renderer/pkg/atlas_renderer_bg.wasm",
+      "packages/spatial/pkg/atlas_spatial_wasm_bg.wasm",
     ])
       expect(deployablePath(path)).toBe(false);
     for (const path of [

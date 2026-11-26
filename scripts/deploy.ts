@@ -210,7 +210,7 @@ Uses a user service. No sudo or firewall changes. The activated host uses its co
       if (await Bun.file(join(repo, path)).exists())
         await copy(join(repo, path), path);
     }
-    for (const module of ["renderer", "routing"]) {
+    for (const module of ["renderer", "routing", "spatial"]) {
       const dir = `packages/${module}/pkg`;
       for (const file of await readdir(join(repo, dir)))
         if (/\.(wasm|js|ts|json)$/.test(file))

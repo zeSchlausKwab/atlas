@@ -167,7 +167,7 @@ export function deployablePath(path: string) {
     ) &&
     !parts.some((p) => p === ".env" || p.startsWith(".env.")) &&
     !/\.(pem|key|p12|pfx)$/i.test(path) &&
-    !/^packages\/(renderer|routing)\/pkg\//.test(path)
+    !/^packages\/(renderer|routing|spatial)\/pkg\//.test(path)
   );
 }
 
