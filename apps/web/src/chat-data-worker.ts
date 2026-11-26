@@ -88,20 +88,18 @@ self.onmessage = ({ data: m }) => {
             keys: (snapshot) => rpc(source, "keys", [snapshot]),
           }
         : undefined;
-      const seed = new AtlasReader(
+      const reader = new AtlasReader(
         { read: (a, b) => rpc(source, "range", [a, b]) },
         undefined,
         {
           store,
-          purposes: ["search", "features", "ai-scene"],
+          purposes: ["search", "features", "ai-scene", "queries"],
           cacheBudgets: { semantic: 8 * 1024 ** 2 },
           onTransfer: (event) =>
             sendMessage({ type: "transfer", source, event }),
         },
       );
-      seed.index = s.index;
-      const reader = seed.fork();
-      seed.dispose();
+      reader.index = s.index;
       return reader;
     });
     runtime = new ChatDataRuntime(readers);

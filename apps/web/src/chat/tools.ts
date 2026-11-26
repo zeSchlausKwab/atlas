@@ -52,6 +52,7 @@ const WORKSPACE_STATE_TOOLS = new Set([
   "workspace_prepare",
   "workspace_query",
   "search",
+  "query_peaks",
   "place_geometry",
   "boundary_search",
   "boundary_lookup",
@@ -354,6 +355,8 @@ export class ChatTools implements AgentTools {
         env.requirePurpose(f === "locations" ? "search" : "features");
     } else if (name === "search" || name === "reverse") {
       env.requirePurpose("search");
+    } else if (name === "query_peaks") {
+      env.requirePurpose("queries");
     } else if (
       name === "place_geometry" ||
       name.startsWith("boundary_") ||

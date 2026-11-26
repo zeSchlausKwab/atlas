@@ -114,7 +114,18 @@ function buildPageIndex(pages: readonly IndexPage[]): SpatialPageIndex {
 }
 
 export class AtlasReader {
-  index!: PackageIndex;
+  private _index!: PackageIndex;
+  get index(): PackageIndex {
+    return this._index;
+  }
+  set index(value: PackageIndex) {
+    this._index = value;
+    this.pages.clear();
+    this.pageIndex = value?.pages ? buildPageIndex(value.pages) : new Map();
+    this.byKey = value?.blocks
+      ? new Map(value.blocks.map((b) => [b.key, b]))
+      : new Map();
+  }
   offline = false;
   bytesRead = 0;
   readonly bytesByPurpose: Record<TransferPurpose, number> = {
@@ -202,9 +213,12 @@ export class AtlasReader {
       ...options,
     });
     // Share the immutable opened index and spatial page index directly (no O(N) structuredClone).
-    reader.index = this.index;
+    reader._index = this._index;
+    if (this.pageIndex.size === 0 && this._index?.pages?.length) {
+      this.pageIndex = buildPageIndex(this._index.pages);
+    }
     reader.pageIndex = this.pageIndex;
-    reader.byKey = new Map(this.index.blocks.map((b) => [b.key, b]));
+    reader.byKey = new Map((this._index?.blocks ?? []).map((b) => [b.key, b]));
     for (const [key, blocks] of this.pages) {
       for (const b of blocks) reader.byKey.set(b.key, b);
       reader.pages.set(key, blocks);
@@ -243,8 +257,6 @@ export class AtlasReader {
     this.active();
     this.index = await decodeIndex(parseHeader(headerBytes), indexBytes);
     this.active();
-    this.pageIndex = buildPageIndex(this.index.pages);
-    this.byKey = new Map(this.index.blocks.map((b) => [b.key, b]));
     if (this.options.sourceId)
       await this.options.store?.putIndex(this.options.sourceId, {
         header: headerBytes,

@@ -27,6 +27,7 @@ import {
   runSearchTool,
   searchCandidates as querySearchCandidates,
 } from "./data-search";
+import { runQueryPeaksTool } from "./data-peaks";
 import {
   runAnalyze,
   runBandsOrShape,
@@ -301,6 +302,14 @@ export class ChatDataRuntime {
         this.geocoders,
         input.point,
         signal,
+      );
+    } else if (name === "query_peaks") {
+      value = await runQueryPeaksTool(
+        this.readers,
+        this.results,
+        input,
+        signal,
+        this.policy,
       );
     } else {
       throw new Error("Unknown data tool");

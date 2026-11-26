@@ -151,17 +151,19 @@ export class ChatServer {
                           : "features",
                   ),
                 ]
-              : this.engine.registry.describe(tool)
-                ? [tool]
-                : tool === "place_geometry"
-                  ? [
-                      args.family === "boundaries"
-                        ? "boundary_search"
-                        : "features",
-                    ]
-                  : tool === "__catalog"
-                    ? ["workspace_catalog"]
-                    : ["workspace_query"];
+              : tool === "query_peaks"
+                ? ["peak"]
+                : this.engine.registry.describe(tool)
+                  ? [tool]
+                  : tool === "place_geometry"
+                    ? [
+                        args.family === "boundaries"
+                          ? "boundary_search"
+                          : "features",
+                      ]
+                    : tool === "__catalog"
+                      ? ["workspace_catalog"]
+                      : ["workspace_query"];
         for (const id of dependencies) {
           const d = this.engine.registry.describe(id);
           if (!d?.enabled)
@@ -184,9 +186,9 @@ export class ChatServer {
               "Server chat is busy. Retry after another chat is closed or expires.",
               429,
             );
-          const reader = this.engine.reader.fork();
+          const readers = this.engine.readers.map((r) => r.fork());
           s = {
-            runtime: new ChatDataRuntime([reader], "bounded"),
+            runtime: new ChatDataRuntime(readers, "bounded"),
             expires: Date.now() + ttl,
             calls: 0,
           };
@@ -199,8 +201,10 @@ export class ChatServer {
             429,
           );
         signal = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
+        const engineBytes = () =>
+          this.engine.readers.reduce((n, rd) => n + rd.bytesRead, 0);
         const r = s.runtime,
-          before = r.bytesRead + this.engine.reader.bytesRead,
+          before = r.bytesRead + engineBytes(),
           start = performance.now();
         let result: any;
         if (tool === "__catalog")
@@ -249,7 +253,7 @@ export class ChatServer {
           execution: {
             side: "server",
             computeMs: performance.now() - start,
-            sourceBytes: r.bytesRead + this.engine.reader.bytesRead - before,
+            sourceBytes: r.bytesRead + engineBytes() - before,
           },
         };
       },

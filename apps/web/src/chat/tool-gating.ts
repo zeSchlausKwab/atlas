@@ -23,6 +23,7 @@ export interface ToolGatingState {
   hasRegionalScene: boolean;
   hasSearch: boolean;
   hasReverse: boolean;
+  hasPeaks: boolean;
   hasRouting: boolean;
   hasFeatures: boolean;
   hasBoundaries: boolean;
@@ -108,6 +109,9 @@ export function deriveToolGatingState(input: {
     hasReverse:
       enabled.has("search") &&
       manifests.some((m) => m.capabilities.includes("reverse-street")),
+    hasPeaks:
+      enabled.has("queries") &&
+      manifests.some((m) => m.capabilities.includes("peak-query")),
     hasRouting:
       enabled.has("routing") &&
       (input.mode === "server"
@@ -159,6 +163,14 @@ export function shouldIncludeTool(
   if (ROUTING_TOOLS.has(name)) return state.hasRouting;
   if (SEARCH_TOOLS.has(name)) return state.hasSearch;
   if (name === "reverse") return state.hasReverse;
+  if (name === "query_peaks") {
+    return (
+      state.hasPeaks &&
+      (state.mode === "device" ||
+        !state.serverSupportedTools ||
+        state.serverSupportedTools.has(name))
+    );
+  }
   if (name === "place_geometry")
     return state.hasSearch && (state.hasFeatures || state.hasBoundaries);
   if (name === "street_pattern") {
@@ -187,6 +199,7 @@ export function gatingCacheKey(state: ToolGatingState): string {
     state.hasRegionalScene,
     state.hasSearch,
     state.hasReverse,
+    state.hasPeaks,
     state.hasRouting,
     state.hasFeatures,
     state.hasBoundaries,

@@ -74,6 +74,23 @@ export const chatSpecs: Array<[string, string, Record<string, unknown>]> = [
     objectSchema({ point: positionSchema }),
   ],
   [
+    "query_peaks",
+    "Find the highest recorded peak or top peaks across ALL selected maps (independent of the viewport unless bounds are provided). Reads dedicated peak indexes (query/peaks and query/peaks-data). Omit bounds/minElevation and keep default limit:1 for an instant highest-peak summary; pass limit>1, bounds, or minElevation to rank multiple deduplicated peaks. Saves returned peaks as a drawable point result reference for map_draw/map_view. Recorded OSM numeric elevations only (not a terrain DEM maximum); unknown elevations are counted separately.",
+    objectSchema(
+      {
+        bounds: {
+          type: "array",
+          items: { type: "number" },
+          minItems: 4,
+          maxItems: 4,
+        },
+        minElevation: { type: "number" },
+        limit: { type: "integer", minimum: 1, maximum: 50 },
+      },
+      [],
+    ),
+  ],
+  [
     "analyze",
     "Compute count, numeric stats (including unknowns), or grouping on a RESULT ID returned by workspace_query (never a workspace ID). Query without filters first to analyze all rows. 'within' filters geometry intersection with ONE polygon from regionResult, e.g. one approximate isochrone. Requires geometry:true for buildings.",
     objectSchema(

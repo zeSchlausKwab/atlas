@@ -23,6 +23,7 @@ export type ActivityStep = {
 const names: Record<string, string> = {
   search: "Find a place",
   reverse: "Identify a street",
+  query_peaks: "Find highest peaks",
   workspace_prepare: "Prepare map data",
   workspace_query: "Select workspace features",
   object_search: "Search source objects",
@@ -291,9 +292,13 @@ export class ChatActivity {
         ? value.matches
         : Array.isArray(value.hits)
           ? value.hits
-          : value.match
-            ? [value.match]
-            : [];
+          : Array.isArray(value.peaks)
+            ? value.peaks
+            : value.match
+              ? [value.match]
+              : value.peak
+                ? [value.peak]
+                : [];
       const extents = matches.map((m: any) => m?.bounds).filter(box) as Box[];
       const points = matches
         .map((m: any) => m?.coordinates)
