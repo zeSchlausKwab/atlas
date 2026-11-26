@@ -1,10 +1,88 @@
 import type { FeatureCollection } from "geojson";
 import type { AtlasReader } from "../../format/src/reader";
-import { AtlasGeocoder, rankLocations } from "../../geocoding/src/index";
-import { normalize, type Location } from "../../geocoding/src/model";
+import {
+  AtlasGeocoder,
+  rankLocations,
+  type ReverseBoundaryMatch,
+  type ReverseLocationMatch,
+} from "../../geocoding/src/index";
+import {
+  meters,
+  normalize,
+  parseHouseNumber,
+  REVERSE_LIMIT_METERS,
+  validPosition,
+  type Location,
+} from "../../geocoding/src/model";
 import type { GeometryResults } from "./geometry";
 import { placeGeometry } from "./places";
-import { canonical } from "./recipes";
+
+const DEDUP_METERS = 5;
+
+function isFatalSearchError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (!(error instanceof Error)) return false;
+  if (error.name === "AbortError") return true;
+  if (error.message.includes("Integrity check failed")) return true;
+  if (error.message.includes("Invalid ")) return true;
+  if (error.message.includes("Duplicate search identity")) return true;
+  if (error.message.includes("Package changed")) return true;
+  return false;
+}
+
+function locationRichness(record: Location): number {
+  return (
+    Object.keys(record.tags ?? {}).length * 2 +
+    record.aliases.length +
+    (record.address ? 3 : 0) +
+    (record.context ? 1 : 0)
+  );
+}
+
+function fastCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function pickCloserLocation(
+  current: ReverseLocationMatch | null,
+  candidate: ReverseLocationMatch | null | undefined,
+): ReverseLocationMatch | null {
+  if (!candidate) return current;
+  if (
+    !current ||
+    candidate.distanceMeters < current.distanceMeters ||
+    (candidate.distanceMeters === current.distanceMeters &&
+      candidate.id < current.id)
+  )
+    return candidate;
+  return current;
+}
+
+function mergeAdminBoundaries(
+  lists: Array<ReverseBoundaryMatch[] | undefined>,
+): ReverseBoundaryMatch[] {
+  const byId = new Map<string, ReverseBoundaryMatch>();
+  for (const list of lists) {
+    if (!list) continue;
+    for (const item of list) {
+      const existing = byId.get(item.id);
+      if (
+        !existing ||
+        Object.keys(item.tags).length > Object.keys(existing.tags).length
+      )
+        byId.set(item.id, item);
+    }
+  }
+  return [...byId.values()].sort((a, b) => {
+    const la = Number(a.adminLevel);
+    const lb = Number(b.adminLevel);
+    const aNum = Number.isFinite(la) && la > 0;
+    const bNum = Number.isFinite(lb) && lb > 0;
+    if (aNum && bNum && la !== lb) return lb - la;
+    if (aNum !== bNum) return aNum ? -1 : 1;
+    return fastCompare(a.id, b.id);
+  });
+}
 
 export interface SearchInput {
   query: string;
@@ -18,29 +96,47 @@ export async function searchCandidates(
   input: SearchInput,
   signal: AbortSignal,
 ) {
-  const searched: string[] = [];
-  const omitted: string[] = [];
+  const capableIndices: number[] = [];
   const activeIndices: number[] = [];
+  const omitted: string[] = [];
 
   for (let i = 0; i < readers.length; i++) {
-    const m = readers[i]!.index.manifest;
+    const reader = readers[i]!;
+    const m = reader.index.manifest;
     if (!m.capabilities.includes("location-search")) {
       omitted.push(m.snapshot);
       continue;
     }
-    searched.push(m.snapshot);
+    capableIndices.push(i);
+    if (reader.options.purposes && !reader.options.purposes.includes("search")) {
+      omitted.push(m.snapshot);
+      continue;
+    }
     activeIndices.push(i);
   }
-  if (!searched.length) throw new Error("Selected maps have no search data");
+  if (!capableIndices.length)
+    throw new Error("Selected maps have no search data");
+  if (!activeIndices.length)
+    throw new Error("Data purpose not enabled: search");
 
   signal.throwIfAborted();
   const limit = input.limit ?? 8;
-  const tagOpt = input.tag ? { tag: input.tag } : undefined;
-  const perSource = await Promise.all(
+  const perSourceLimit =
+    activeIndices.length > 1 ? Math.min(30, Math.max(limit, 15)) : limit;
+  const filterOpt = {
+    ...(input.tag ? { tag: input.tag } : {}),
+    signal,
+  };
+  const outcomes = await Promise.allSettled(
     activeIndices.map(async (i) => {
       signal.throwIfAborted();
-      const found = await geocoders[i]!.search(input.query, limit, tagOpt);
+      const found = await geocoders[i]!.search(
+        input.query,
+        perSourceLimit,
+        filterOpt,
+      );
       return {
+        readerIndex: i,
         snapshot: readers[i]!.index.manifest.snapshot,
         found,
       };
@@ -48,47 +144,130 @@ export async function searchCandidates(
   );
   signal.throwIfAborted();
 
-  const matches = new Map<string, Location>();
+  const perSource: Array<{
+    readerIndex: number;
+    snapshot: string;
+    found: Awaited<ReturnType<AtlasGeocoder["search"]>>;
+  }> = [];
+  let firstError: unknown;
+  for (let idx = 0; idx < outcomes.length; idx++) {
+    const outcome = outcomes[idx]!;
+    const readerIndex = activeIndices[idx]!;
+    if (outcome.status === "fulfilled") {
+      perSource.push(outcome.value);
+    } else {
+      if (isFatalSearchError(outcome.reason, signal)) throw outcome.reason;
+      omitted.push(readers[readerIndex]!.index.manifest.snapshot);
+      if (firstError === undefined) firstError = outcome.reason;
+    }
+  }
+  if (!perSource.length) throw firstError;
+
+  const searched = perSource.map((s) => s.snapshot);
+  const deduped: Array<{
+    record: Location;
+    readerIndex: number;
+    isFuzzy: boolean;
+    sourceRank: number;
+  }> = [];
+  const byId = new Map<string, number>();
+  const bySpatialKey = new Map<string, number[]>();
   const sourceMatchCounts: Array<{
     snapshot: string;
     total: number;
     returned: number;
   }> = [];
 
-  for (const { snapshot, found } of perSource) {
+  for (const { readerIndex, snapshot, found } of perSource) {
     sourceMatchCounts.push({
       snapshot,
       total: found.total,
       returned: found.matches.length,
     });
-    for (const r of found.matches) {
-      const old = matches.get(r.id);
-      if (old && canonical(old) !== canonical(r))
-        throw new Error("Overlapping search sources disagree on " + r.id);
-      matches.set(r.id, r);
+    const isFuzzy = found.fuzzy === true;
+    for (let rank = 0; rank < found.matches.length; rank++) {
+      const r = found.matches[rank]!;
+      const existingIdx = byId.get(r.id);
+      if (existingIdx !== undefined) {
+        const entry = deduped[existingIdx]!;
+        if (locationRichness(r) > locationRichness(entry.record))
+          entry.record = r;
+        if (!isFuzzy) entry.isFuzzy = false;
+        entry.sourceRank = Math.min(entry.sourceRank, rank);
+        continue;
+      }
+      const normName = normalize(r.name);
+      const house = normalize(r.address?.houseNumber ?? "");
+      const spatialKey = `${r.kind}\0${normName}\0${r.category}\0${house}`;
+      const bucket = bySpatialKey.get(spatialKey);
+      let duplicateIdx: number | undefined;
+      if (bucket) {
+        for (const idx of bucket) {
+          const entry = deduped[idx]!;
+          if (
+            entry.readerIndex !== readerIndex &&
+            meters(entry.record.coordinates, r.coordinates) <= DEDUP_METERS
+          ) {
+            duplicateIdx = idx;
+            break;
+          }
+        }
+      }
+      if (duplicateIdx !== undefined) {
+        const entry = deduped[duplicateIdx]!;
+        if (locationRichness(r) > locationRichness(entry.record))
+          entry.record = r;
+        if (!isFuzzy) entry.isFuzzy = false;
+        entry.sourceRank = Math.min(entry.sourceRank, rank);
+        byId.set(r.id, duplicateIdx);
+        continue;
+      }
+      const idx = deduped.length;
+      deduped.push({ record: r, readerIndex, isFuzzy, sourceRank: rank });
+      byId.set(r.id, idx);
+      if (bucket) bucket.push(idx);
+      else bySpatialKey.set(spatialKey, [idx]);
     }
   }
 
   // Rank the union, rather than filling the final page from the first map.
-  const rows = rankLocations(
-    [...matches.values()].map((record) => ({
+  const q = normalize(input.query);
+  const exact = rankLocations(
+    deduped.map(({ record }) => ({
       record,
       names: [record.name, ...record.aliases].map(normalize),
       context: normalize(record.context ?? ""),
+      ...(record.address
+        ? { parsedAddress: parseHouseNumber(record.address.houseNumber) }
+        : {}),
     })),
-    normalize(input.query),
-  )
-    .slice(0, limit)
-    .map(({ record: r }) => ({
-      id: r.id,
-      name: r.name,
-      coordinates: r.coordinates,
-      kind: r.kind,
-      category: r.category,
-      address: r.address ?? null,
-      context: r.context ?? null,
-      tags: r.tags ?? {},
-    }));
+    q,
+    input.tag ? { tag: input.tag } : undefined,
+  );
+  const rankedRecords =
+    exact.length > 0
+      ? exact.map((e) => e.record)
+      : deduped
+          .filter((e) => e.isFuzzy)
+          .sort(
+            (a, b) =>
+              a.sourceRank - b.sourceRank ||
+              fastCompare(normalize(a.record.name), normalize(b.record.name)) ||
+              fastCompare(a.record.name, b.record.name) ||
+              fastCompare(a.record.id, b.record.id),
+          )
+          .map((e) => e.record);
+
+  const rows = rankedRecords.slice(0, limit).map((r) => ({
+    id: r.id,
+    name: r.name,
+    coordinates: r.coordinates,
+    kind: r.kind,
+    category: r.category,
+    address: r.address ?? null,
+    context: r.context ?? null,
+    tags: r.tags ?? {},
+  }));
 
   return {
     rows,
@@ -96,7 +275,7 @@ export async function searchCandidates(
     omitted,
     sourceMatchCounts,
     truncated:
-      matches.size > rows.length ||
+      rankedRecords.length > rows.length ||
       sourceMatchCounts.some((s) => s.total > s.returned),
   };
 }
@@ -141,25 +320,77 @@ export async function runReverseTool(
   point: [number, number],
   signal: AbortSignal,
 ) {
+  signal.throwIfAborted();
+  if (!validPosition(point))
+    throw new Error("Invalid longitude/latitude coordinate");
+
+  const capableIndices: number[] = [];
   const activeIndices: number[] = [];
-  const snapshots: string[] = [];
   for (let i = 0; i < readers.length; i++) {
-    if (!readers[i]!.index.manifest.capabilities.includes("reverse-street"))
+    const reader = readers[i]!;
+    if (!reader.index.manifest.capabilities.includes("reverse-street"))
       continue;
-    snapshots.push(readers[i]!.index.manifest.snapshot);
+    capableIndices.push(i);
+    if (reader.options.purposes && !reader.options.purposes.includes("search"))
+      continue;
     activeIndices.push(i);
   }
-  if (!snapshots.length)
+  if (!capableIndices.length)
     throw new Error("Selected maps have no reverse-street data");
+  if (!activeIndices.length)
+    throw new Error("Data purpose not enabled: search");
+
+  const angular = REVERSE_LIMIT_METERS / 6371000;
+  const dy = (angular * 180) / Math.PI;
+  const cosLat = Math.max(0.01, Math.cos((point[1] * Math.PI) / 180));
+  const dx =
+    (Math.asin(Math.min(1, Math.sin(angular) / cosLat)) * 180) / Math.PI;
+  const coveringIndices = activeIndices.filter((i) => {
+    const b = readers[i]!.index.manifest.bounds;
+    return (
+      point[0] >= b[0] - dx &&
+      point[0] <= b[2] + dx &&
+      point[1] >= b[1] - dy &&
+      point[1] <= b[3] + dy
+    );
+  });
+
+  if (!coveringIndices.length) {
+    return {
+      match: null,
+      snapshots: activeIndices.map((i) => readers[i]!.index.manifest.snapshot),
+      limitMeters: REVERSE_LIMIT_METERS,
+      scope: "nearest retained street; not a house-number geocoder",
+    };
+  }
 
   signal.throwIfAborted();
-  const responses = await Promise.all(
-    activeIndices.map(async (i) => {
+  const outcomes = await Promise.allSettled(
+    coveringIndices.map(async (i) => {
       signal.throwIfAborted();
-      return geocoders[i]!.reverse(point);
+      const response = await geocoders[i]!.reverse(point, { signal });
+      return {
+        snapshot: readers[i]!.index.manifest.snapshot,
+        response,
+      };
     }),
   );
   signal.throwIfAborted();
+
+  const fulfilled: Array<{
+    snapshot: string;
+    response: Awaited<ReturnType<AtlasGeocoder["reverse"]>>;
+  }> = [];
+  let firstError: unknown;
+  for (const outcome of outcomes) {
+    if (outcome.status === "fulfilled") {
+      fulfilled.push(outcome.value);
+    } else {
+      if (isFatalSearchError(outcome.reason, signal)) throw outcome.reason;
+      if (firstError === undefined) firstError = outcome.reason;
+    }
+  }
+  if (!fulfilled.length) throw firstError;
 
   let nearest: {
     id: string;
@@ -167,10 +398,17 @@ export async function runReverseTool(
     coordinates: [number, number];
     distanceMeters: number;
   } | null = null;
-  for (const { match } of responses) {
+  let address: ReverseLocationMatch | null = null;
+  let poi: ReverseLocationMatch | null = null;
+  let building: ReverseLocationMatch | null = null;
+  for (const { response } of fulfilled) {
+    const { match } = response;
     if (
       match &&
-      (!nearest || match.distanceMeters < nearest.distanceMeters)
+      (!nearest ||
+        match.distanceMeters < nearest.distanceMeters ||
+        (match.distanceMeters === nearest.distanceMeters &&
+          match.id < nearest.id))
     ) {
       nearest = {
         id: match.id,
@@ -179,11 +417,21 @@ export async function runReverseTool(
         distanceMeters: match.distanceMeters,
       };
     }
+    address = pickCloserLocation(address, response.address);
+    poi = pickCloserLocation(poi, response.poi);
+    building = pickCloserLocation(building, response.building);
   }
+  const adminBoundaries = mergeAdminBoundaries(
+    fulfilled.map((f) => f.response.adminBoundaries),
+  );
   return {
     match: nearest,
-    snapshots,
-    limitMeters: 1000,
+    ...(address ? { address } : {}),
+    ...(poi ? { poi } : {}),
+    ...(building ? { building } : {}),
+    ...(adminBoundaries.length ? { adminBoundaries } : {}),
+    snapshots: fulfilled.map((f) => f.snapshot),
+    limitMeters: REVERSE_LIMIT_METERS,
     scope: "nearest retained street; not a house-number geocoder",
   };
 }

@@ -5,7 +5,10 @@ import { requirementAvailable } from "../../../packages/operations/src/registry"
 import { installedPlugins } from "../../../packages/operations/src/installed";
 import { runPlugin } from "./plugin-runner";
 import type { CatalogEntry } from "../../../packages/operations/src/registry";
-import { routingCapability } from "../../../packages/format/src/capabilities";
+import {
+  operationCatalog,
+  routingCapability,
+} from "../../../packages/format/src/capabilities";
 import { OperationController } from "../../../packages/operations/src/controller";
 import type {
   OperationInputs,
@@ -46,6 +49,36 @@ const purposes: Record<Operation, Capability | undefined> = {
   features: "features",
   offline: undefined,
 };
+function readerSupportsPurpose(reader: AtlasReader, purpose: Capability) {
+  const m = reader.index.manifest;
+  switch (purpose) {
+    case "routing":
+      return !!m.transport || m.capabilities.includes("transport-routing");
+    case "search":
+      return (
+        m.capabilities.includes("location-search") ||
+        m.capabilities.includes("reverse-street") ||
+        m.capabilities.includes("address-search") ||
+        m.capabilities.includes("semantic-locations")
+      );
+    case "queries":
+      return m.capabilities.includes("peak-query");
+    case "features":
+      return (
+        m.capabilities.includes("feature-extraction") ||
+        m.featureZoom !== undefined ||
+        (m.featureKinds?.length ?? 0) > 0 ||
+        m.capabilities.includes("administrative-boundaries") ||
+        m.capabilities.includes("source-objects") ||
+        Boolean(m.families?.some((f) => f.id === "atlas/regional-scene"))
+      );
+    case "ai-scene":
+      return (
+        m.capabilities.includes("ai-scene") ||
+        Boolean(m.families?.some((f) => f.id === "atlas/auto-scene"))
+      );
+  }
+}
 export class OperationSession {
   readonly engine: AtlasEngine;
   readonly remote?: RemoteOperations;
@@ -83,10 +116,53 @@ export class OperationSession {
   readonly compositionError?: string;
   readonly composed: boolean;
   routingBudget: RoutingBudget = {};
+  private primaryCapabilities() {
+    return operationCatalog(this.reader.index.manifest);
+  }
+  private activeReaders(mode = this.mode): readonly AtlasReader[] {
+    return mode === "server" || !this.composed
+      ? [this.reader]
+      : this.engine.readers;
+  }
+  private operationAvailable(op: Operation, mode = this.mode): boolean {
+    if (mode === "server" || !this.composed)
+      return this.primaryCapabilities().operations[op].available;
+    if (op === "route" || op === "isochrone") return !!this.composition;
+    if (
+      op === "search" ||
+      op === "reverse" ||
+      op === "peak" ||
+      op === "features"
+    )
+      return this.engine.capabilities.operations[op].available;
+    return this.primaryCapabilities().operations[op].available;
+  }
+  get searchSources(): readonly AtlasReader[] {
+    return this.activeReaders().filter((r) =>
+      r.index.manifest.capabilities.includes("location-search"),
+    );
+  }
+  get reverseSources(): readonly AtlasReader[] {
+    return this.activeReaders().filter((r) =>
+      r.index.manifest.capabilities.includes("reverse-street"),
+    );
+  }
+  get searchAvailable() {
+    return this.enabled.has("search") && this.operationAvailable("search");
+  }
+  get reverseAvailable() {
+    return this.enabled.has("search") && this.operationAvailable("reverse");
+  }
+  get peakAvailable() {
+    return this.enabled.has("queries") && this.operationAvailable("peak");
+  }
+  get featuresAvailable() {
+    return this.enabled.has("features") && this.operationAvailable("features");
+  }
   get transportProfiles(): TransportMode[] {
     // Remote tools are scoped to Tool source, even inside a composition.
     if (this.mode === "server" || !this.composed)
-      return this.engine.capabilities.operations.route.parameters.profiles;
+      return this.primaryCapabilities().operations.route.parameters.profiles;
     return this.composition
       ? (["walking", "cycling", "driving"] as TransportMode[]).filter((mode) =>
           this.composition!.sources.some(
@@ -106,7 +182,7 @@ export class OperationSession {
       this.routingAvailable &&
       (this.mode === "device" && this.composed
         ? !!this.composition
-        : this.engine.capabilities.operations.isochrone.parameters.profiles.includes(
+        : this.primaryCapabilities().operations.isochrone.parameters.profiles.includes(
             this.profile,
           ))
     );
@@ -124,6 +200,12 @@ export class OperationSession {
           0,
         )
       : this.reader.bytesByPurpose.routing;
+  }
+  private totalBytes() {
+    const readers = new Set<AtlasReader>([this.reader, ...this.engine.readers]);
+    let total = 0;
+    for (const r of readers) total += r.bytesRead;
+    return total;
   }
   constructor(
     readonly reader: AtlasReader,
@@ -170,11 +252,14 @@ export class OperationSession {
       this.profile = this.transportProfiles[0] ?? "walking";
     this.enabled = new Set(enabled);
     for (const source of this.sources ?? [])
-      source.reader.options.purposes = [
-        "map",
-        "labels",
-        ...(enabled.includes("routing") ? ["routing" as const] : []),
-      ];
+      source.reader.options.purposes =
+        nextMode === "server"
+          ? ["map", "labels"]
+          : ([
+              "map",
+              "labels",
+              ...enabled.filter((p) => readerSupportsPurpose(source.reader, p)),
+            ] as DataPurpose[]);
     this.reader.options.purposes = [
       "map",
       "labels",
@@ -197,7 +282,7 @@ export class OperationSession {
         );
       return;
     }
-    if (!this.engine.capabilities.operations[op].available)
+    if (!this.operationAvailable(op, mode))
       throw new Error(`${op} is not available in this package.`);
   }
   private record(e: Execution) {
@@ -211,7 +296,10 @@ export class OperationSession {
   private run<K extends Operation>(
     op: K,
     input: OperationInputs[K],
-    local: (input: OperationInputs[K]) => Promise<OperationResults[K]>,
+    local: (
+      input: OperationInputs[K],
+      signal: AbortSignal,
+    ) => Promise<OperationResults[K]>,
     mode = this.mode,
   ) {
     this.check(op, mode);
@@ -242,15 +330,15 @@ export class OperationSession {
           return Object.assign(r.result, { execution: r.execution });
         }
         const start = performance.now(),
-          before = transport ? this.routingBytes() : this.reader.bytesRead;
-        const result = await local(request);
+          before = transport ? this.routingBytes() : this.totalBytes();
+        const result = await local(request, signal);
         signal.throwIfAborted();
         const execution: Execution = {
           side: "device",
           operation: op,
           computeMs: performance.now() - start,
           sourceBytes:
-            (transport ? this.routingBytes() : this.reader.bytesRead) - before,
+            (transport ? this.routingBytes() : this.totalBytes()) - before,
           responseBytes: 0,
         };
         this.record(execution);
@@ -330,19 +418,23 @@ export class OperationSession {
         JSON.stringify(device.contours) === JSON.stringify(server.contours),
     };
   }
-  search(query: string) {
-    return this.run("search", { query }, (p) =>
-      this.engine.search(p.query, p.limit),
+  search(query: string, limit?: number) {
+    return this.run(
+      "search",
+      limit === undefined ? { query } : { query, limit },
+      (p, signal) => this.engine.search(p.query, p.limit, { signal }),
     );
   }
   reverse(point: Position) {
-    return this.run("reverse", { point }, (p) => this.engine.reverse(p.point));
+    return this.run("reverse", { point }, (p, signal) =>
+      this.engine.reverse(p.point, { signal }),
+    );
   }
   peak() {
-    return this.run("peak", {}, () => this.engine.peak());
+    return this.run("peak", {}, (_p, signal) => this.engine.peak({ signal }));
   }
   query(q: FeatureQuery) {
-    return this.run("features", q, (p) => this.engine.query(p));
+    return this.run("features", q, (p, signal) => this.engine.query(p, signal));
   }
   checkOffline(s: Selection) {
     for (const p of ["routing", "search", "queries"] as const)
@@ -436,7 +528,7 @@ export class OperationSession {
     const combined = AbortSignal.any([signal, controller.signal]);
     const request = structuredClone(input),
       start = performance.now(),
-      before = this.reader.bytesRead + this.engine.workspace.bytesRead;
+      before = this.totalBytes() + this.engine.workspace.bytesRead;
     if (mode === "server") {
       if (!this.remote || this.reader.offline)
         throw new Error("Server tools need a connection.");
@@ -519,7 +611,7 @@ export class OperationSession {
       operation: d.id,
       computeMs: performance.now() - start,
       sourceBytes:
-        this.reader.bytesRead + this.engine.workspace.bytesRead - before,
+        this.totalBytes() + this.engine.workspace.bytesRead - before,
       responseBytes: 0,
     };
     this.record(execution);

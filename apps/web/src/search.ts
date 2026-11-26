@@ -27,10 +27,8 @@ export class SearchControls {
     readonly operations: OperationSession,
   ) {
     this.geocoder = operations;
-    this.forward =
-      reader.index.manifest.capabilities.includes("location-search");
-    this.reverse =
-      reader.index.manifest.capabilities.includes("reverse-street");
+    this.forward = operations.searchAvailable;
+    this.reverse = operations.reverseAvailable;
     const on = (id: string, type: string, handler: (e: Event) => void) =>
       el(id).addEventListener(type, handler, { signal: this.abort.signal });
     on("location-form", "submit", (e) => {
@@ -46,7 +44,7 @@ export class SearchControls {
       this.reset();
       this.endPick();
       el<HTMLInputElement>("location-query").value = "";
-      this.message("Search inside this map’s extract.", "idle");
+      this.message(this.idleMessage(), "idle");
     });
     on("location-query", "input", () => this.reset());
     on("reverse-coordinates", "input", () => this.reset());
@@ -54,34 +52,63 @@ export class SearchControls {
     on("search-route-end", "click", () => this.useForRoute(1));
     el<HTMLInputElement>("location-query").disabled = !this.forward;
     el<HTMLInputElement>("reverse-coordinates").disabled = !this.reverse;
-    const center = reader.index.manifest.places.find((p) => p.name === "Wien")
-      ?.coordinates ?? [
-      (reader.index.manifest.bounds[0] + reader.index.manifest.bounds[2]) / 2,
-      (reader.index.manifest.bounds[1] + reader.index.manifest.bounds[3]) / 2,
-    ];
+    const readers = operations.engine.readers;
+    const center =
+      readers
+        .flatMap((r) => r.index.manifest.places)
+        .find((p) => p.name === "Wien")?.coordinates ??
+      (() => {
+        let w = Infinity,
+          s = Infinity,
+          e = -Infinity,
+          n = -Infinity;
+        for (const r of readers) {
+          const b = r.index.manifest.bounds;
+          w = Math.min(w, b[0]);
+          s = Math.min(s, b[1]);
+          e = Math.max(e, b[2]);
+          n = Math.max(n, b[3]);
+        }
+        return [(w + e) / 2, (s + n) / 2];
+      })();
     el<HTMLInputElement>("reverse-coordinates").value =
       `${center[1]!.toFixed(6)}, ${center[0]!.toFixed(6)}`;
     this.reset();
-    this.message(
-      this.forward
-        ? "Search inside this map’s extract."
-        : "This package has no search data. Rebuild it with the current generator.",
-      "idle",
-    );
+    this.message(this.idleMessage(), "idle");
+  }
+  private scopeCount(kind: "search" | "reverse"): number {
+    return kind === "search"
+      ? this.operations.searchSources.length
+      : this.operations.reverseSources.length;
+  }
+  private scopePhrase(kind: "search" | "reverse" = "search"): string {
+    const count = this.scopeCount(kind);
+    return this.operations.mode === "device" && count > 1
+      ? `across ${count} selected maps`
+      : "in this extract";
+  }
+  private idleMessage(): string {
+    if (!this.operations.enabled.has("search"))
+      return "Search is disabled in Map → Layers & data.";
+    if (!this.forward && !this.reverse) {
+      return this.operations.mode === "device" &&
+        this.operations.composed &&
+        this.operations.engine.readers.length > 1
+        ? "Selected maps have no search data."
+        : "This package has no search data. Rebuild it with the current generator.";
+    }
+    const count = this.scopeCount("search");
+    return this.operations.mode === "device" && count > 1
+      ? `Search across ${count} selected maps.`
+      : "Search inside this map’s extract.";
   }
   refresh() {
     this.endPick();
-    this.forward =
-      this.reader.index.manifest.capabilities.includes("location-search") &&
-      this.operations.enabled.has("search");
-    this.reverse =
-      this.reader.index.manifest.capabilities.includes("reverse-street") &&
-      this.operations.enabled.has("search");
+    this.forward = this.operations.searchAvailable;
+    this.reverse = this.operations.reverseAvailable;
     el<HTMLInputElement>("location-query").disabled = !this.forward;
     el<HTMLInputElement>("reverse-coordinates").disabled = !this.reverse;
     this.reset();
-    if (!this.operations.enabled.has("search"))
-      this.message("Search is disabled in Map → Layers & data.", "idle");
   }
   private update() {
     el<HTMLButtonElement>("location-submit").disabled =
@@ -106,7 +133,7 @@ export class SearchControls {
     el("search-route-actions").hidden = true;
     this.map.clearLocation();
     this.update();
-    this.message("Search inside this map’s extract.", "idle");
+    this.message(this.idleMessage(), "idle");
   }
   private endPick() {
     this.picking = false;
@@ -167,8 +194,8 @@ export class SearchControls {
       }
       this.message(
         result.total
-          ? `${result.matches.length} of ${result.total} matches in this extract. ${executionText(result.execution)}.`
-          : "No matching place or street in this extract. Try a shorter name or another spelling.",
+          ? `${result.matches.length} of ${result.total} matches ${this.scopePhrase("search")}. ${executionText(result.execution)}.`
+          : `No matching place or street ${this.scopePhrase("search")}. Try a shorter name or another spelling.`,
         result.total ? "results" : "empty",
       );
     } catch (e) {
@@ -193,9 +220,7 @@ export class SearchControls {
     note.textContent = description;
     coords.textContent = `${position[1].toFixed(6)}, ${position[0].toFixed(6)}`;
     box.append(title, note, coords);
-    el("search-route-actions").hidden =
-      !this.reader.index.manifest.transport ||
-      !this.operations.enabled.has("routing");
+    el("search-route-actions").hidden = !this.operations.routingAvailable;
   }
   select(record: Location) {
     activateTab("explore");
@@ -236,7 +261,7 @@ export class SearchControls {
       if (this.dead || revision !== this.revision) return;
       if (!result.match) {
         this.message(
-          `No mapped street within ${result.limitMeters / 1000} km in this extract. This is not a worldwide lookup.`,
+          `No mapped street within ${result.limitMeters / 1000} km ${this.scopePhrase("reverse")}. This is not a worldwide lookup.`,
           "empty",
         );
         return;
