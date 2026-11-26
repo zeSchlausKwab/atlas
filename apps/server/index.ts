@@ -266,7 +266,7 @@ const server = Bun.serve<DiscoveryPeerData>({
       request.body &&
       pathname !== "/admin/preparations/image" &&
       !pathname.startsWith("/admin/imports") &&
-      !(embedClient && pathname === "/api/chat")
+      !(embedClient && (pathname === "/api/chat" || pathname.startsWith("/api/chat/")))
     ) {
       const limit =
         pathname === "/admin/views"
@@ -327,7 +327,7 @@ const server = Bun.serve<DiscoveryPeerData>({
         return sourceCache.handle(request, remoteAddress);
       if (path.startsWith("/admin/preparations"))
         return preparations.handle(request, remoteAddress);
-      if (clientChat && path === "/api/chat") {
+      if (clientChat && (path === "/api/chat" || path.startsWith("/api/chat/"))) {
         const chatResponse = await clientChat(request, bunServer);
         if (chatResponse) return chatResponse;
       }
