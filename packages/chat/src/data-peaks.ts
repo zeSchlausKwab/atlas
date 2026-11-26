@@ -177,10 +177,12 @@ async function readPagedPeaks(
     const decoded = await Promise.all(
       slice.map(async (b) => {
         const bytes = await reader.block(b.key);
-        const values = JSON.parse(textDecoder.decode(bytes)) as Peak[];
+        const values = JSON.parse(textDecoder.decode(bytes));
+        if (!Array.isArray(values))
+          throw new Error("Invalid peak query block");
         peakSummary(values);
         reader.cache.delete(b.key);
-        return values;
+        return values as Peak[];
       }),
     );
     signal.throwIfAborted();
@@ -258,7 +260,7 @@ export async function runQueryPeaksTool(
     );
     const saved = results.save(peaksFeatureCollection([]), {
       operation: "query_peaks",
-      bounds: bounds ?? null,
+      requestedBounds: bounds ?? null,
       minElevation: input.minElevation ?? null,
       snapshots,
       omittedSources: omitted,
@@ -365,7 +367,7 @@ export async function runQueryPeaksTool(
     const top = best ? [best] : [];
     const saved = results.save(peaksFeatureCollection(top), {
       operation: "query_peaks",
-      bounds: null,
+      requestedBounds: null,
       minElevation: null,
       snapshots: searched,
       omittedSources: omitted,
@@ -483,7 +485,7 @@ export async function runQueryPeaksTool(
   const highest = top[0] ?? null;
   const saved = results.save(peaksFeatureCollection(top), {
     operation: "query_peaks",
-    bounds: bounds ?? null,
+    requestedBounds: bounds ?? null,
     minElevation: input.minElevation ?? null,
     snapshots: searched,
     omittedSources: omitted,

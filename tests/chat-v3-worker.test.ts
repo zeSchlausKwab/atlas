@@ -523,6 +523,8 @@ describe("v3 worker-cloned AtlasReader & federated query_peaks", () => {
         elevation: 2076,
       });
       expect(summary.peaks).toHaveLength(1);
+      expect(summary.bounds).toEqual([15.8045, 47.7671, 15.8045, 47.7671]);
+      expect(summary.requestedBounds).toBeNull();
       expect(summary.perSource).toHaveLength(4);
       expect(summary.snapshots).toHaveLength(4);
       expect(readKeys.some((k) => k.startsWith("query/peaks-data/"))).toBe(
@@ -556,8 +558,10 @@ describe("v3 worker-cloned AtlasReader & federated query_peaks", () => {
       expect(ranked.unknown).toBe(2);
       expect(ranked.matched).toBe(5);
       expect(ranked.truncated).toBe(false);
+      expect(ranked.bounds).toEqual([15.338, 47.689, 16.2459, 48.3398]);
+      expect(ranked.requestedBounds).toBeNull();
 
-      // 3. Bounds & minElevation filtering narrows cleanly to Mostviertel's Heukuppe.
+      // 3. Bounds & minElevation filtering narrows cleanly to Mostviertel's Heukuppe and preserves result bounds.
       const bounded = await runtime.invoke(
         "query_peaks",
         { bounds: [15.3, 47.6, 15.72, 47.74], minElevation: 1600, limit: 5 },
@@ -566,6 +570,29 @@ describe("v3 worker-cloned AtlasReader & federated query_peaks", () => {
       expect(bounded.peak?.name).toBe("Heukuppe");
       expect(bounded.peaks.map((p: Peak) => p.name)).toEqual(["Heukuppe"]);
       expect(bounded.matched).toBe(1);
+      expect(bounded.bounds).toEqual([15.6895, 47.689, 15.6895, 47.689]);
+      expect(bounded.requestedBounds).toEqual([15.3, 47.6, 15.72, 47.74]);
+
+      // Empty results (both non-overlapping bounds and unmatched filter) preserve bounds: null.
+      const outside = await runtime.invoke(
+        "query_peaks",
+        { bounds: [10.0, 46.0, 10.5, 46.5], limit: 5 },
+        signal(),
+      );
+      expect(outside.peak).toBeNull();
+      expect(outside.peaks).toEqual([]);
+      expect(outside.bounds).toBeNull();
+      expect(outside.requestedBounds).toEqual([10.0, 46.0, 10.5, 46.5]);
+
+      const unmatched = await runtime.invoke(
+        "query_peaks",
+        { bounds: [15.3, 47.6, 15.72, 47.74], minElevation: 5000, limit: 5 },
+        signal(),
+      );
+      expect(unmatched.peak).toBeNull();
+      expect(unmatched.peaks).toEqual([]);
+      expect(unmatched.bounds).toBeNull();
+      expect(unmatched.requestedBounds).toEqual([15.3, 47.6, 15.72, 47.74]);
 
       // 4. Purpose gating inside ChatDataRuntime rejects when "queries" is disabled.
       const noQueriesReaders = allOpened.map((r) =>
@@ -686,6 +713,82 @@ describe("v3 worker-cloned AtlasReader & federated query_peaks", () => {
       runtime.clear();
       for (const r of trackedReaders) r.dispose();
       for (const r of allOpened) r.dispose();
+    }
+  });
+
+  test("readPagedPeaks rejects malformed non-array query/peaks-data cells fatally even alongside a healthy chunk", async () => {
+    const healthy = await buildV3Chunk({
+      name: "Healthy Chunk",
+      bounds: [16.0, 48.0, 16.5, 48.4],
+      peaks: [
+        {
+          id: "node/1",
+          name: "Healthy Peak",
+          coordinates: [16.2, 48.2],
+          elevation: 800,
+        },
+      ],
+    });
+    const [px, py] = project(15.6, 47.7);
+    const cx = Math.min(255, Math.floor(px * 256));
+    const cy = Math.min(255, Math.floor(py * 256));
+    const corruptSummaryPayload = encode({
+      schema: "peaks-paged-v1",
+      peak: {
+        id: "node/2",
+        name: "Bad Cell Peak",
+        coordinates: [15.6, 47.7],
+        elevation: 1900,
+      },
+      known: 1,
+      unknown: 0,
+    });
+    const corruptBytes = await encodePackage(
+      {
+        format: "atlas",
+        version: 1,
+        name: "Corrupt Cell Chunk",
+        source: {
+          url: "fixture://corrupt-cell",
+          sha256: "c".repeat(64),
+          attribution: "Synthetic",
+        },
+        bounds: [15.3, 47.6, 15.8, 48.0],
+        minZoom: 0,
+        maxZoom: 16,
+        features: 0,
+        peaks: 1,
+        places: [],
+        tileLayers: ["land"],
+        capabilities: ["vector-rendering", "peak-query"],
+        limitations: [],
+      },
+      [
+        {
+          key: "tile/land/0/0/0",
+          z: 0,
+          x: 0,
+          y: 0,
+          bytes: new Uint8Array([84, 73, 76, 49, 0, 0, 0, 0]),
+        },
+        { key: "query/peaks", bytes: corruptSummaryPayload },
+        // Invalid: spatial cell contains a summary object instead of a Peak[] array.
+        { key: `query/peaks-data/8/${cx}/${cy}`, bytes: corruptSummaryPayload },
+      ],
+      { paged: true },
+    );
+    const corruptReader = await new AtlasReader(
+      new FileSource(new Blob([corruptBytes])),
+    ).open();
+    const runtime = new ChatDataRuntime([healthy.reader, corruptReader]);
+    try {
+      await expect(
+        runtime.invoke("query_peaks", { limit: 5 }, signal()),
+      ).rejects.toThrow("Invalid peak query block");
+    } finally {
+      runtime.clear();
+      healthy.reader.dispose();
+      corruptReader.dispose();
     }
   });
 });
