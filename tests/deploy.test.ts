@@ -25,6 +25,9 @@ describe("deployment input and isolation", () => {
     expect(parseDeployArgs(["--stage-only"]).stageOnly).toBe(true);
     expect(() => parseDeployArgs(["status", "--stage-only"])).toThrow();
     expect(parseDeployArgs([]).withLibrary).toBe(false);
+    expect(parseDeployArgs([]).withClient).toBe(false);
+    expect(parseDeployArgs(["--with-client"]).withClient).toBe(true);
+    expect(() => parseDeployArgs(["status", "--with-client"])).toThrow();
     expect(parseDeployArgs([]).map).toBeUndefined();
     expect(parseDeployArgs(["--upload-mib=8"]).uploadMiB).toBe(8);
     expect(() => parseDeployArgs(["--upload-mib=0"])).toThrow();

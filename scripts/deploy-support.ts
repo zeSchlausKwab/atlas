@@ -10,6 +10,7 @@ export interface DeployOptions {
   resume?: string;
   uploadMiB?: number;
   withLibrary: boolean;
+  withClient: boolean;
   dryRun: boolean;
   skipChecks: boolean;
   stageOnly: boolean;
@@ -24,6 +25,7 @@ export function parseDeployArgs(args: string[]): DeployOptions {
     port: 3100,
     localPort: 13100,
     withLibrary: false,
+    withClient: false,
     dryRun: false,
     skipChecks: false,
     stageOnly: false,
@@ -32,6 +34,7 @@ export function parseDeployArgs(args: string[]): DeployOptions {
   const booleans = new Map([
     ["dry-run", "dryRun"],
     ["with-library", "withLibrary"],
+    ["with-client", "withClient"],
     ["skip-checks", "skipChecks"],
     ["stage-only", "stageOnly"],
   ] as const);
@@ -130,13 +133,14 @@ export function parseDeployArgs(args: string[]): DeployOptions {
     result.command !== "deploy" &&
     (result.map ||
       result.withLibrary ||
+      result.withClient ||
       result.skipChecks ||
       result.stageOnly ||
       result.resume ||
       result.uploadMiB)
   )
     throw new Error(
-      "--map, --with-library, --resume, --stage-only and --skip-checks apply only to deploy",
+      "--map, --with-library, --with-client, --resume, --stage-only and --skip-checks apply only to deploy",
     );
   return result;
 }

@@ -21,6 +21,7 @@ interface Metadata {
   createdAt: string;
   map?: { path: string; sha256: string };
   library: string[];
+  client?: boolean;
   files: Array<{ path: string; sha256: string; bytes: number }>;
 }
 interface Settings {
@@ -123,6 +124,7 @@ async function smoke(target: string, settings: Settings, id: string) {
         ATLAS_FIPS_ENABLED: "0",
         ATLAS_HTTP_DELIVERY: "1",
         ATLAS_DISCOVERY_RELAYS: "",
+        ATLAS_EMBED_CLIENT: "0",
       },
       stdout: "pipe",
       stderr: "pipe",
@@ -465,6 +467,12 @@ async function main() {
     release,
     env,
   );
+  if (metadata.client) {
+    const incomingClient = join(release, ".incoming/client");
+    const targetClient = join(release, "dist/client");
+    await rm(targetClient, { recursive: true, force: true });
+    await rename(incomingClient, targetClient);
+  }
   // Native binaries belong to the release, too. A shared target directory lets
   // a candidate overwrite binaries used by a live preparation or a rollback.
   const target = join(release, "target");

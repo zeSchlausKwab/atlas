@@ -28,6 +28,7 @@ import { createApiHandler, installChatSessionPool } from "./api";
 import { servePackage } from "./ranges";
 import { PackageSource } from "./package-source";
 import { staticFiles } from "../shared/static";
+import { chatProxy } from "../shared/chat-proxy";
 import { serverAddress } from "../shared/urls";
 import { corsPolicy, publicCors } from "./cors";
 
@@ -226,8 +227,25 @@ const fips = await FipsHosting.open({
 const hostAssets = staticFiles(resolve(root, "dist/host"));
 if (!(await Bun.file(resolve(root, "dist/host/index.html")).exists()))
   throw new Error("Build the host console first: bun run build:host");
+const clientDir = resolve(root, process.env.ATLAS_CLIENT_DIR ?? "dist/client");
+const embedClient =
+  process.env.ATLAS_EMBED_CLIENT === "1" &&
+  (await Bun.file(resolve(clientDir, "index.html")).exists());
+const clientAssets = embedClient ? staticFiles(clientDir) : undefined;
+const clientChat = embedClient
+  ? chatProxy({
+      key:
+        process.env.ATLAS_CHAT_API_KEY?.trim() ||
+        process.env.DS_API_KEY?.trim() ||
+        undefined,
+    })
+  : undefined;
 const clientUrl = serverAddress(
-  process.env.ATLAS_CLIENT_URL ?? "http://127.0.0.1:5173/",
+  process.env.ATLAS_CLIENT_URL ??
+    (embedClient
+      ? (process.env.ATLAS_PUBLIC_URL ??
+        `http://${process.env.HOST === "0.0.0.0" ? "127.0.0.1" : (process.env.HOST ?? "127.0.0.1")}:${process.env.PORT ?? 3100}/`)
+      : "http://127.0.0.1:5173/"),
 );
 const origins = corsPolicy(process.env.ATLAS_CORS_ORIGINS ?? "*");
 const nostrOrigins = corsPolicy(
@@ -247,7 +265,8 @@ const server = Bun.serve<DiscoveryPeerData>({
     if (
       request.body &&
       pathname !== "/admin/preparations/image" &&
-      !pathname.startsWith("/admin/imports")
+      !pathname.startsWith("/admin/imports") &&
+      !(embedClient && pathname === "/api/chat")
     ) {
       const limit =
         pathname === "/admin/views"
@@ -308,6 +327,37 @@ const server = Bun.serve<DiscoveryPeerData>({
         return sourceCache.handle(request, remoteAddress);
       if (path.startsWith("/admin/preparations"))
         return preparations.handle(request, remoteAddress);
+      if (clientChat && path === "/api/chat") {
+        const chatResponse = await clientChat(request, bunServer);
+        if (chatResponse) return chatResponse;
+      }
+      if (
+        embedClient &&
+        path === "/client-config.json" &&
+        ["GET", "HEAD"].includes(request.method)
+      ) {
+        const cfg = {
+          serverUrl: serverAddress(
+            process.env.ATLAS_PUBLIC_URL ?? new URL(request.url).origin,
+          ),
+          transport:
+            process.env.ATLAS_CLIENT_TRANSPORT === "fips" ||
+            process.env.ATLAS_CLIENT_TRANSPORT === "http"
+              ? process.env.ATLAS_CLIENT_TRANSPORT
+              : fips.httpEnabled
+                ? "http"
+                : "fips",
+        };
+        return new Response(
+          request.method === "HEAD" ? null : JSON.stringify(cfg),
+          {
+            headers: {
+              "Content-Type": "application/json",
+              "Cache-Control": "no-store",
+            },
+          },
+        );
+      }
       if (path === "/catalog" && request.method === "GET")
         return Response.json(
           {
@@ -400,8 +450,17 @@ const server = Bun.serve<DiscoveryPeerData>({
           contextvm: !!cvm,
           fips: fips.status().state,
           httpDelivery: fips.httpEnabled,
+          embeddedClient: embedClient,
         });
-      if (path === "/" && request.method === "GET")
+      if (path === "/" && request.method === "GET") {
+        const accept = request.headers.get("accept") ?? "";
+        if (
+          clientAssets &&
+          (!accept.includes("application/json") || accept.includes("text/html"))
+        ) {
+          const html = await clientAssets(request, "/index.html");
+          if (html) return html;
+        }
         return Response.json({
           service: "atlas-server",
           version: 1,
@@ -410,6 +469,11 @@ const server = Bun.serve<DiscoveryPeerData>({
           clientUrl,
           health: "/health",
         });
+      }
+      if (clientAssets && path === "/compose") {
+        const html = await clientAssets(request, "/compose.html");
+        if (html) return html;
+      }
       if (path === "/host-config.json" && request.method === "GET") {
         const netAllowed = access.networkAllowed(request, remoteAddress);
         const authed = access.isAuthenticated(request);
@@ -442,10 +506,16 @@ const server = Bun.serve<DiscoveryPeerData>({
         );
       }
       if (path === "/favicon.ico") return new Response(null, { status: 204 });
-      return (
-        (await hostAssets(request, path === "/host" ? "/index.html" : path)) ??
-        new Response("Not found", { status: 404 })
+      const hostRes = await hostAssets(
+        request,
+        path === "/host" ? "/index.html" : path,
       );
+      if (hostRes) return hostRes;
+      if (clientAssets) {
+        const clientRes = await clientAssets(request, path);
+        if (clientRes) return clientRes;
+      }
+      return new Response("Not found", { status: 404 });
     });
   },
 });

@@ -184,6 +184,7 @@ Uses a user service. No sudo or firewall changes. The activated host uses its co
   }
   await run(["bun", "run", "build:wasm"]);
   await run(["bun", "run", "build:host"]);
+  if (o.withClient) await run(["bun", "run", "build:client"]);
   const stage = await mkdtemp(join(tmpdir(), "atlas-deploy-"));
   const revision = await run(["git", "rev-parse", "--short=12", "HEAD"], true);
   const id =
@@ -237,6 +238,18 @@ Uses a user service. No sudo or firewall changes. The activated host uses its co
         );
       }
     }
+    if (o.withClient) {
+      async function stageClientDir(rel: string) {
+        const full = join(repo, "dist/client", rel);
+        for (const entry of await readdir(full, { withFileTypes: true })) {
+          const child = rel ? `${rel}/${entry.name}` : entry.name;
+          if (entry.isDirectory()) await stageClientDir(child);
+          else if (entry.isFile() && !entry.name.endsWith(".map"))
+            await copy(join(full, entry.name), `.incoming/client/${child}`);
+        }
+      }
+      await stageClientDir("");
+    }
     const metadata = {
       id,
       revision,
@@ -244,6 +257,7 @@ Uses a user service. No sudo or firewall changes. The activated host uses its co
       createdAt: new Date().toISOString(),
       map,
       library,
+      client: o.withClient,
       files: records,
     };
     await mkdir(join(stage, "deploy"), { recursive: true });
