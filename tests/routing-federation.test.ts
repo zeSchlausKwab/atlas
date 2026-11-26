@@ -530,8 +530,9 @@ test("independent publishers discover and route through Hashtree; a new router r
     const offers = await Promise.all(hosts.map(discoverPublishedHost));
     expect(offers[0]!.hashtree!.root).not.toBe(offers[1]!.hashtree!.root);
     async function openOffers() {
+      const base = readers.length;
       return Promise.all(
-        offers.map(async (offer) => {
+        offers.map(async (offer, index) => {
           const reader = await new AtlasReader(
             new HashtreeSource(offer.url, offer.hashtree!, offer.api, {
               store,
@@ -540,9 +541,9 @@ test("independent publishers discover and route through Hashtree; a new router r
             undefined,
             { store },
           ).open();
+          readers[base + index] = reader;
           verifyPublishedMap(offer, reader);
           reader.offline = offline;
-          readers.push(reader);
           return { id: offer.url, reader };
         }),
       );
@@ -604,7 +605,8 @@ test("independent publishers discover and route through Hashtree; a new router r
     routers.forEach((r) => r.destroy());
     readers.length = 0;
     routers.length = 0;
-    const fresh = new RoutingComposition(await openOffers()),
+    const freshOffers = await openOffers();
+    const fresh = new RoutingComposition(freshOffers),
       c = router(fresh);
     routers.push(c);
     expect(
@@ -615,7 +617,7 @@ test("independent publishers discover and route through Hashtree; a new router r
     // Correctly signed but inaccurate metadata must not override the root-pinned file.
     const claim = structuredClone(offers[0]!);
     claim.manifest.transport!.federation!.sourceRevision = "a".repeat(64);
-    expect(() => verifyPublishedMap(claim, readers[0]!)).toThrow(
+    expect(() => verifyPublishedMap(claim, freshOffers[0]!.reader)).toThrow(
       "Published transport differs",
     );
   } finally {
