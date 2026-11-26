@@ -1,8 +1,10 @@
 import type { Geometry } from "geojson";
 import booleanIntersects from "@turf/boolean-intersects";
 import type { AtlasReader } from "../../format/src/reader";
+import { getSpatialWasmSync } from "../../spatial/src/wasm";
 import {
   boxValid,
+  geometryBounds,
   tagTerm,
   PACK_BYTES,
   CHUNK_BYTES,
@@ -16,8 +18,23 @@ import {
   type Page,
 } from "./model";
 export * from "./model";
+
+const PAGE_CONCURRENCY = 6;
+
 export const hasObjects = (r: AtlasReader) =>
   r.index.manifest.capabilities.includes("source-objects");
+
+function boxesEqual(a: Box[], b: Box[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!,
+      y = b[i]!;
+    if (x[0] !== y[0] || x[1] !== y[1] || x[2] !== y[2] || x[3] !== y[3])
+      return false;
+  }
+  return true;
+}
+
 function checkedPage(p: Page) {
   if (
     !p ||
@@ -124,6 +141,7 @@ export interface ObjectQuery {
   includeDependencies?: boolean;
   includeUnlocated?: boolean;
 }
+
 export async function* objectRecords(
   r: AtlasReader,
   q: ObjectQuery = {},
@@ -134,31 +152,28 @@ export async function* objectRecords(
   await onPage("objects/index");
   const root = await objectCatalog(r),
     windows = q.bounds ? splitBounds(q.bounds) : undefined;
+  // Hoist text query normalization out of per-row loops
+  const textTokens = q.text
+    ? q.text.normalize("NFKD").toLowerCase().split(/\s+/).filter(Boolean)
+    : undefined;
   let pages = 0;
   const seen = new Set<string>();
-  const visit = async function* (p: Page): AsyncGenerator<ObjectRecord> {
-    signal?.throwIfAborted();
-    checkedPage(p);
-    if (seen.has(p.key)) throw new Error("Cyclic object index");
-    seen.add(p.key);
+
+  const pageMatches = (p: Page): boolean => {
     if (
       windows &&
       !(q.includeUnlocated && p.unlocated) &&
       !p.bounds.some((b) => windows.some((w) => overlap(w, b)))
     )
-      return;
-    if (q.tag && !p.keys.includes(q.tag.key)) return;
-    if (q.facet && !p.facets.includes(q.facet)) return;
-    await onPage(p.key);
-    const v = await page(r, p, signal);
-    progress(`Reading source objects · ${++pages} index/attribute pages`);
-    if (["objects-spatial-v1", "objects-tag-pages-v1"].includes(v.schema)) {
-      for (const child of v.rows) yield* visit(child);
-      return;
-    }
-    if (v.schema !== "objects-records-v1")
-      throw new Error("Unexpected object spatial page");
-    for (const input of v.rows) {
+      return false;
+    if (q.tag && !p.keys.includes(q.tag.key)) return false;
+    if (q.facet && !p.facets.includes(q.facet)) return false;
+    return true;
+  };
+
+  const filterRows = (rawRows: any[]): ObjectRecord[] => {
+    const out: ObjectRecord[] = [];
+    for (const input of rawRows) {
       const row = validateRecord(input);
       if (!q.includeDependencies && row.dependencyOnly) continue;
       if (
@@ -174,7 +189,7 @@ export async function* objectRecords(
           (q.tag.value !== undefined && row.tags[q.tag.key] !== q.tag.value))
       )
         continue;
-      if (q.text) {
+      if (textTokens && textTokens.length) {
         const text = Object.entries(row.tags)
           .filter(
             ([k]) =>
@@ -185,18 +200,63 @@ export async function* objectRecords(
           .join(" ")
           .normalize("NFKD")
           .toLowerCase();
-        if (
-          !q.text
-            .normalize("NFKD")
-            .toLowerCase()
-            .split(/\s+/)
-            .every((t) => text.includes(t))
-        )
-          continue;
+        if (!textTokens.every((t) => text.includes(t))) continue;
       }
-      yield row;
+      out.push(row);
+    }
+    return out;
+  };
+
+  const fetchPage = async (p: Page, sig?: AbortSignal) => {
+    sig?.throwIfAborted();
+    checkedPage(p);
+    await onPage(p.key);
+    const v = await page(r, p, sig);
+    progress(`Reading source objects · ${++pages} index/attribute pages`);
+    return v;
+  };
+
+  const visitBatch = async function* (
+    candidates: Page[],
+  ): AsyncGenerator<ObjectRecord> {
+    const filtered: Page[] = [];
+    for (const p of candidates) {
+      signal?.throwIfAborted();
+      checkedPage(p);
+      if (seen.has(p.key)) throw new Error("Cyclic object index");
+      seen.add(p.key);
+      if (pageMatches(p)) filtered.push(p);
+    }
+    for (let i = 0; i < filtered.length; i += PAGE_CONCURRENCY) {
+      signal?.throwIfAborted();
+      const batch = filtered.slice(i, i + PAGE_CONCURRENCY);
+      const localAbort = new AbortController();
+      const batchSignal = signal
+        ? AbortSignal.any([signal, localAbort.signal])
+        : localAbort.signal;
+      const settled = await Promise.allSettled(
+        batch.map((p) =>
+          fetchPage(p, batchSignal).catch((err) => {
+            localAbort.abort(err);
+            throw err;
+          }),
+        ),
+      );
+      for (const outcome of settled) {
+        if (outcome.status === "rejected")
+          throw localAbort.signal.reason ?? outcome.reason;
+        const v = outcome.value;
+        if (["objects-spatial-v1", "objects-tag-pages-v1"].includes(v.schema)) {
+          yield* visitBatch(v.rows as Page[]);
+        } else if (v.schema === "objects-records-v1") {
+          for (const row of filterRows(v.rows)) yield row;
+        } else {
+          throw new Error("Unexpected object spatial page");
+        }
+      }
     }
   };
+
   let selected: Page | undefined = root.spatial;
   const compact: Page[] = [];
   if (q.tag?.value !== undefined && root.schema === "source-objects-v2") {
@@ -234,8 +294,6 @@ export async function* objectRecords(
         throw new Error("Invalid tag-value postings");
       // Short lists avoid repeating attribute-page summaries for every unique name/address.
       for (const key of found.pages) {
-        // Records still apply exact attribute and geographic filters; the synthetic
-        // envelope only lets this compact posting reach the normal record visitor.
         compact.push({
           key,
           bounds: [[-180, -90, 180, 90]],
@@ -249,9 +307,10 @@ export async function* objectRecords(
     };
     selected = await lookup(root.tags!);
   }
-  if (selected) yield* visit(selected);
-  for (const p of compact) yield* visit(p);
+  if (selected) yield* visitBatch([selected]);
+  if (compact.length) yield* visitBatch(compact);
 }
+
 export async function findObject(
   r: AtlasReader,
   id: string,
@@ -289,6 +348,7 @@ export async function findObject(
   };
   return visit(c.lookup);
 }
+
 async function blob(
   r: AtlasReader,
   ref: NonNullable<ObjectRecord["geometry"]>,
@@ -308,17 +368,23 @@ async function blob(
   }
   const output = new Uint8Array(ref.bytes);
   let at = 0;
-  for (const key of ref.blocks) {
+  // Fetch multi-chunk object payloads concurrently with bounded parallelism
+  for (let start = 0; start < ref.blocks.length; start += PAGE_CONCURRENCY) {
     signal?.throwIfAborted();
-    const b = await r.block(key);
-    if (b.length > 1024 ** 2 || at + b.length > output.length)
-      throw new Error("Invalid object payload size");
-    output.set(b, at);
-    at += b.length;
+    const slice = ref.blocks.slice(start, start + PAGE_CONCURRENCY);
+    const chunks = await Promise.all(slice.map((key) => r.block(key)));
+    signal?.throwIfAborted();
+    for (const b of chunks) {
+      if (b.length > 1024 ** 2 || at + b.length > output.length)
+        throw new Error("Invalid object payload size");
+      output.set(b, at);
+      at += b.length;
+    }
   }
   if (at !== output.length) throw new Error("Incomplete object payload");
   return JSON.parse(new TextDecoder().decode(output));
 }
+
 export async function objectGeometry(
   r: AtlasReader,
   row: ObjectRecord,
@@ -327,11 +393,11 @@ export async function objectGeometry(
   validateRecord(row);
   if (!row.geometry) return;
   const g: Geometry = await blob(r, row.geometry, signal);
-  const { geometryBounds } = await import("./model");
-  if (JSON.stringify(geometryBounds(g)) !== JSON.stringify(row.bounds))
+  if (!boxesEqual(geometryBounds(g), row.bounds))
     throw new Error("Object geometry extent mismatch");
   return g;
 }
+
 export async function objectTopology(
   r: AtlasReader,
   row: ObjectRecord,
@@ -340,6 +406,7 @@ export async function objectTopology(
   validateRecord(row);
   return row.topology ? blob(r, row.topology, signal) : {};
 }
+
 /** Dateline-aware local planar intersection. Storage supports poles; polar cap polygon interpretation is not inferred. */
 export function intersectsGlobal(g: Geometry, bounds: Box) {
   const unwrap = (v: Geometry): Geometry => {
@@ -380,10 +447,12 @@ export function intersectsGlobal(g: Geometry, bounds: Box) {
     }
   };
   const u = unwrap(g);
+  const wasm = u.type !== "GeometryCollection" ? getSpatialWasmSync() : null;
+  const uJson = wasm ? JSON.stringify(u) : "";
   return splitBounds(bounds).some((b) =>
-    [-360, 0, 360].some((d) =>
-      booleanIntersects(u, {
-        type: "Polygon",
+    [-360, 0, 360].some((d) => {
+      const boxPoly = {
+        type: "Polygon" as const,
         coordinates: [
           [
             [b[0] + d, b[1]],
@@ -393,10 +462,14 @@ export function intersectsGlobal(g: Geometry, bounds: Box) {
             [b[0] + d, b[1]],
           ],
         ],
-      }),
-    ),
+      };
+      return wasm
+        ? wasm.geometries_intersect(uJson, JSON.stringify(boxPoly))
+        : booleanIntersects(u, boxPoly);
+    }),
   );
 }
+
 export async function* readObjects(
   r: AtlasReader,
   bounds: Box,
@@ -406,6 +479,49 @@ export async function* readObjects(
   progress?: (s: string) => void,
   q: ObjectQuery = {},
 ) {
+  const windows = splitBounds(bounds);
+  type PendingItem = {
+    row: ObjectRecord;
+    feature: {
+      type: "Feature";
+      id: string;
+      bbox: Box | undefined;
+      properties: {
+        id: string;
+        name: string;
+        kind: "objects";
+        tags: Record<string, string>;
+        facets: string[];
+        geometryStatus: ObjectRecord["geometryStatus"];
+      };
+    };
+    needGeometry: boolean;
+  };
+  const flush = async (batch: PendingItem[]) => {
+    const localAbort = new AbortController();
+    const batchSignal = signal
+      ? AbortSignal.any([signal, localAbort.signal])
+      : localAbort.signal;
+    const settled = await Promise.allSettled(
+      batch.map(async (item) => {
+        if (!item.needGeometry) return item.feature;
+        const g = await objectGeometry(r, item.row, batchSignal);
+        if (g && !intersectsGlobal(g, bounds)) return null;
+        return { ...item.feature, ...(geometry ? { geometry: g! } : {}) };
+      }),
+    );
+    const out: any[] = [];
+    for (const outcome of settled) {
+      if (outcome.status === "rejected") {
+        localAbort.abort(outcome.reason);
+        throw outcome.reason;
+      }
+      if (outcome.value) out.push(outcome.value);
+    }
+    return out;
+  };
+
+  let batch: PendingItem[] = [];
   for await (const row of objectRecords(
     r,
     { ...q, bounds },
@@ -427,13 +543,17 @@ export async function* readObjects(
     };
     if (!predicate(f) || !row.geometry) continue;
     const contained = row.bounds.every((b) =>
-      splitBounds(bounds).some(
+      windows.some(
         (w) => w[0] <= b[0] && w[1] <= b[1] && w[2] >= b[2] && w[3] >= b[3],
       ),
     );
-    const g =
-      geometry || !contained ? await objectGeometry(r, row, signal) : undefined;
-    if (g && !intersectsGlobal(g, bounds)) continue;
-    yield { ...f, ...(geometry ? { geometry: g! } : {}) };
+    batch.push({ row, feature: f, needGeometry: geometry || !contained });
+    if (batch.length >= PAGE_CONCURRENCY) {
+      for (const item of await flush(batch)) yield item;
+      batch = [];
+    }
+  }
+  if (batch.length) {
+    for (const item of await flush(batch)) yield item;
   }
 }

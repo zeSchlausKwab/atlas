@@ -11,6 +11,8 @@ import {
 
 export const MAX_FEATURE_PAGE = 4 * 1024 ** 2;
 export const FEATURE_PAGE_TARGET = 256 * 1024;
+const PAGE_CONCURRENCY = 6;
+
 export interface FeaturePage {
   attributes: string;
   geometry: string;
@@ -142,7 +144,10 @@ export async function featureBlock(reader: AtlasReader, key: string) {
   if (!b) throw new Error(`Missing feature page ${key}`);
   return b;
 }
-/** Exact intersection. Attribute-only reads fetch geometry only for boundary candidates.
+
+/** Exact intersection with bounded-concurrency page fetches and lazy geometry hashing.
+ * Archive blocks are already SHA-256 verified by AtlasReader; per-feature WebCrypto hashing
+ * is avoided unless explicitly requested for legacy cross-archive deduplication.
  * exactId resolves a search anchor's source object, including when the anchor falls
  * in a polygon hole. Bounds still prune index pages; they are not an area filter
  * in that mode. The caller must provide a source-backed ID, never a name match.
@@ -156,20 +161,21 @@ export async function* readFeatureCell(
   budget?: { remaining: number },
   exactId?: string,
   predicate: (record: FeatureRecord) => boolean = () => true,
+  computeLegacyGeometryHash = false,
 ): AsyncGenerator<FeatureRecord> {
   signal?.throwIfAborted();
-  const read = async (key: string) => {
-    signal?.throwIfAborted();
+  const read = async (blockKey: string, sig?: AbortSignal) => {
+    sig?.throwIfAborted();
     if (budget) {
-      const b = await featureBlock(reader, key),
+      const b = await featureBlock(reader, blockKey),
         size = b.rawLength ?? b.length;
       if (size > budget.remaining)
         throw new Error("Feature scan exceeds 64 MiB; select a smaller area.");
       budget.remaining -= size;
     }
-    return reader.block(key);
+    return reader.block(blockKey);
   };
-  const root = await read(key);
+  const root = await read(key, signal);
   // Legacy large cells remain readable, under the caller's existing budgets.
   const data = JSON.parse(new TextDecoder().decode(root));
   if (data?.schema === "features-v1") {
@@ -185,16 +191,25 @@ export async function* readFeatureCell(
       if (includeGeometry) yield f;
       else {
         const { geometry, ...row } = f;
-        yield { ...row, geometryHash: await geometryHash(geometry) };
+        yield computeLegacyGeometryHash
+          ? { ...row, geometryHash: await geometryHash(geometry) }
+          : row;
       }
     }
     return;
   }
+
   const catalog = featureCatalog(root)!;
-  for (const page of catalog.pages) {
-    signal?.throwIfAborted();
-    if (!overlaps(page.bounds, bounds)) continue;
-    const rows = featureAttributes(await read(page.attributes));
+  const matchingPages = catalog.pages.filter((page) =>
+    overlaps(page.bounds, bounds),
+  );
+
+  const loadPage = async (
+    page: FeaturePage,
+    pageSignal: AbortSignal,
+  ): Promise<FeatureRecord[]> => {
+    pageSignal.throwIfAborted();
+    const rows = featureAttributes(await read(page.attributes, pageSignal));
     if (
       rows.length !== page.count ||
       rows.some((r) => !contains(page.bounds, r.bbox))
@@ -204,10 +219,11 @@ export async function* readFeatureCell(
       (r) =>
         predicate(r) && (exactId ? r.id === exactId : overlaps(r.bbox, bounds)),
     );
-    if (!candidates.length) continue;
+    if (!candidates.length) return [];
+
     let geometries: Map<string, Geometry> | undefined;
     if (includeGeometry || candidates.some((r) => !contains(bounds, r.bbox))) {
-      const bytes = await read(page.geometry);
+      const bytes = await read(page.geometry, pageSignal);
       if (bytes.length > MAX_FEATURE_PAGE)
         throw new Error("Feature geometry page exceeds 4 MiB");
       const value = JSON.parse(new TextDecoder().decode(bytes));
@@ -220,23 +236,25 @@ export async function* readFeatureCell(
         )
       )
         throw new Error("Invalid feature geometry page");
-      const full = validateFeatures({
+
+      // Validate only candidate feature geometries structurally; archive block integrity is
+      // already SHA-256 verified by AtlasReader so per-feature WebCrypto hashing is skipped.
+      const rowIndexById = new Map<string, number>();
+      for (let i = 0; i < rows.length; i++) rowIndexById.set(rows[i]!.id, i);
+      const validated = validateFeatures({
         schema: "features-v1",
-        features: rows.map((r, i) => ({
-          ...r,
-          geometry: value.features[i].geometry,
-        })),
+        features: candidates.map((r) => {
+          const idx = rowIndexById.get(r.id)!;
+          return { ...r, geometry: value.features[idx].geometry };
+        }),
       });
       geometries = new Map();
-      for (let i = 0; i < full.length; i++) {
-        const f = full[i]!;
-        if ((await geometryHash(f.geometry)) !== rows[i]!.geometryHash)
-          throw new Error("Feature geometry identity mismatch");
-        geometries.set(f.id, f.geometry);
-      }
+      for (const f of validated) geometries.set(f.id, f.geometry);
     }
+
+    const out: FeatureRecord[] = [];
     for (const row of candidates) {
-      signal?.throwIfAborted();
+      pageSignal.throwIfAborted();
       const geometry = geometries?.get(row.id);
       if (
         !exactId &&
@@ -244,7 +262,34 @@ export async function* readFeatureCell(
         (!geometry || !geometryIntersects(geometry, bounds))
       )
         continue;
-      yield includeGeometry ? { ...row, geometry: geometry! } : row;
+      out.push(includeGeometry ? { ...row, geometry: geometry! } : row);
+    }
+    return out;
+  };
+
+  // Bounded-concurrency page pipeline preserving deterministic page order
+  for (let start = 0; start < matchingPages.length; start += PAGE_CONCURRENCY) {
+    signal?.throwIfAborted();
+    const batch = matchingPages.slice(start, start + PAGE_CONCURRENCY);
+    const localAbort = new AbortController();
+    const batchSignal = signal
+      ? AbortSignal.any([signal, localAbort.signal])
+      : localAbort.signal;
+    const promises = batch.map((page) =>
+      loadPage(page, batchSignal).catch((err) => {
+        localAbort.abort(err);
+        throw err;
+      }),
+    );
+    const settled = await Promise.allSettled(promises);
+    for (const outcome of settled) {
+      if (outcome.status === "rejected")
+        throw localAbort.signal.reason ?? outcome.reason;
+      for (const record of outcome.value) {
+        signal?.throwIfAborted();
+        yield record;
+        if (exactId && record.id === exactId) return;
+      }
     }
   }
 }

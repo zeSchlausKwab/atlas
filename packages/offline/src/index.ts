@@ -4,14 +4,13 @@ import { selectedPlaces } from "../../labels/src/place-pages";
 import { selectedSearch } from "../../geocoding/src/selection";
 import {
   PLACE_LABEL_KEY,
-  decodePlaces,
   encodePlaces,
 } from "../../labels/src/places";
-import { tileRecords, splitTile } from "../../format/src/tiles";
+import { tileRecords } from "../../format/src/tiles";
 import { decodeLabels, type LabelBlock } from "../../labels/src/index";
 import { AtlasReader } from "../../format/src/reader";
 import {
-  encodePagedIndex,
+  encodePagedFooter,
   describeBlock,
   type InputBlock,
 } from "../../format/src/writer";
@@ -38,7 +37,6 @@ import {
   validatePolygon,
   type Polygon,
 } from "./geometry";
-import { clipGraph } from "./graph";
 export interface Selection {
   polygon: Polygon;
   minZoom: number;
@@ -142,7 +140,6 @@ export async function plan(reader: AtlasReader, s: Selection) {
   const extra = reader.index.blocks.filter(
     (b) =>
       (s.queries && b.key === "query/peaks") ||
-      (s.routing && b.key === "routing/walking") ||
       (s.search && b.key.startsWith("search/")),
   );
   if (s.aiScene)
@@ -225,26 +222,14 @@ export async function extract(
     if (i % 20 === 0)
       progress(`Packing tiles ${i + 1} / ${selection.tiles.length}…`);
     const bytes = await reader.block(b.key);
-    if (s.layers && !m.tileLayers) {
-      for (const part of splitTile(bytes))
-        if (s.layers.includes(part.layer))
-          await add({
-            key: `tile/${part.layer}/${b.z}/${b.x}/${b.y}`,
-            z: b.z,
-            x: b.x,
-            y: b.y,
-            features: part.features,
-            bytes: part.bytes,
-          });
-    } else
-      await add({
-        key: b.key,
-        z: b.z,
-        x: b.x,
-        y: b.y,
-        features: b.features,
-        bytes,
-      });
+    await add({
+      key: b.key,
+      z: b.z,
+      x: b.x,
+      y: b.y,
+      features: b.features,
+      bytes,
+    });
     reader.cache.delete(b.key);
   }
   const json = async (key: string) =>
@@ -326,7 +311,6 @@ export async function extract(
     if (blocks.some((b) => b.key.startsWith("labels/")))
       capabilities.push("map-labels");
   }
-  let routing: Manifest["routing"];
   let peaks: Peak[] = [];
   if (s.queries && m.capabilities.includes("peak-query")) {
     peaks = await selectedPeaks(reader, s.polygon);
@@ -336,25 +320,6 @@ export async function extract(
       features: peaks.length,
     });
     capabilities.push("peak-query");
-  }
-  if (s.routing && m.routing) {
-    progress("Cutting the walking graph to your boundary…");
-    const graph = clipGraph(await reader.block(m.routing.block), s.polygon);
-    routing = {
-      ...m.routing,
-      nodes: graph.nodes,
-      segments: graph.segments,
-      bytes: graph.bytes.length,
-      skippedWays: 0,
-    };
-    delete routing.cells; // Child exports carry their clipped reference graph, not parent cells.
-    await add({
-      key: routing.block,
-      bytes: graph.bytes,
-      features: graph.segments,
-    });
-    capabilities.push("walking-routing");
-    reader.cache.delete(m.routing.block);
   }
   if (s.search && m.capabilities.includes("location-search")) {
     progress("Selecting places and streets…");
@@ -414,6 +379,9 @@ export async function extract(
       capabilities.push("reverse-street");
     }
   }
+  const tileLayers = selection.tiles.length
+    ? (s.layers ?? m.tileLayers)
+    : undefined;
   const manifest: Omit<Manifest, "snapshot"> = {
     ...m,
     name: s.name.trim() || "My offline world",
@@ -425,7 +393,7 @@ export async function extract(
     features: blocks
       .filter((b) => b.key.startsWith("tile/"))
       .reduce((n, b) => n + b.features, 0),
-    tileLayers: s.layers ?? m.tileLayers,
+    tileLayers,
     featureCountKind: "tile-records",
     peaks: peaks.length,
     ...(m.buildingHeights ? { buildingHeights } : {}),
@@ -433,7 +401,6 @@ export async function extract(
       s.placeNames === false
         ? []
         : m.places.filter((p) => inside(p.coordinates, s.polygon)),
-    routing,
     transport: undefined,
     capabilities,
     semantics: s.search ? m.semantics : undefined,
@@ -441,22 +408,23 @@ export async function extract(
       polygon: s.polygon,
       parentSnapshot: m.snapshot,
       boundaryPolicy:
-        "intersecting-display-tiles; clipped-routing-and-streets; interior-search-points",
+        "intersecting-display-tiles; clipped-streets; interior-search-points",
     },
     limitations: [
       ...m.limitations,
-      "Display tiles retain geometry outside the drawn boundary. Routes and reverse-street segments are cut at the boundary; forward search retains interior representative points.",
+      "Display tiles retain geometry outside the drawn boundary. Reverse-street segments are cut at the boundary; forward search retains interior representative points.",
     ],
   };
   delete (manifest as Partial<Manifest>).snapshot;
-  const { prefix, pages } = await encodePagedIndex(manifest, blocks, offset);
-  if (
-    prefix.length + offset + pages.reduce((n, p) => n + p.length, 0) >
-    256_000_000
-  )
+  const { header, pages, index, fileLength } = await encodePagedFooter(
+    manifest,
+    blocks,
+    offset,
+  );
+  if (fileLength > 256_000_000)
     throw new Error("Offline package exceeds the 256 MB browser export limit.");
   progress("Offline world ready.");
-  return new Blob([prefix, ...parts, ...pages], {
+  return new Blob([header, ...parts, ...pages, index], {
     type: "application/octet-stream",
   });
 }

@@ -86,6 +86,10 @@ export async function buildBrowserApp(kind: "client" | "host") {
             "packages/routing/pkg/atlas_routing_wasm_bg.wasm",
             "wasm/atlas_routing_wasm_bg.wasm",
           ],
+          [
+            "packages/spatial/pkg/atlas_spatial_wasm_bg.wasm",
+            "wasm/atlas_spatial_wasm_bg.wasm",
+          ],
           ...assets.map((a) => [`dist${a.url}`, a.url.slice(1)]),
         ]
       : [
@@ -145,6 +149,7 @@ export async function buildBrowserApp(kind: "client" | "host") {
       "/chat-data-worker.js",
       "/chat-code-worker.js",
       "/wasm/quickjs.wasm",
+      "/wasm/atlas_spatial_wasm_bg.wasm",
       ...assets.map((a) => a.url),
     ];
     const hasher = new Bun.CryptoHasher("sha256");

@@ -54,7 +54,19 @@ test("address indexing keeps temporary postings compact without duplicating a ro
     ))
       results.push(result);
     expect(results[0]!.records).toBe(count);
-    expect(results[0]!.postings).toBe(4226200);
+    // Dropping 1-char and whitespace grams cuts total postings by ~40% vs legacy 4,226,200.
+    expect(results[0]!.postings).toBe(2537800);
+    const verify = new Database(`${dir}/index.sqlite`, { readonly: true });
+    try {
+      const badTerms = verify
+        .query<{ n: number }, []>(
+          "SELECT count(*) AS n FROM postings WHERE instr(term, ' ') > 0 OR length(CASE WHEN substr(term,1,2)='n:' THEN substr(term,3) ELSE term END) < 2",
+        )
+        .get()!.n;
+      expect(badTerms).toBe(0);
+    } finally {
+      verify.close();
+    }
     // The old row-per-gram table plus sorting index needed ~158 MB here.
     // Include the record pages, so this catches both posting and record duplication.
     expect((await stat(`${dir}/index.sqlite`)).size).toBeLessThan(count * 500);
@@ -121,11 +133,15 @@ test("posting batches preserve membership across flushes and colliding name/cont
         i,
       );
     postings.flush();
+    // 1-char grams are dropped in Search v3.
+    expect(
+      db.query("SELECT count(*) AS n FROM postings WHERE term='n:a'").get(),
+    ).toEqual({ n: 0 });
     const rows = db
       .query<
         import("../packages/geocoding/src/posting-spool").PostingChunk,
         []
-      >("SELECT first,count,data FROM postings WHERE term='n:a' ORDER BY first")
+      >("SELECT first,count,data FROM postings WHERE term='n:sta' ORDER BY first")
       .all();
     expect(rows.length).toBeGreaterThan(1);
     const ids = rows.flatMap((row: any) => [...decodePostingChunk(row)]);

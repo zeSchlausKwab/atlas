@@ -4,9 +4,14 @@ import {
   AtlasReader,
   FileSource,
   HttpSource,
+  type ByteSource,
 } from "../packages/format/src/reader";
 import {
+  FORMAT_VERSION,
+  HEADER_FLAG_GZIP_INDEX,
   HEADER_SIZE,
+  decodeIndex,
+  encodeHeader,
   parseHeader,
   parseIndex,
   type Manifest,
@@ -38,15 +43,22 @@ const inputs = [
     features: 3,
   },
 ];
-async function fixture() {
-  return encodePackage(manifest, inputs);
+async function fixture(compressIndex = true) {
+  return encodePackage(manifest, inputs, { compressIndex });
 }
-describe("ATLAS format and query contract", () => {
-  test("deterministic packages and independent query blocks", async () => {
+describe("ATLAS v3 format and query contract", () => {
+  test("deterministic v3 compressed footer packages and independent query blocks", async () => {
     const a = await fixture();
     expect(a).toEqual(await fixture());
+    const header = parseHeader(a.subarray(0, HEADER_SIZE));
+    expect(header.version).toBe(FORMAT_VERSION);
+    expect(header.flags).toBe(HEADER_FLAG_GZIP_INDEX);
+    expect(header.indexOffset).toBe(HEADER_SIZE + inputs[0]!.bytes.length);
+    expect(header.fileLength).toBe(a.length);
     const reader = await new AtlasReader(new FileSource(new Blob([a]))).open();
-    expect(reader.bytesRead).toBe(reader.index.header.payloadOffset);
+    expect(reader.bytesRead).toBe(
+      HEADER_SIZE + (header.fileLength - header.indexOffset),
+    );
     expect(reader.bytesRead).toBeLessThan(a.length);
     const result = await reader.highestPeak();
     expect(result.peak?.name).toBe("Highest");
@@ -74,53 +86,169 @@ describe("ATLAS format and query contract", () => {
     await Promise.all([reader.highestPeak(), reader.highestPeak()]);
     expect(reader.requests).toBe(3);
   });
-  test("corrupted blocks fail SHA-256 verification", async () => {
+  test("corrupted payload blocks fail SHA-256 verification", async () => {
     const bytes = await fixture();
-    bytes[bytes.length - 2] ^= 1;
     const reader = await new AtlasReader(
       new FileSource(new Blob([bytes])),
     ).open();
-    await expect(reader.highestPeak()).rejects.toThrow(
+    const block = reader.blockDescriptor("query/peaks")!;
+    const damaged = bytes.slice();
+    damaged[HEADER_SIZE + block.offset + 2] ^= 1;
+    const broken = await new AtlasReader(
+      new FileSource(new Blob([damaged])),
+    ).open();
+    await expect(broken.highestPeak()).rejects.toThrow(
       "Integrity check failed",
     );
-    expect(reader.cache.size).toBe(0);
+    expect(broken.cache.size).toBe(0);
   });
-  test("malformed and truncated headers and indexes are rejected", async () => {
+  test("malformed, legacy v1/v2, and truncated headers and indexes are rejected", async () => {
     const bytes = await fixture();
     expect(() => parseHeader(bytes.slice(0, 12))).toThrow();
-    const wrongVersion = bytes.slice(0, 32);
-    new DataView(wrongVersion.buffer).setUint32(8, 99, true);
-    expect(() => parseHeader(wrongVersion)).toThrow("version");
-    const header = parseHeader(bytes.slice(0, 32));
-    expect(() =>
-      parseIndex(header, bytes.slice(32, header.payloadOffset - 1)),
-    ).toThrow("Truncated");
-    const wrongOffset = bytes.slice(0, 32);
-    new DataView(wrongOffset.buffer).setUint32(20, 0, true);
+    for (const v of [1, 2, 99]) {
+      const wrongVersion = bytes.slice(0, HEADER_SIZE);
+      new DataView(wrongVersion.buffer).setUint32(8, v, true);
+      expect(() => parseHeader(wrongVersion)).toThrow("version");
+    }
+    const badFlags = bytes.slice(0, HEADER_SIZE);
+    new DataView(badFlags.buffer).setUint32(12, 2, true);
+    expect(() => parseHeader(badFlags)).toThrow("flags");
+    const header = parseHeader(bytes.slice(0, HEADER_SIZE));
+    await expect(
+      decodeIndex(header, bytes.slice(header.indexOffset, header.fileLength - 1)),
+    ).rejects.toThrow("Truncated");
+    const wrongOffset = bytes.slice(0, HEADER_SIZE);
+    new DataView(wrongOffset.buffer).setBigUint64(16, 0n, true);
     expect(() => parseHeader(wrongOffset)).toThrow("bounds");
   });
-  test("directory cannot point outside payload", async () => {
-    const bytes = await fixture();
-    const header = parseHeader(bytes.slice(0, 32));
-    const meta = bytes.slice(32, header.payloadOffset);
-    const blocks = JSON.parse(
-      new TextDecoder().decode(meta.slice(header.manifestLength)),
+  test("directory cannot point outside payload/pages region", async () => {
+    const bytes = await fixture(false);
+    const header = parseHeader(bytes.slice(0, HEADER_SIZE));
+    const root = JSON.parse(
+      new TextDecoder().decode(
+        bytes.slice(header.indexOffset, header.fileLength),
+      ),
     );
-    blocks[0].offset = 900000;
-    const directory = new TextEncoder().encode(JSON.stringify(blocks));
-    const malformed = new Uint8Array(header.manifestLength + directory.length);
-    malformed.set(meta.slice(0, header.manifestLength));
-    malformed.set(directory, header.manifestLength);
+    root.blocks[0].offset = 900000;
+    const malformed = new TextEncoder().encode(JSON.stringify(root));
     expect(() =>
       parseIndex(
-        {
-          ...header,
-          directoryLength: directory.length,
-          payloadOffset: 32 + malformed.length,
-        },
+        parseHeader(
+          encodeHeader(header.indexOffset, header.indexOffset + malformed.length, 0),
+        ),
         malformed,
       ),
     ).toThrow("directory");
+  });
+  test("legacy walking routing and unsplit tiles are rejected; MLD z14/z11/z8 & rcl4/mld1 are accepted", async () => {
+    const unsplit = await encodePackage(
+      { ...manifest, capabilities: ["vector-rendering"] },
+      [{ key: "tile/9/268/179", z: 9, x: 268, y: 179, bytes: new Uint8Array(8) }],
+    );
+    await expect(
+      new AtlasReader(new FileSource(new Blob([unsplit]))).open(),
+    ).rejects.toThrow("Invalid tile address");
+
+    const legacyRouting = await encodePackage(
+      {
+        ...manifest,
+        capabilities: ["walking-routing"],
+        routing: {
+          profile: "walking-v1",
+          block: "routing/walking",
+          nodes: 0,
+          segments: 0,
+          bytes: 12,
+          skippedWays: 0,
+          snapLimitMeters: 150,
+          scope: "retained-source-extract",
+        },
+      } as unknown as Omit<Manifest, "snapshot">,
+      [{ key: "routing/walking", bytes: new Uint8Array(12) }],
+    );
+    await expect(
+      new AtlasReader(new FileSource(new Blob([legacyRouting]))).open(),
+    ).rejects.toThrow("Legacy walking routing");
+
+    // Multi-level MLD routing cells across z14, z11, z8 with rcl4 + mld1 overlay codec
+    const mldBytes = await encodePackage(
+      {
+        ...manifest,
+        capabilities: ["transport-routing"],
+        transport: {
+          version: 1,
+          profiles: {
+            walking: {
+              prefix: "routing/walking/cells",
+              zoom: 14,
+              zooms: [14, 11, 8],
+              count: 3,
+              codec: "rcl4",
+              overlayCodec: "mld1",
+              nodes: 10,
+              segments: 12,
+              turns: 0,
+              skippedWays: 0,
+              unsupportedRestrictions: 0,
+              excludedRestrictionWays: 0,
+            },
+          },
+        },
+      },
+      [
+        { key: "routing/walking/cells/14/8621/5742", bytes: new Uint8Array([1, 2, 3]) },
+        { key: "routing/walking/cells/11/1077/717", bytes: new Uint8Array([4, 5, 6]) },
+        { key: "routing/walking/cells/8/134/89", bytes: new Uint8Array([7, 8, 9]) },
+      ],
+    );
+    const mldReader = await new AtlasReader(
+      new FileSource(new Blob([mldBytes])),
+    ).open();
+    expect(await mldReader.block("routing/walking/cells/14/8621/5742")).toEqual(
+      new Uint8Array([1, 2, 3]),
+    );
+    expect(await mldReader.block("routing/walking/cells/11/1077/717")).toEqual(
+      new Uint8Array([4, 5, 6]),
+    );
+    expect(await mldReader.block("routing/walking/cells/8/134/89")).toEqual(
+      new Uint8Array([7, 8, 9]),
+    );
+    expect((await mldReader.spatial("routing/walking/cells", 11, 1077, 1077, 717, 717)).length).toBe(1);
+    expect((await mldReader.spatial("routing/walking/cells", 8, 134, 134, 89, 89)).length).toBe(1);
+    mldReader.dispose();
+  });
+  test("AtlasReader fork shares immutable index reference and supports verifiedReads / skipHashCheck", async () => {
+    const bytes = await fixture();
+    const reader = await new AtlasReader(
+      new FileSource(new Blob([bytes])),
+    ).open();
+    const forked = reader.fork({ purposes: ["queries"] });
+    // Immutable index is shared by reference without structuredClone.
+    expect(forked.index).toBe(reader.index);
+    expect((await forked.highestPeak()).peak?.name).toBe("Highest");
+    forked.dispose();
+    reader.dispose();
+
+    // Corrupt a payload byte: default reader rejects, verifiedReads / skipHashCheck trust hooks bypass SHA-256.
+    const damaged = bytes.slice();
+    damaged[HEADER_SIZE + 2] ^= 1;
+    const baseSource = new FileSource(new Blob([damaged]));
+    const verifiedSource: ByteSource = {
+      verifiedReads: true,
+      read: (s, e) => baseSource.read(s, e),
+    };
+    const trusted = await new AtlasReader(verifiedSource).open();
+    // Reads the raw corrupted bytes without failing SHA-256 (JSON.parse would fail, proving hash check was skipped).
+    const raw = await trusted.block("query/peaks");
+    expect(raw.byteLength).toBe(inputs[0]!.bytes.length);
+    trusted.dispose();
+
+    // Explicit skipHashCheck: false enforces SHA-256 even on verifiedReads source.
+    const strict = await new AtlasReader(verifiedSource, undefined, {
+      skipHashCheck: false,
+    }).open();
+    await expect(strict.block("query/peaks")).rejects.toThrow("Integrity");
+    strict.dispose();
   });
 });
 describe("HTTP delivery", () => {

@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { normalize, type Location } from "./model";
+import { expandHouseNumberTokens, normalize, type Location } from "./model";
 import { grams, termBucket } from "./paging";
 
 // Bound the accumulator by postings, not source records (aliases vary in size).
@@ -10,7 +10,7 @@ export interface PostingChunk {
   data: Uint8Array;
 }
 
-/** Temporary compiler data only. The published postings-v1 pages stay unchanged. */
+/** Temporary compiler data only. Published posting pages use compact PST3 delta-varint. */
 export function encodePostingChunk(ids: number[]): Uint8Array {
   const raw = new Uint8Array(ids.length * 4);
   const view = new DataView(raw.buffer);
@@ -90,15 +90,17 @@ export class PostingSpool {
     if (!Number.isInteger(rid) || rid <= this.lastRecord || rid >= 2 ** 32)
       throw new Error("Search records must arrive in ordinal order");
     this.lastRecord = rid;
-    const terms = grams(
-      [record.name, ...record.aliases, record.context ?? ""]
-        .map(normalize)
-        .join(" "),
-    );
-    for (const gram of grams(
-      [record.name, ...record.aliases].map(normalize).join(" "),
-    ))
-      terms.add("n:" + gram);
+    const extraNumbers = record.address?.houseNumber
+      ? expandHouseNumberTokens(record.address.houseNumber)
+      : [];
+    const nameText = [record.name, ...record.aliases, ...extraNumbers]
+      .map(normalize)
+      .join(" ");
+    const fullText = record.context
+      ? `${nameText} ${normalize(record.context)}`
+      : nameText;
+    const terms = grams(fullText);
+    for (const gram of grams(nameText)) terms.add("n:" + gram);
     for (const term of terms) {
       let ids = this.pending.get(term);
       if (!ids) this.pending.set(term, (ids = []));

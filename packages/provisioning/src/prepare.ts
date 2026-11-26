@@ -25,10 +25,15 @@ import booleanIntersects from "@turf/boolean-intersects";
 import type { Polygon as GeoPolygon } from "geojson";
 import { StreamWriter } from "../../cli/src/stream-writer";
 import {
+  HEADER_SIZE,
   project,
+  sha256,
+  spatialAddress,
   type Manifest,
   type Peak,
+  type RoutingCellZoom,
   type TransportMetadata,
+  type TransportMode,
 } from "../../format/src/index";
 import { AtlasReader } from "../../format/src/reader";
 import { splitTile, tileRecords } from "../../format/src/tiles";
@@ -96,9 +101,10 @@ export async function preparePackage(
     readBytes: 0,
     writtenBytes: 0,
   };
+  let rawReadBytes = 0;
   const emit = (message: string) => {
     p.message = message;
-    p.readBytes = reader.bytesRead;
+    p.readBytes = reader.bytesRead + rawReadBytes;
     report({ ...p });
   };
   const plan = await planPreparation(reader, s, signal, emit),
@@ -113,8 +119,9 @@ export async function preparePackage(
     coordinates: [[...s.polygon, s.polygon[0]!]],
   };
   const profiles: TransportMetadata["profiles"] = {},
+    profileZooms: Partial<Record<TransportMode, Set<RoutingCellZoom>>> = {},
     heights = { tagged: 0, estimated: 0, missing: 0, maxMeters: 0 };
-  for (const mode of s.profiles)
+  for (const mode of s.profiles) {
     profiles[mode] = {
       ...m.transport!.profiles[mode]!,
       count: 0,
@@ -122,6 +129,41 @@ export async function preparePackage(
       segments: 0,
       turns: 0,
     };
+    profileZooms[mode] = new Set();
+  }
+  const decoder = new TextDecoder();
+  const accountRoutingCell = (key: string, decoded: Uint8Array) => {
+    const mode = s.profiles.find((mode) =>
+      key.startsWith(profiles[mode]!.prefix + "/"),
+    )!;
+    const profile = profiles[mode]!,
+      v = new DataView(decoded.buffer, decoded.byteOffset, decoded.byteLength),
+      magic = decoder.decode(decoded.subarray(0, 4)),
+      addr = spatialAddress(key);
+    if (addr && (addr.z === 11 || addr.z === 8)) {
+      if (
+        decoded.length < 44 ||
+        magic !== "MLD1" ||
+        v.getUint32(4, true) !== addr.z ||
+        !(
+          profile.overlayCodec === "mld1" ||
+          profile.codec === "mld1" ||
+          profile.codec === "rcl4"
+        )
+      )
+        throw new Error(`Expected MLD1 routing overlay cell for ${key}`);
+      profile.count++;
+      profileZooms[mode]!.add(addr.z as RoutingCellZoom);
+      return;
+    }
+    if (decoded.length < 36 || magic !== profile.codec.toUpperCase())
+      throw new Error("Expected RCL2/RCL3/RCL4 transport cells");
+    profile.count++;
+    profile.nodes += v.getUint32(20, true);
+    profile.segments += v.getUint32(24, true);
+    profile.turns += v.getUint32(28, true);
+    profileZooms[mode]!.add(profile.zoom);
+  };
   let peakCount = 0;
   let search: PagedSearchBuilder | undefined;
   const searchPath = output + ".search.sqlite";
@@ -250,6 +292,71 @@ export async function preparePackage(
         continue;
       }
       emit(`Packing ${b.key}`);
+      const isUnmodifiedSplitTile = b.key.startsWith("tile/") && !!m.tileLayers;
+      const isRasterTile = b.key.startsWith("raster/");
+      const isRoutingBlock = b.key.startsWith("routing/");
+      if (
+        !reader.offline &&
+        (isUnmodifiedSplitTile || isRasterTile || isRoutingBlock)
+      ) {
+        const start = HEADER_SIZE + b.offset;
+        const stored = await reader.source.read(
+          start,
+          start + b.length,
+          signal,
+        );
+        rawReadBytes += stored.length;
+        signal.throwIfAborted();
+        if (b.key.startsWith("tile/buildings/") || isRoutingBlock) {
+          if ((await sha256(stored)) !== b.hash)
+            throw new Error(`Integrity check failed: ${b.key}`);
+          const decoded =
+            b.codec === "gzip"
+              ? Bun.gunzipSync(stored as Uint8Array<ArrayBuffer>)
+              : stored;
+          if (
+            b.codec === "gzip" &&
+            b.rawLength !== undefined &&
+            decoded.length !== b.rawLength
+          )
+            throw new Error("Decoded block size mismatch");
+          if (b.key.startsWith("tile/buildings/")) {
+            for (const record of tileRecords(decoded))
+              if (record.class === 2) {
+                const h = record.height;
+                heights[
+                  h && (h.source & 3) === 1
+                    ? "tagged"
+                    : h && (h.source & 3) === 2
+                      ? "estimated"
+                      : "missing"
+                ]++;
+                heights.maxMeters = Math.max(
+                  heights.maxMeters,
+                  h?.height ?? 0,
+                  h?.minHeight ?? 0,
+                );
+              }
+          } else {
+            accountRoutingCell(b.key, decoded);
+          }
+        }
+        // Copy verified raw compressed bytes directly without re-gzipping.
+        await writer.add(
+          {
+            key: b.key,
+            bytes: stored,
+            features: b.features,
+            codec: b.codec,
+            rawLength: b.rawLength,
+            ...(b.z === undefined ? {} : { z: b.z, x: b.x, y: b.y }),
+          },
+          { compress: false, expectedHash: b.hash },
+        );
+        p.completed++;
+        p.writtenBytes = writer.bytesWritten;
+        continue;
+      }
       const bytes = await reader.block(b.key);
       signal.throwIfAborted();
       let outputBytes = bytes,
@@ -366,20 +473,7 @@ export async function preparePackage(
         peakCount = features = values.length;
         outputBytes = encode(values);
       } else if (b.key.startsWith("routing/")) {
-        const mode = s.profiles.find((mode) =>
-          b.key.startsWith(profiles[mode]!.prefix + "/"),
-        )!;
-        const profile = profiles[mode]!,
-          v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        if (
-          new TextDecoder().decode(bytes.subarray(0, 4)) !==
-          profile.codec.toUpperCase()
-        )
-          throw new Error("Expected RCL2/RCL3 transport cells");
-        profile.count++;
-        profile.nodes += v.getUint32(20, true);
-        profile.segments += v.getUint32(24, true);
-        profile.turns += v.getUint32(28, true);
+        accountRoutingCell(b.key, bytes);
       }
       if (keep)
         await writer.add({
@@ -430,9 +524,21 @@ export async function preparePackage(
     }
     if (featureKinds.includes("boundaries"))
       caps.push("administrative-boundaries", "boundary-rendering");
-    for (const mode of s.profiles)
-      if (!profiles[mode]!.count && !m.transport?.federation)
+    for (const mode of s.profiles) {
+      const profile = profiles[mode]!;
+      if (!profile.count && !m.transport?.federation) {
         delete profiles[mode];
+        continue;
+      }
+      const seenZooms = [...(profileZooms[mode] ?? [])].sort((a, b) => b - a);
+      const hasMld = seenZooms.some((z) => z === 11 || z === 8);
+      if (profile.zooms) {
+        profile.zooms = seenZooms.length ? seenZooms : [profile.zoom];
+      }
+      if (!hasMld && profile.overlayCodec === "mld1") {
+        delete profile.overlayCodec;
+      }
+    }
     if (Object.keys(profiles).length) caps.push("transport-routing");
     const rasters = (m.rasters ?? []).filter((r) =>
       writer.hasPrefix(`raster/${r.id}/`),
@@ -459,7 +565,6 @@ export async function preparePackage(
       featureSchema: featureKinds.length ? 2 : undefined,
       labelZoom: caps.includes("map-labels") ? m.labelZoom : undefined,
       buildingHeights: caps.includes("building-heights") ? heights : undefined,
-      routing: undefined,
       transport: caps.includes("transport-routing")
         ? {
             version: 1,

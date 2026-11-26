@@ -1,6 +1,7 @@
 import { beforeAll, expect, test } from "bun:test";
 import { mkdtemp, rm, readdir } from "node:fs/promises";
 import { PNG } from "pngjs";
+import { HEADER_SIZE } from "../packages/format/src/index";
 import { AtlasReader, FileSource } from "../packages/format/src/reader";
 import { encodePackage } from "../packages/format/src/writer";
 import {
@@ -393,9 +394,13 @@ test("cancelled or corrupt raster amendments leave published archives unchanged"
     ).rejects.toThrow("immutable");
     expect(await Bun.file(f.dir + "/out.atlas").text()).toBe("existing");
     const original = f.donor.source.read.bind(f.donor.source);
+    const payloadEnd =
+      HEADER_SIZE +
+      (f.donor.index.pages[0]?.offset ??
+        f.donor.index.header.indexOffset - HEADER_SIZE);
     f.donor.source.read = async (a, b, s) => {
       const bytes = await original(a, b, s);
-      if (a >= f.donor.index.header.payloadOffset) {
+      if (a >= HEADER_SIZE && a < payloadEnd) {
         bytes[0]! ^= 1;
       }
       return bytes;

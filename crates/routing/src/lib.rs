@@ -1,6 +1,9 @@
 //! A small, deterministic, distance-weighted walking graph. No display geometry is used.
 pub mod cells;
 pub mod contours;
+pub mod hash;
+pub mod maneuvers;
+pub mod mld;
 use serde::Serialize;
 use std::{
     cmp::Ordering,
@@ -8,6 +11,60 @@ use std::{
 };
 
 pub const SNAP_LIMIT_METERS: f64 = 150.0;
+pub const MIN_SNAP_LIMIT_METERS: f64 = 1.0;
+pub const MAX_SNAP_LIMIT_METERS: f64 = 2000.0;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[repr(u8)]
+pub enum RoadClass {
+    #[default]
+    Unknown = 0,
+    Motorway = 1,
+    Trunk = 2,
+    Primary = 3,
+    Secondary = 4,
+    Tertiary = 5,
+    Residential = 6,
+    Service = 7,
+    Track = 8,
+    Path = 9,
+    Footway = 10,
+    Cycleway = 11,
+    Steps = 12,
+    Ferry = 13,
+    Unclassified = 14,
+}
+
+impl RoadClass {
+    pub fn from_u8(v: u8) -> Result<Self, String> {
+        Ok(match v {
+            0 => Self::Unknown,
+            1 => Self::Motorway,
+            2 => Self::Trunk,
+            3 => Self::Primary,
+            4 => Self::Secondary,
+            5 => Self::Tertiary,
+            6 => Self::Residential,
+            7 => Self::Service,
+            8 => Self::Track,
+            9 => Self::Path,
+            10 => Self::Footway,
+            11 => Self::Cycleway,
+            12 => Self::Steps,
+            13 => Self::Ferry,
+            14 => Self::Unclassified,
+            _ => return Err(format!("Invalid road class: {v}")),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WayMeta {
+    pub name: Option<String>,
+    pub road_class: RoadClass,
+    pub roundabout: bool,
+}
 // Native preparation can handle larger regional graphs. Browser kernels still
 // consume small cells and retain the original defensive full-graph limits.
 const MAX_GRAPH_NODES: usize = if cfg!(target_arch = "wasm32") {
@@ -55,6 +112,7 @@ pub struct Graph {
     pub costs: Vec<[f64; 2]>,
     pub turns: Vec<Turn>,
     pub profile: Option<u32>,
+    pub way_meta: hash::FastMap<i64, WayMeta>,
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,9 +121,9 @@ pub struct Snap {
     pub distance_meters: f64,
     pub way_id: String,
     #[serde(skip)]
-    segment: usize,
+    pub(crate) segment: usize,
     #[serde(skip)]
-    t: f64,
+    pub(crate) t: f64,
 }
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
@@ -79,6 +137,7 @@ pub enum Route {
         end: Snap,
         #[serde(rename = "wayIds")]
         way_ids: Vec<String>,
+        maneuvers: Vec<maneuvers::Maneuver>,
     },
     NoRoute {
         start: Snap,
@@ -177,7 +236,12 @@ impl Graph {
             lengths,
             turns: Vec::new(),
             profile: None,
+            way_meta: hash::FastMap::default(),
         })
+    }
+    pub fn with_way_meta(mut self, way_meta: hash::FastMap<i64, WayMeta>) -> Self {
+        self.way_meta = way_meta;
+        self
     }
     /// Mode IDs: walking=0, cycling=1, driving=2. Costs are seconds per full edge.
     pub fn with_costs(
@@ -334,32 +398,60 @@ impl Graph {
         }
         Self::decode(&legacy)?.with_costs(profile as u32, costs, turns)
     }
+    #[inline]
+    pub(crate) fn project_segment(
+        &self,
+        segment_idx: usize,
+        p: [f64; 2],
+        cos: f64,
+        max_meters: f64,
+    ) -> Option<Snap> {
+        let s = &self.segments[segment_idx];
+        let a = self.nodes[s.a as usize].position;
+        let b = self.nodes[s.b as usize].position;
+        let dx = (b[0] - a[0]) * cos;
+        let dy = b[1] - a[1];
+        let length = dx * dx + dy * dy;
+        let t = if length == 0.0 {
+            0.0
+        } else {
+            (((p[0] - a[0]) * cos * dx + (p[1] - a[1]) * dy) / length).clamp(0.0, 1.0)
+        };
+        let coordinates = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        // Fast conservative planar pre-check before exact Haversine.
+        let approx_dx = (p[0] - coordinates[0]) * 111_320.0 * cos;
+        let approx_dy = (p[1] - coordinates[1]) * 111_320.0;
+        let bound = max_meters * 1.02 + 2.0;
+        if approx_dx * approx_dx + approx_dy * approx_dy > bound * bound {
+            return None;
+        }
+        let meters = distance(p, coordinates);
+        if meters <= max_meters {
+            Some(Snap {
+                coordinates,
+                distance_meters: meters,
+                way_id: format!("way/{}", s.way),
+                segment: segment_idx,
+                t,
+            })
+        } else {
+            None
+        }
+    }
     fn snap(&self, p: [f64; 2]) -> Option<Snap> {
         let cos = p[1].to_radians().cos();
         let mut best: Option<Snap> = None;
-        for (i, s) in self.segments.iter().enumerate() {
-            let a = self.nodes[s.a as usize].position;
-            let b = self.nodes[s.b as usize].position;
-            let dx = (b[0] - a[0]) * cos;
-            let dy = b[1] - a[1];
-            let length = dx * dx + dy * dy;
-            let t = if length == 0.0 {
-                0.0
-            } else {
-                (((p[0] - a[0]) * cos * dx + (p[1] - a[1]) * dy) / length).clamp(0.0, 1.0)
-            };
-            let coordinates = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-            let meters = distance(p, coordinates);
-            if meters <= SNAP_LIMIT_METERS
-                && best.as_ref().is_none_or(|v| meters < v.distance_meters)
-            {
-                best = Some(Snap {
-                    coordinates,
-                    distance_meters: meters,
-                    way_id: format!("way/{}", s.way),
-                    segment: i,
-                    t,
-                });
+        for i in 0..self.segments.len() {
+            let cap = best
+                .as_ref()
+                .map_or(SNAP_LIMIT_METERS, |v| v.distance_meters);
+            if let Some(cand) = self.project_segment(i, p, cos, cap) {
+                if best
+                    .as_ref()
+                    .is_none_or(|v| cand.distance_meters < v.distance_meters)
+                {
+                    best = Some(cand);
+                }
             }
         }
         best
@@ -459,22 +551,79 @@ impl Graph {
         }
         let mut coordinates = vec![start.coordinates];
         let mut way_ids = vec![start.way_id.clone()];
-        if !direct {
+        let mut route_edges = Vec::new();
+        let start_way = self.segments[start.segment].way;
+        let end_way = self.segments[end.segment].way;
+        if direct {
+            route_edges.push(maneuvers::RouteEdge {
+                from: start.coordinates,
+                to: end.coordinates,
+                meters: best,
+                seconds: best / (4.8 / 3.6),
+                way: start_way,
+            });
+        } else {
             let mut node = finish.ok_or("Route reconstruction failed")?;
             let mut path = vec![node];
-            let mut ways = Vec::new();
+            let mut segs = Vec::new();
             while let Some((prev, segment)) = previous[node] {
-                ways.push(format!("way/{}", self.segments[segment].way));
+                segs.push(segment);
                 node = prev;
                 path.push(node);
             }
-            coordinates.extend(path.into_iter().rev().map(|i| self.nodes[i].position));
-            way_ids.extend(ways.into_iter().rev());
+            path.reverse();
+            segs.reverse();
+            let first_pos = self.nodes[path[0]].position;
+            let head_m = distance(start.coordinates, first_pos);
+            if head_m > 1e-9 {
+                route_edges.push(maneuvers::RouteEdge {
+                    from: start.coordinates,
+                    to: first_pos,
+                    meters: head_m,
+                    seconds: head_m / (4.8 / 3.6),
+                    way: start_way,
+                });
+            }
+            for (idx, seg_i) in segs.iter().enumerate() {
+                let way = self.segments[*seg_i].way;
+                let from = self.nodes[path[idx]].position;
+                let to = self.nodes[path[idx + 1]].position;
+                let m = self.lengths[*seg_i];
+                way_ids.push(format!("way/{way}"));
+                route_edges.push(maneuvers::RouteEdge {
+                    from,
+                    to,
+                    meters: m,
+                    seconds: m / (4.8 / 3.6),
+                    way,
+                });
+            }
+            let last_pos = self.nodes[*path.last().unwrap()].position;
+            let tail_m = distance(last_pos, end.coordinates);
+            if tail_m > 1e-9 {
+                route_edges.push(maneuvers::RouteEdge {
+                    from: last_pos,
+                    to: end.coordinates,
+                    meters: tail_m,
+                    seconds: tail_m / (4.8 / 3.6),
+                    way: end_way,
+                });
+            }
+            coordinates.extend(path.into_iter().map(|i| self.nodes[i].position));
         }
         coordinates.push(end.coordinates);
         coordinates.dedup();
         way_ids.push(end.way_id.clone());
         way_ids.dedup();
+        let maneuvers = maneuvers::build_maneuvers(
+            &route_edges,
+            &coordinates,
+            start.coordinates,
+            end.coordinates,
+            start_way,
+            end_way,
+            &self.way_meta,
+        );
         Ok(Route::Found {
             coordinates,
             meters: best,
@@ -483,6 +632,7 @@ impl Graph {
             start,
             end,
             way_ids,
+            maneuvers,
         })
     }
 }

@@ -4,6 +4,7 @@ import { featureJSON } from "../../features/src/pages";
 import type { AtlasReader } from "../../format/src/reader";
 import type { Manifest } from "../../format/src";
 import type { DataFamily } from "../../format/src/families";
+import { rootBlock } from "./automatic";
 import {
   acrossPaving,
   insideSegment,
@@ -240,7 +241,7 @@ function checkFamily(reader: AtlasReader) {
 async function jsonBlock(reader: AtlasReader, key: string) {
   checkFamily(reader);
   const keyName = PREFIX + key,
-    block = reader.index.blocks.find((b) => b.key === keyName);
+    block = rootBlock(reader, keyName);
   if (
     !block ||
     (block.rawLength ?? block.length) > 64 * 1024 ||

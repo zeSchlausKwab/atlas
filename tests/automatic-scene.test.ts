@@ -6,10 +6,15 @@ import { compilePartitioned } from "../packages/cli/src/partitioned";
 import { familyCatalog } from "../packages/format/src/families";
 import { AtlasReader, FileSource } from "../packages/format/src/reader";
 import {
+  anchorHilbert,
   findAnchors,
   autoDrawing,
   autoIndex,
 } from "../packages/scene/src/automatic";
+import { SceneWriter } from "../packages/scene/src/writer";
+import { sceneDependencies } from "../packages/scene/src/select";
+import { encodePackage, type InputBlock } from "../packages/format/src/writer";
+import type { Manifest } from "../packages/format/src/index";
 import { waterRelation } from "../packages/scene/src/auto-build";
 import {
   familySelection,
@@ -202,3 +207,128 @@ test.skipIf(!Bun.which("osmium"))(
   },
   35000,
 );
+
+test("AI scene v3 orders pages spatially via Hilbert curve, skips non-matching pages via prefix index, and only records intersecting page dependencies", async () => {
+  const blocks: InputBlock[] = [];
+  const sw = new SceneWriter({
+    add: async (b) => {
+      blocks.push(b);
+    },
+  });
+  // Create 32 bridges in Western cluster (lon 1..2) and 32 bridges in Eastern cluster (lon 16..17),
+  // with interleaved alphabetical names ("A..", "Z..") so Hilbert ordering keeps each page spatially tight.
+  const rawAnchors: Array<{
+    id: string;
+    name: string;
+    lon: number;
+    lat: number;
+    hilbert: number;
+  }> = [];
+  for (let i = 0; i < 32; i++) {
+    const lon = 1 + i * 0.01;
+    const lat = 47 + i * 0.005;
+    rawAnchors.push({
+      id: `way/${100 + i}`,
+      name: i === 5 ? "Zeta West Bridge" : `Bridge West ${i}`,
+      lon,
+      lat,
+      hilbert: anchorHilbert([lon, lat, lon + 0.001, lat + 0.001]),
+    });
+  }
+  for (let i = 0; i < 32; i++) {
+    const lon = 16 + i * 0.01;
+    const lat = 48 + i * 0.005;
+    rawAnchors.push({
+      id: `way/${200 + i}`,
+      name: i === 5 ? "Alpha East Bridge" : `Bridge East ${i}`,
+      lon,
+      lat,
+      hilbert: anchorHilbert([lon, lat, lon + 0.001, lat + 0.001]),
+    });
+  }
+  rawAnchors.sort((a, b) => a.hilbert - b.hilbert || (a.id < b.id ? -1 : 1));
+  for (const item of rawAnchors) {
+    const geom = {
+      type: "LineString" as const,
+      coordinates: [
+        [item.lon, item.lat],
+        [item.lon + 0.001, item.lat + 0.001],
+      ],
+    };
+    const pack = await sw.shape(item.id, () => geom);
+    await sw.anchor({
+      id: item.id,
+      name: item.name,
+      role: "bridge",
+      bounds: [item.lon, item.lat, item.lon + 0.001, item.lat + 0.001],
+      tags: { bridge: "yes" },
+      pack,
+      water: [],
+      matches: 0,
+    });
+  }
+  const idx = await sw.finish();
+  expect(idx.version).toBe(3);
+  expect(idx.pages).toHaveLength(2);
+  // Spatial Hilbert pages stay tight (< 1 degree longitude span each, instead of spanning 1..17).
+  for (const page of idx.pages) {
+    expect(page.bounds[2] - page.bounds[0]).toBeLessThan(1.5);
+  }
+
+  const m: Omit<Manifest, "snapshot"> = {
+    format: "atlas",
+    version: 1,
+    name: "Scene v3",
+    source: { url: "fixture", sha256: "0".repeat(64), attribution: "Test" },
+    bounds: [0, 46, 18, 49],
+    minZoom: 0,
+    maxZoom: 0,
+    features: 0,
+    peaks: 0,
+    places: [],
+    capabilities: ["ai-scene"],
+    limitations: [],
+  };
+  const pkg = await encodePackage(m, blocks);
+  const fetched: string[] = [];
+  const reader = await new AtlasReader(
+    new FileSource(new Blob([pkg])),
+    (e) => {
+      if (!e.cached) fetched.push(e.key);
+    },
+  ).open();
+  try {
+    const sig = new AbortController().signal;
+    // Name-prefix query "alp" fetches ONLY the page containing "Alpha East Bridge" (1 anchor page, not 2).
+    const found = await findAnchors(reader, { query: "alp" }, sig);
+    expect(found.hits.map((h) => h.name)).toEqual(["Alpha East Bridge"]);
+    expect(fetched.filter((k) => k.startsWith("ai-scene/anchors/"))).toHaveLength(
+      1,
+    );
+
+    // 1-char prefix "z" matches "Zeta West Bridge"
+    const foundZ = await findAnchors(reader, { query: "z" }, sig);
+    expect(foundZ.hits.map((h) => h.name)).toEqual(["Zeta West Bridge"]);
+
+    // Missing prefix fetches 0 anchor pages
+    fetched.length = 0;
+    const miss = await findAnchors(reader, { query: "nonexistent" }, sig);
+    expect(miss.hits).toHaveLength(0);
+    expect(fetched.filter((k) => k.startsWith("ai-scene/anchors/"))).toHaveLength(
+      0,
+    );
+
+    // select.ts bug fix: a polygon whose bbox overlaps a page's bbox (e.g. a gap corner inside
+    // [1..1.32, 47..47.16] where no bridge actually lies) must NOT record that pageKey or shape pack!
+    const emptyCorner: [number, number][] = [
+      [1.25, 47.0],
+      [1.3, 47.0],
+      [1.3, 47.02],
+      [1.25, 47.02],
+    ];
+    const deps = await sceneDependencies(reader, emptyCorner, sig);
+    expect(deps.map((b) => b.key)).toEqual(["ai-scene/index"]);
+  } finally {
+    reader.dispose();
+  }
+});

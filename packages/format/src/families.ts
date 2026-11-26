@@ -102,7 +102,7 @@ const builtIn = (id: string) =>
     "objects",
     "query",
   ].includes(id);
-/** Adapts old archives; rebuilds known descriptors from authoritative family metadata. */
+/** Rebuilds known family descriptors from authoritative manifest metadata; preserves extension descriptors. */
 export function familyCatalog(m: Omit<Manifest, "snapshot">): DataFamily[] {
   const result: DataFamily[] = (m.families ?? []).filter((f) => !builtIn(f.id));
   const add = (
@@ -126,8 +126,6 @@ export function familyCatalog(m: Omit<Manifest, "snapshot">): DataFamily[] {
       },
       dependencies: [],
     });
-  if (!m.tileLayers && m.capabilities.includes("vector-rendering"))
-    add("tile:legacy", "tile/", "atlas-vector");
   for (const l of m.tileLayers ?? []) {
     add(`tile:${l}`, `tile/${l}/`, "atlas-vector");
     Object.assign(result.at(-1)!.coverage, {
@@ -156,8 +154,6 @@ export function familyCatalog(m: Omit<Manifest, "snapshot">): DataFamily[] {
         : m.featureKinds?.includes(family as "objects" | "boundaries")
     )
       add(family, `${family}/`, "atlas-feature-pages", m.featureSchema ?? 1);
-  if (!m.transport && m.routing)
-    add("routing:legacy-walking", "routing/", m.routing.cells?.codec ?? "rte1");
   if (!m.featureKinds && m.featureZoom !== undefined)
     add("features", "features/", "atlas-feature-pages", m.featureSchema ?? 1);
   for (const [mode, profile] of Object.entries(m.transport?.profiles ?? {}))
@@ -165,7 +161,7 @@ export function familyCatalog(m: Omit<Manifest, "snapshot">): DataFamily[] {
       `routing:${mode}`,
       `routing/${mode}/`,
       profile.codec,
-      profile.codec === "rcl3" ? 3 : 2,
+      Number(profile.codec.at(-1)) || 2,
       m.transport?.federation?.sourceRevision ??
         m.transport?.graphSnapshot ??
         m.source.sha256,

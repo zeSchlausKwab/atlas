@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { fileHash } from "../../cli/src/source";
 import { compilePartitioned } from "../../cli/src/partitioned";
 import { importBounds } from "./global-source";
+import { ensureNativeBinaries } from "./native-binary";
 import { runCompiler } from "./process";
 import { DISK_RESERVE } from "./capacity";
 import { compilerProgress } from "./compiler-progress";
@@ -132,19 +133,9 @@ export async function buildCapabilities(
     const after = await stat(source.path);
     if (after.size !== before.size || after.mtimeMs !== before.mtimeMs)
       throw new Error("PBF changed during extraction");
-    await runCompiler(
-      [
-        "cargo",
-        "build",
-        "--release",
-        "--locked",
-        "-p",
-        "atlas-osm-import",
-        "--bins",
-      ],
-      ROOT,
-      combined,
-      (line) => progress(line),
+    await ensureNativeBinaries(
+      ["source-store", "transport-partitioned", "display-tiles"],
+      { signal: combined, progress: (line) => progress(line) },
     );
     // No labels, source store, display tiles or feature indexes are built unless requested.
     return await compilePartitioned({

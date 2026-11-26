@@ -23,10 +23,14 @@ import { MAP_LAYERS, layerForClass } from "../../format/src/index";
 import { splitTile } from "../../format/src/tiles";
 import { partitionPackageRouting } from "./routing-cells";
 import { splitPackageLayers } from "./split-layers";
-import { mkdir, rename } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fileHash } from "./source";
+import { fetchSource, fileHash } from "./source";
+import {
+  ensureNativeBinaries,
+  ensureNativeBinary,
+} from "../../provisioning/src/native-binary";
 import { SEMANTIC_RETENTION } from "../../geocoding/src/model";
 import { buildGeocoding } from "../../geocoding/src/compile";
 import type { Location } from "../../geocoding/src/model";
@@ -42,13 +46,12 @@ import { DiskWriter } from "./disk-writer";
 import {
   HEADER_SIZE,
   TILE_EXTENT,
+  TRANSPORT_MODES,
+  decodeIndex,
   parseHeader,
-  parseIndex,
   project,
-  sha256,
   type Peak,
   type Place,
-  type RoutingMetadata,
 } from "../../format/src/index";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
@@ -128,7 +131,7 @@ async function main() {
     throw new Error("--format must be md or json");
   if (command === "help" || flags.help) {
     console.log(
-      `ATLAS prototype compiler\n\nUsage:\n  bun run cli fetch [--url URL] [--out FILE] [--sha256 HASH] [--dry-run]\n  bun run cli generate [--input FILE.osm.pbf] [--output FILE.atlas]\n                       [--name NAME] [--min-zoom 9] [--max-zoom 14] [--dry-run]\n                       [--max-bytes 2000000000] [--no-source-features] [--features]\n                       [--bounds W,S,E,N] [--selection recipe.json] [--partitioned] [--workers 1..8]\n  bun run cli split-layers --input FILE.atlas [--output FILE.atlas]\n  bun run cli transport --input FILE.atlas --pbf FILE.osm.pbf [--output FILE.atlas]\n  bun run cli routing-cells --input FILE.atlas [--output FILE.atlas]\n  bun run cli inspect [--input FILE.atlas]\n\nAll commands support --format md|json and --flag=value. Defaults use Liechtenstein.\n--features adds optional spatial source geometry for selection and GeoJSON export.\n--partitioned requires a selection recipe; disk-backed stages resume from OUTPUT.work.\nThe generator requires Cargo. Rust/WASM compilation is a separate bun run build:wasm step.`,
+      `ATLAS prototype compiler\n\nUsage:\n  bun run cli fetch [--url URL] [--out FILE] [--sha256 HASH] [--dry-run]\n  bun run cli generate [--input FILE.osm.pbf] [--output FILE.atlas]\n                       [--name NAME] [--min-zoom 9] [--max-zoom 14] [--dry-run]\n                       [--max-bytes 2000000000] [--no-source-features] [--features]\n                       [--bounds W,S,E,N] [--selection recipe.json] [--partitioned] [--workers 1..8]\n  bun run cli split-layers --input FILE.atlas [--output FILE.atlas]\n  bun run cli transport --input FILE.atlas --pbf FILE.osm.pbf [--output FILE.atlas]\n  bun run cli routing-cells --input FILE.atlas [--output FILE.atlas]\n  bun run cli inspect [--input FILE.atlas]\n\nAll commands support --format md|json and --flag=value. Defaults use Liechtenstein.\n--features adds optional spatial source geometry for selection and GeoJSON export.\n--partitioned runs the disk-backed native pipeline (with or without --selection); stages resume from OUTPUT.work.\nPre-built release binaries in target/release are used directly; Cargo is only invoked if a binary is missing. Rust/WASM compilation is a separate bun run build:wasm step.`,
     );
     return;
   }
@@ -177,44 +180,30 @@ async function main() {
       report({ action: "download", url, out }, format);
       return;
     }
-    await mkdir(dirname(out), { recursive: true });
-    const existing = Bun.file(out);
-    if (await existing.exists()) {
-      const hash = await sha256(new Uint8Array(await existing.arrayBuffer()));
-      const metadataFile = Bun.file(`${out}.source.json`);
-      const metadata = (await metadataFile.exists())
-        ? await metadataFile.json()
-        : null;
-      if (!metadata || metadata.url !== url || metadata.sha256 !== hash)
-        throw new Error(
-          "Existing input does not match this source recipe; choose a new --out path",
-        );
-      if (flags.sha256 && flags.sha256 !== hash)
-        throw new Error("Existing input checksum mismatch");
-      report(
-        { cached: true, file: out, bytes: existing.size, sha256: hash },
-        format,
-      );
-      return;
-    }
-    const response = await fetch(url);
-    if (!response.ok)
-      throw new Error(`Download failed: HTTP ${response.status}`);
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    const hash = await sha256(bytes);
-    if (flags.sha256 && hash !== flags.sha256)
-      throw new Error("Downloaded source checksum mismatch");
-    await Bun.write(`${out}.part`, bytes);
-    await rename(`${out}.part`, out);
-    await Bun.write(
-      `${out}.source.json`,
-      JSON.stringify(
-        { url, sha256: hash, fetchedAt: new Date().toISOString() },
-        null,
-        2,
-      ),
+    const expectedSha256 =
+      typeof flags.sha256 === "string" ? flags.sha256 : undefined;
+    const result = await fetchSource(
+      url,
+      out,
+      Number.MAX_SAFE_INTEGER,
+      expectedSha256,
     );
-    report({ file: out, bytes: bytes.length, sha256: hash, url }, format);
+    report(
+      result.cached
+        ? {
+            cached: true,
+            file: out,
+            bytes: result.bytes,
+            sha256: result.sha256,
+          }
+        : {
+            file: out,
+            bytes: result.bytes,
+            sha256: result.sha256,
+            url: result.url,
+          },
+      format,
+    );
     return;
   }
   if (command === "generate") {
@@ -268,22 +257,50 @@ async function main() {
     )
       throw new Error("Invalid --bounds");
     if (flags.partitioned) {
-      if (!selected)
-        throw new Error("--partitioned requires --selection recipe.json");
-      const build = Bun.spawn(
-        [
-          "cargo",
-          "build",
-          "--release",
-          "--locked",
-          "-p",
-          "atlas-osm-import",
-          "--bins",
-        ],
-        { cwd: ROOT, stdout: "inherit", stderr: "inherit" },
+      const maxBytes = Number(text(flags, "max-bytes", "2000000000"));
+      if (!Number.isSafeInteger(maxBytes) || maxBytes < 1)
+        throw new Error("Invalid --max-bytes");
+      const effectiveSelection: PackageSelection =
+        selected ??
+        ({
+          snapshot: WORLD_SOURCE.snapshot,
+          name: text(
+            flags,
+            "name",
+            basename(input).replace(/\.osm\.pbf$/i, "") || "Local extract",
+          ),
+          polygon: requestedBounds
+            ? [
+                [requestedBounds[0]!, requestedBounds[1]!],
+                [requestedBounds[2]!, requestedBounds[1]!],
+                [requestedBounds[2]!, requestedBounds[3]!],
+                [requestedBounds[0]!, requestedBounds[3]!],
+              ]
+            : [
+                [-180, -85],
+                [180, -85],
+                [180, 85],
+                [-180, 85],
+              ],
+          minZoom,
+          maxZoom,
+          layers: [...MAP_LAYERS],
+          profiles: [...TRANSPORT_MODES],
+          placeNames: true,
+          streetNames: true,
+          pois: true,
+          search: true,
+          reverse: true,
+          peaks: true,
+          featureKinds: flags.features ? [...FEATURE_KINDS] : [],
+          paddingCells: 1,
+          maxBytes,
+        } satisfies PackageSelection);
+      if (!selected) validateSelectionScope(effectiveSelection, WORLD_SOURCE);
+      await ensureNativeBinaries(
+        ["source-store", "transport-partitioned", "display-tiles"],
+        { progress: console.log },
       );
-      if ((await build.exited) !== 0)
-        throw new Error("Native compiler build failed");
       const abort = new AbortController();
       const stop = () =>
         abort.abort(
@@ -298,7 +315,7 @@ async function main() {
           input,
           output,
           work: output + ".work",
-          selection: selected,
+          selection: effectiveSelection,
           workers,
           signal: abort.signal,
         });
@@ -309,18 +326,15 @@ async function main() {
       return;
     }
     const importedPath = `${output}.import.json`;
+    const importerBin = await ensureNativeBinary("atlas-osm-import", {
+      progress: console.log,
+    });
     const proc = Bun.spawn(
       [
-        "cargo",
-        "run",
-        "--quiet",
-        "--release",
-        "-p",
-        "atlas-osm-import",
-        "--",
+        importerBin,
         input,
         importedPath,
-        ...(selected ? ["--no-legacy-routing"] : []),
+        "--no-legacy-routing",
       ],
       { cwd: ROOT, stdout: "inherit", stderr: "inherit" },
     );
@@ -332,7 +346,6 @@ async function main() {
       skippedWays: number;
       assembledRelations: number;
       skippedRelations: number;
-      routing: RoutingMetadata;
       locations: Location[];
     };
     const buildingHeights = {
@@ -481,14 +494,6 @@ async function main() {
         features: imported.geojson.features.length,
         bytes: encoder.encode(JSON.stringify(imported.geojson)),
       });
-    if (!selected)
-      await writer.add({
-        key: imported.routing.block,
-        features: imported.routing.segments,
-        bytes: new Uint8Array(
-          await Bun.file(`${importedPath}.routing.bin`).arrayBuffer(),
-        ),
-      });
     const sourceFile = Bun.file(`${input}.source.json`);
     const source = (await sourceFile.exists())
       ? await sourceFile.json()
@@ -559,31 +564,16 @@ async function main() {
         await boundaries.finish();
       }
       if (!selected || selected.featureKinds.includes("objects")) {
-        const build = Bun.spawn(
-          [
-            "cargo",
-            "build",
-            "--release",
-            "--locked",
-            "-p",
-            "atlas-osm-import",
-            "--bin",
-            "source-store",
-          ],
-          { cwd: ROOT, stdout: "inherit", stderr: "inherit" },
-        );
-        if ((await build.exited) !== 0)
-          throw new Error("Source object compiler build failed");
+        const sourceStoreBin = await ensureNativeBinary("source-store", {
+          progress: console.log,
+        });
         const path = output + ".source-objects.sqlite";
-        const proc = Bun.spawn(
-          [resolve(ROOT, "target/release/source-store"), input, path],
-          {
-            cwd: ROOT,
-            stdout: "inherit",
-            stderr: "inherit",
-            env: { ...process.env, ATLAS_SOURCE_OBJECTS: "1" },
-          },
-        );
+        const proc = Bun.spawn([sourceStoreBin, input, path], {
+          cwd: ROOT,
+          stdout: "inherit",
+          stderr: "inherit",
+          env: { ...process.env, ATLAS_SOURCE_OBJECTS: "1" },
+        });
         if ((await proc.exited) !== 0)
           throw new Error("Source object importer failed");
         const db = new Database(path, { readonly: true });
@@ -635,7 +625,6 @@ async function main() {
           : undefined,
       peaks: !selected || selected.peaks ? imported.peaks.length : 0,
       places: [],
-      routing: selected ? undefined : imported.routing,
       transport,
       labelZoom:
         !selected ||
@@ -675,7 +664,6 @@ async function main() {
         selected.pois
           ? ["map-labels"]
           : []),
-        ...(!selected ? ["walking-routing"] : []),
         ...(transport ? ["transport-routing"] : []),
         ...(!selected || selected.search
           ? ["location-search", "address-search", "semantic-locations"]
@@ -707,7 +695,7 @@ async function main() {
           .length,
         features: imported.geojson.features.length,
         peaks: imported.peaks.length,
-        routing: imported.routing,
+        transport,
         locations: geocoding?.locations.records.length ?? 0,
         streets: geocoding?.streets.streets.length ?? 0,
         sourceSha256: hash,
@@ -721,10 +709,10 @@ async function main() {
     const header = parseHeader(
       new Uint8Array(await file.slice(0, HEADER_SIZE).arrayBuffer()),
     );
-    const index = parseIndex(
+    const index = await decodeIndex(
       header,
       new Uint8Array(
-        await file.slice(HEADER_SIZE, header.payloadOffset).arrayBuffer(),
+        await file.slice(header.indexOffset, header.fileLength).arrayBuffer(),
       ),
     );
     report(

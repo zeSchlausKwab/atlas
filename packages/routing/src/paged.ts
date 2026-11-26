@@ -1,27 +1,43 @@
-import { ownsRoutingCell } from "../../format/src/routing-contract";
+import {
+  ownsRoutingCell,
+  type RoutingFederation,
+} from "../../format/src/routing-contract";
 import { selectedCell } from "../../offline/src/geometry";
 import init, { CellWalkingRouter } from "../pkg/atlas_routing_wasm";
 import type { AtlasReader } from "../../format/src/reader";
 import {
+  DEFAULT_SNAP_LIMIT_METERS,
+  validateSnapLimit,
   validateTransport,
-  type Position,
-  type RouteResult,
-  type WalkingResult,
-  type Reachable,
+  validateWaypoints,
+  type IsochroneOptions,
   type IsochroneResult,
+  type IsochroneUnit,
+  type Maneuver,
+  type Position,
+  type Reachable,
+  type RouteLeg,
+  type RouteOptions,
+  type RouteResult,
   type TransportMode,
+  type WalkingResult,
 } from "./index";
+
 export interface RoutingBudget {
   cellBytes?: number;
   searchStates?: number;
 }
+
 export interface CellRead {
   bytes?: Uint8Array;
   empty?: boolean;
+  /** Hint that this archive/provider has no MLD macro-cell overlays at this zoom. */
+  noOverlay?: boolean;
   missing?: boolean;
   reason?: string;
   fetchedBytes: number;
 }
+
 export interface RoutingProgress {
   phase: "searching" | "missing-data" | "complete" | "budget-exceeded";
   cells: Array<{
@@ -36,60 +52,122 @@ export interface RoutingProgress {
   computeMs: number;
   visited: number;
 }
+
+const CELL_KEY_RE =
+  /^(routing\/(?:(?:walking|cycling|driving)\/)?cells)\/(14|11|8)\/(\d+)\/(\d+)$/;
+const FETCH_CONCURRENCY = 16;
+const YIELD_SLICE_MS = 12;
+
+export function parseRoutingCellKey(key: string) {
+  const m = CELL_KEY_RE.exec(key);
+  if (!m) return null;
+  const z = +m[2]!,
+    x = +m[3]!,
+    y = +m[4]!;
+  const max = 1 << z;
+  if (x >= max || y >= max) return null;
+  return { prefix: m[1]!, z, x, y };
+}
+
+/** A macro-cell (z11 or z8) is owned by a federation member iff all four corner z14 cells are owned. */
+export function ownsRoutingMacroCell(
+  federation: RoutingFederation,
+  z: number,
+  x: number,
+  y: number,
+) {
+  if (z === 14) return ownsRoutingCell(federation, x, y);
+  const shift = 14 - z;
+  const x0 = x << shift;
+  const x1 = ((x + 1) << shift) - 1;
+  const y0 = y << shift;
+  const y1 = ((y + 1) << shift) - 1;
+  return (
+    ownsRoutingCell(federation, x0, y0) &&
+    ownsRoutingCell(federation, x1, y0) &&
+    ownsRoutingCell(federation, x0, y1) &&
+    ownsRoutingCell(federation, x1, y1)
+  );
+}
+
 /** The manifest must not advertise OSM identity while serving legacy ordinals. */
 export function checkRoutingCodec(
   reader: AtlasReader,
   key: string,
   bytes: Uint8Array,
 ) {
+  const parsed = parseRoutingCellKey(key);
+  const magic = new TextDecoder().decode(bytes.subarray(0, 4));
+  if (parsed && (parsed.z === 11 || parsed.z === 8)) {
+    if (magic !== "MLD1")
+      throw new Error(
+        "Routing overlay payload does not match its advertised identity codec",
+      );
+    return;
+  }
   const mode = key.split("/")[1] as TransportMode;
-  const codec = reader.index.manifest.transport?.profiles[mode]?.codec;
-  if (
-    codec &&
-    new TextDecoder().decode(bytes.subarray(0, 4)) !== codec.toUpperCase()
-  )
+  const codec = reader.index.manifest.transport?.profiles[mode]?.codec as
+    | string
+    | undefined;
+  if (codec && codec !== "mld1" && magic !== codec.toUpperCase())
     throw new Error(
       "Routing payload does not match its advertised identity codec",
     );
 }
+
+export function readerHasOverlay(
+  reader: AtlasReader,
+  prefix: string,
+  z: number,
+) {
+  return (
+    reader.index.pages.some((p) => p.prefix === prefix && p.z === z) ||
+    reader.index.blocks.some((b) => b.key.startsWith(`${prefix}/${z}/`))
+  );
+}
+
 export async function readRoutingCell(
   reader: AtlasReader,
   key: string,
 ): Promise<CellRead> {
   if (reader.options.purposes && !reader.options.purposes.includes("routing"))
     throw new Error("Routing is disabled");
-  const m =
-    /^(routing\/(?:(?:walking|cycling|driving)\/)?cells)\/14\/(\d+)\/(\d+)$/.exec(
-      key,
-    );
-  if (!m || +m[2]! >= 16384 || +m[3]! >= 16384)
-    throw new Error("Invalid cell request");
+  const parsed = parseRoutingCellKey(key);
+  if (!parsed) throw new Error("Invalid cell request");
+  const { prefix, z, x, y } = parsed;
+  const isOverlay = z === 11 || z === 8;
+
+  if (isOverlay && !readerHasOverlay(reader, prefix, z)) {
+    return { empty: true, noOverlay: true, fetchedBytes: 0 };
+  }
+
   const federation = reader.index.manifest.transport?.federation;
-  if (federation && !ownsRoutingCell(federation, +m[2]!, +m[3]!))
-    return {
-      missing: true,
-      reason: "This cell lies outside the source's complete routing coverage.",
-      fetchedBytes: 0,
-    };
+  if (federation) {
+    if (isOverlay) {
+      if (!ownsRoutingMacroCell(federation, z, x, y))
+        return { empty: true, fetchedBytes: 0 };
+    } else if (!ownsRoutingCell(federation, x, y)) {
+      return {
+        missing: true,
+        reason: "This cell lies outside the source's complete routing coverage.",
+        fetchedBytes: 0,
+      };
+    }
+  }
+
   const before = reader.bytesByPurpose.routing;
   try {
-    const blocks = await reader.spatial(
-      m[1]!,
-      14,
-      +m[2]!,
-      +m[2]!,
-      +m[3]!,
-      +m[3]!,
-    );
+    const blocks = await reader.spatial(prefix, z, x, x, y, y);
     if (!blocks.length) {
+      if (isOverlay) return { empty: true, fetchedBytes: 0 };
       const selection = reader.index.manifest.selection;
       if (
         selection?.routingPaddingCells !== undefined &&
         !selectedCell(
           selection.polygon,
           14,
-          +m[2]!,
-          +m[3]!,
+          x,
+          y,
           selection.routingPaddingCells,
         )
       )
@@ -109,26 +187,104 @@ export async function readRoutingCell(
     };
   } catch (e) {
     if (
-      (reader.offline &&
-        e instanceof Error &&
-        e.message.startsWith("Not cached:")) ||
-      (e instanceof TypeError && /fetch|network|load/i.test(e.message))
-    )
+      reader.offline &&
+      e instanceof Error &&
+      e.message.startsWith("Not cached:")
+    ) {
+      // If an overlay cell isn't cached offline, let search fall back cleanly to cached z14 cells.
+      if (isOverlay) return { empty: true, fetchedBytes: 0 };
       return {
         missing: true,
-        reason: reader.offline
-          ? "Cache only is enabled."
-          : "The network is unavailable.",
+        reason: "Cache only is enabled.",
         fetchedBytes: reader.bytesByPurpose.routing - before,
       };
+    }
+    if (e instanceof TypeError && /fetch|network|load/i.test(e.message)) {
+      return {
+        missing: true,
+        reason: "The network is unavailable.",
+        fetchedBytes: reader.bytesByPurpose.routing - before,
+      };
+    }
     throw e;
   }
 }
+
 type Step =
   | { status: "need-blocks"; keys: string[]; visited: number }
   | { status: "running" | "budget-exceeded"; visited: number }
   | { status: "complete"; result: WalkingResult }
   | { status: "reachable"; result: Reachable };
+
+function makeAbortError(signal?: AbortSignal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  return new DOMException("Routing cancelled", "AbortError");
+}
+
+function yieldTurn(): Promise<void> {
+  if (typeof setImmediate === "function") {
+    return new Promise((resolve) => setImmediate(resolve));
+  }
+  if (typeof MessageChannel === "function") {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => {
+        ch.port1.close();
+        ch.port2.close();
+        resolve();
+      };
+      ch.port2.postMessage(undefined);
+    });
+  }
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+async function mapBounded<T, R>(
+  items: T[],
+  concurrency: number,
+  signal: AbortSignal | undefined,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length <= 1) {
+    if (!items.length) return [];
+    signal?.throwIfAborted();
+    return [await fn(items[0]!, 0)];
+  }
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workers = Array.from(
+    { length: Math.min(concurrency, items.length) },
+    async () => {
+      while (cursor < items.length) {
+        if (signal?.aborted) throw makeAbortError(signal);
+        const idx = cursor++;
+        results[idx] = await fn(items[idx]!, idx);
+      }
+    },
+  );
+  await Promise.all(workers);
+  return results;
+}
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(makeAbortError(signal));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(makeAbortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (v) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(e);
+      },
+    );
+  });
+}
+
 /** Host-independent orchestration; the browser supplies cell bytes over worker RPC. */
 export class PagedRouter {
   private prefix = "routing/cells";
@@ -140,11 +296,16 @@ export class PagedRouter {
   private pending?: string;
   private dead = false;
   private tail: Promise<unknown> = Promise.resolve();
-  private states = new Map<string, RoutingProgress["cells"][number]["state"]>();
+  private states = new Map<
+    string,
+    RoutingProgress["cells"][number]["state"]
+  >();
   private fetched = new Set<string>();
+  private noOverlayZooms = new Set<string>();
   private fetchedBytes = 0;
   private computeMs = 0;
   private visited = 0;
+
   constructor(
     readonly snapshot: string,
     readonly read: (key: string) => Promise<CellRead>,
@@ -165,6 +326,7 @@ export class PagedRouter {
     )
       throw new Error("Invalid routing budget");
   }
+
   private progress(phase: RoutingProgress["phase"]): RoutingProgress {
     const used =
       this.kernel
@@ -188,66 +350,334 @@ export class PagedRouter {
     this.onProgress(progress);
     return progress;
   }
+
+  /** Number of decoded routing cells currently resident in the WASM cache (all profiles). */
+  get residentCells() {
+    return this.kernel?.cell_count() ?? 0;
+  }
+
   route(
     a: Position,
     b: Position,
     profile: TransportMode = "walking",
     prefix = "routing/cells",
+    options?: RouteOptions,
   ): Promise<RouteResult> {
-    return this.enqueue(a, b, profile, prefix) as Promise<RouteResult>;
+    validateTransport(profile);
+    validateSnapLimit(options?.snapLimitMeters);
+    if (options?.waypoints?.length) {
+      return this.routeWaypoints(
+        [a, ...options.waypoints, b],
+        profile,
+        prefix,
+        options,
+      );
+    }
+    return this.enqueue(
+      a,
+      b,
+      profile,
+      prefix,
+      undefined,
+      "seconds",
+      options?.snapLimitMeters,
+      options?.signal,
+    ) as Promise<RouteResult>;
   }
+
+  routeWaypoints(
+    waypoints: Position[],
+    profile: TransportMode = "walking",
+    prefix = "routing/cells",
+    options?: RouteOptions,
+  ): Promise<RouteResult> {
+    validateTransport(profile);
+    validateWaypoints(waypoints);
+    validateSnapLimit(options?.snapLimitMeters);
+    const signal = options?.signal;
+    if (signal?.aborted) return Promise.reject(makeAbortError(signal));
+    const run = this.tail.then(() => {
+      if (signal?.aborted) throw makeAbortError(signal);
+      return this.runWaypoints(
+        waypoints,
+        profile,
+        prefix,
+        options?.snapLimitMeters,
+        signal,
+      );
+    });
+    this.tail = run.catch(() => {});
+    return raceAbort(run, signal);
+  }
+
   isochrone(
     a: Position,
     bands: number[],
     profile: TransportMode = "walking",
     prefix = "routing/cells",
+    options?: IsochroneOptions,
   ): Promise<IsochroneResult> {
-    validateTransport(profile, bands);
+    const unit = options?.unit ?? "seconds";
+    validateTransport(profile, bands, unit);
+    validateSnapLimit(options?.snapLimitMeters);
     return this.enqueue(
       a,
       a,
       profile,
       prefix,
       bands,
+      unit,
+      options?.snapLimitMeters,
+      options?.signal,
     ) as Promise<IsochroneResult>;
   }
+
   private enqueue(
     a: Position,
     b: Position,
     profile: TransportMode,
     prefix: string,
     bands?: number[],
+    unit: IsochroneUnit = "seconds",
+    snapLimitMeters?: number,
+    signal?: AbortSignal,
   ) {
-    validateTransport(profile, bands);
-    const work = this.tail.then(() => this.run(a, b, profile, prefix, bands));
-    this.tail = work.catch(() => {});
-    return work;
+    validateTransport(profile, bands, unit);
+    validateSnapLimit(snapLimitMeters);
+    if (signal?.aborted) return Promise.reject(makeAbortError(signal));
+    const run = this.tail.then(() => {
+      if (signal?.aborted) throw makeAbortError(signal);
+      return this.run(
+        a,
+        b,
+        profile,
+        prefix,
+        bands,
+        unit,
+        snapLimitMeters,
+        signal,
+      );
+    });
+    this.tail = run.catch(() => {});
+    return raceAbort(run, signal);
   }
+
+  private async runWaypoints(
+    waypoints: Position[],
+    profile: TransportMode,
+    prefix: string,
+    snapLimitMeters?: number,
+    signal?: AbortSignal,
+  ): Promise<RouteResult> {
+    if (waypoints.length === 2) {
+      const single = (await this.run(
+        waypoints[0]!,
+        waypoints[1]!,
+        profile,
+        prefix,
+        undefined,
+        "seconds",
+        snapLimitMeters,
+        signal,
+      )) as RouteResult;
+      if (single.status === "found") {
+        return {
+          ...single,
+          waypoints,
+          legs: [
+            {
+              start: single.start,
+              end: single.end,
+              coordinates: single.coordinates,
+              meters: single.meters,
+              seconds: single.seconds ?? single.meters / (4.8 / 3.6),
+              visited: single.visited,
+              wayIds: single.wayIds,
+              maneuvers: single.maneuvers ?? [],
+            },
+          ],
+        };
+      }
+      return single;
+    }
+
+    const legs: RouteLeg[] = [];
+    const coordinates: Position[] = [];
+    const wayIds: string[] = [];
+    const maneuvers: Maneuver[] = [];
+    const combinedCells = new Map<
+      string,
+      RoutingProgress["cells"][number]["state"]
+    >();
+    let meters = 0;
+    let seconds = 0;
+    let visited = 0;
+    let computeMs = 0;
+    let fetchedBytes = 0;
+    let reusedCells = 0;
+    let graphCached = true;
+
+    for (let i = 0; i < waypoints.length - 1; i++) {
+      if (signal?.aborted) throw makeAbortError(signal);
+      const leg = (await this.run(
+        waypoints[i]!,
+        waypoints[i + 1]!,
+        profile,
+        prefix,
+        undefined,
+        "seconds",
+        snapLimitMeters,
+        signal,
+      )) as RouteResult;
+      computeMs += leg.computeMs;
+      fetchedBytes += leg.graphBytes;
+      graphCached &&= leg.graphCached;
+      if (leg.cells) {
+        reusedCells += leg.cells.reusedCells;
+        for (const c of leg.cells.cells) {
+          if (!combinedCells.has(c.key) || c.state === "loaded")
+            combinedCells.set(c.key, c.state);
+        }
+      }
+      if (leg.status !== "found") {
+        const mapped =
+          leg.status === "unsnappable"
+            ? {
+                ...leg,
+                waypointIndex: leg.endpoint === "start" ? i : i + 1,
+              }
+            : leg.status === "no-route"
+              ? { ...leg, legIndex: i }
+              : leg;
+        return {
+          ...mapped,
+          computeMs,
+          graphBytes: fetchedBytes,
+          graphCached,
+        };
+      }
+      const coordOffset =
+        coordinates.length > 0 ? coordinates.length - 1 : 0;
+      if (coordinates.length === 0) coordinates.push(...leg.coordinates);
+      else coordinates.push(...leg.coordinates.slice(1));
+      for (const w of leg.wayIds) {
+        if (wayIds[wayIds.length - 1] !== w) wayIds.push(w);
+      }
+      const legManeuvers = leg.maneuvers ?? [];
+      for (let mIdx = 0; mIdx < legManeuvers.length; mIdx++) {
+        const m = legManeuvers[mIdx]!;
+        const isIntermediateArrive =
+          i < waypoints.length - 2 && m.type === "arrive";
+        const isIntermediateDepart = i > 0 && m.type === "depart";
+        maneuvers.push({
+          ...m,
+          instruction: isIntermediateArrive
+            ? `Arrive at stop ${i + 1}`
+            : isIntermediateDepart
+              ? `Continue from stop ${i} (${m.instruction})`
+              : m.instruction,
+          coordinateIndex: coordOffset + m.coordinateIndex,
+        });
+      }
+      const legSeconds = leg.seconds ?? leg.meters / (4.8 / 3.6);
+      meters += leg.meters;
+      seconds += legSeconds;
+      visited += leg.visited;
+      legs.push({
+        start: leg.start,
+        end: leg.end,
+        coordinates: leg.coordinates,
+        meters: leg.meters,
+        seconds: legSeconds,
+        visited: leg.visited,
+        wayIds: leg.wayIds,
+        maneuvers: legManeuvers,
+      });
+    }
+
+    const progress: RoutingProgress = {
+      phase: "complete",
+      cells: [...combinedCells].map(([key, state]) => ({ key, state })),
+      fetchedBytes,
+      reusedCells,
+      loadedCells: combinedCells.size,
+      residentCells: this.kernel?.cell_count() ?? 0,
+      memoryBytes: this.kernel?.memory_bytes() ?? 0,
+      computeMs,
+      visited,
+    };
+    this.onProgress(progress);
+    return {
+      status: "found",
+      coordinates,
+      meters,
+      seconds,
+      visited,
+      start: legs[0]!.start,
+      end: legs[legs.length - 1]!.end,
+      wayIds,
+      maneuvers,
+      legs,
+      waypoints,
+      snapshot: this.snapshot,
+      profile,
+      computeMs,
+      graphCached,
+      graphBytes: fetchedBytes,
+      cells: progress,
+    };
+  }
+
   private async run(
     a: Position,
     b: Position,
     profile: TransportMode,
     prefix: string,
     bands?: number[],
+    unit: IsochroneUnit = "seconds",
+    snapLimitMeters = DEFAULT_SNAP_LIMIT_METERS,
+    signal?: AbortSignal,
   ): Promise<RouteResult | IsochroneResult> {
     if (this.dead) throw new Error("Router disposed");
+    if (signal?.aborted) throw makeAbortError(signal);
     if (!this.kernel) {
-      await this.initialize();
+      await raceAbort(this.initialize(), signal);
       if (this.dead) throw new Error("Router disposed");
+      if (signal?.aborted) throw makeAbortError(signal);
       this.kernel = CellWalkingRouter.with_limits(
         this.budget.cellBytes ?? 96 * 1024 * 1024,
         this.budget.searchStates ?? 250_000,
       );
     }
-    const signature = JSON.stringify([a, b, profile, prefix, bands]);
+    const signature = JSON.stringify([
+      a,
+      b,
+      profile,
+      prefix,
+      bands,
+      unit,
+      snapLimitMeters,
+    ]);
     this.prefix = prefix;
     this.profile = profile;
+    const noMld =
+      this.noOverlayZooms.has(`${prefix}:11`) &&
+      this.noOverlayZooms.has(`${prefix}:8`);
+    this.kernel.set_mld_enabled(!noMld);
     if (this.pending !== signature) {
       this.kernel.set_profile(
         ["walking", "cycling", "driving"].indexOf(profile),
       );
-      if (bands) this.kernel.begin_isochrone(...a, new Float64Array(bands));
-      else this.kernel.begin(...a, ...b);
+      this.kernel.set_snap_limit(snapLimitMeters);
+      if (bands) {
+        this.kernel.begin_isochrone_with_unit(
+          ...a,
+          new Float64Array(bands),
+          unit,
+        );
+      } else {
+        this.kernel.begin(...a, ...b);
+      }
       this.states.clear();
       this.fetched.clear();
       this.fetchedBytes = 0;
@@ -255,94 +685,132 @@ export class PagedRouter {
       this.visited = 0;
     }
     this.pending = signature;
-    while (!this.dead) {
-      const before = performance.now();
-      const step = JSON.parse(this.kernel.step()) as Step;
-      this.computeMs += performance.now() - before;
-      if ("visited" in step) this.visited = step.visited;
-      if (step.status === "complete" || step.status === "reachable") {
-        this.pending = undefined;
-        if ("visited" in step.result) this.visited = step.result.visited;
-        const progress = this.progress("complete");
-        return {
-          ...step.result,
-          snapshot: this.snapshot,
-          profile,
-          computeMs: this.computeMs,
-          graphCached: this.fetchedBytes === 0,
-          graphBytes: this.fetchedBytes,
-          cells: progress,
-        };
-      }
-      if (step.status === "budget-exceeded") {
-        this.pending = undefined;
-        return {
-          status: "budget-exceeded",
-          snapshot: this.snapshot,
-          profile,
-          computeMs: this.computeMs,
-          graphCached: this.fetchedBytes === 0,
-          graphBytes: this.fetchedBytes,
-          cells: this.progress("budget-exceeded"),
-        };
-      }
-      if (step.status === "need-blocks") {
-        const keys = step.keys.map((k) => this.address(k));
-        for (const key of keys) this.states.set(key, "loading");
-        this.progress("searching");
-        const missing: string[] = [];
-        let reason = "";
-        for (const key of keys) {
-          const data = await this.read(key);
-          if (this.dead) throw new Error("Router disposed");
-          this.fetchedBytes += data.fetchedBytes;
-          if (data.missing) {
-            missing.push(key);
-            reason = data.reason ?? "";
-            this.states.set(key, "missing");
-          } else if (data.empty) {
-            const p = key.split("/").slice(-2);
-            this.kernel.empty(+p[0]!, +p[1]!);
-            this.states.delete(key);
-          } else if (data.bytes) {
-            const view = new DataView(
-                data.bytes.buffer,
-                data.bytes.byteOffset,
-                data.bytes.byteLength,
-              ),
-              parts = key.split("/").slice(-2);
-            if (
-              data.bytes.length < 16 ||
-              view.getUint32(8, true) !== +parts[0]! ||
-              view.getUint32(12, true) !== +parts[1]!
-            )
-              throw new Error("Routing cell address mismatch");
-            const t = performance.now();
-            this.kernel.load(data.bytes);
-            this.computeMs += performance.now() - t;
-            this.states.set(key, data.fetchedBytes ? "loaded" : "cached");
-            if (data.fetchedBytes) this.fetched.add(key);
-          } else throw new Error("Invalid routing cell response");
-        }
-        if (missing.length)
+    let lastYield = performance.now();
+    try {
+      while (!this.dead) {
+        if (signal?.aborted) throw makeAbortError(signal);
+        const before = performance.now();
+        const step = JSON.parse(this.kernel.step()) as Step;
+        this.computeMs += performance.now() - before;
+        if ("visited" in step) this.visited = step.visited;
+        if (step.status === "complete" || step.status === "reachable") {
+          this.pending = undefined;
+          if ("visited" in step.result) this.visited = step.result.visited;
+          const progress = this.progress("complete");
           return {
-            status: "missing-data",
-            missing,
-            reason,
+            ...step.result,
             snapshot: this.snapshot,
             profile,
             computeMs: this.computeMs,
             graphCached: this.fetchedBytes === 0,
             graphBytes: this.fetchedBytes,
-            cells: this.progress("missing-data"),
+            cells: progress,
           };
+        }
+        if (step.status === "budget-exceeded") {
+          this.pending = undefined;
+          return {
+            status: "budget-exceeded",
+            snapshot: this.snapshot,
+            profile,
+            computeMs: this.computeMs,
+            graphCached: this.fetchedBytes === 0,
+            graphBytes: this.fetchedBytes,
+            cells: this.progress("budget-exceeded"),
+          };
+        }
+        if (step.status === "need-blocks") {
+          const keys = step.keys.map((k) => this.address(k));
+          for (const key of keys) this.states.set(key, "loading");
+          this.progress("searching");
+          // Fetch all needed frontier cells concurrently (up to FETCH_CONCURRENCY in parallel).
+          const reads = await raceAbort(
+            mapBounded(keys, FETCH_CONCURRENCY, signal, (key) =>
+              this.read(key),
+            ),
+            signal,
+          );
+          if (this.dead) throw new Error("Router disposed");
+          if (signal?.aborted) throw makeAbortError(signal);
+          const missing: string[] = [];
+          let reason = "";
+          for (let i = 0; i < keys.length; i++) {
+            const key = keys[i]!;
+            const data = reads[i]!;
+            this.fetchedBytes += data.fetchedBytes;
+            const parsed = parseRoutingCellKey(key);
+            if (data.missing) {
+              missing.push(key);
+              reason = data.reason ?? "";
+              this.states.set(key, "missing");
+            } else if (data.empty) {
+              if (!parsed) throw new Error("Invalid cell address");
+              if (data.noOverlay && (parsed.z === 11 || parsed.z === 8)) {
+                this.noOverlayZooms.add(`${this.prefix}:${parsed.z}`);
+                if (
+                  this.noOverlayZooms.has(`${this.prefix}:11`) &&
+                  this.noOverlayZooms.has(`${this.prefix}:8`)
+                ) {
+                  this.kernel.set_mld_enabled(false);
+                }
+              }
+              this.kernel.empty_at(parsed.z, parsed.x, parsed.y);
+              this.states.delete(key);
+            } else if (data.bytes) {
+              const view = new DataView(
+                data.bytes.buffer,
+                data.bytes.byteOffset,
+                data.bytes.byteLength,
+              );
+              if (
+                !parsed ||
+                data.bytes.length < 16 ||
+                view.getUint32(4, true) !== parsed.z ||
+                view.getUint32(8, true) !== parsed.x ||
+                view.getUint32(12, true) !== parsed.y
+              )
+                throw new Error("Routing cell address mismatch");
+              const t = performance.now();
+              this.kernel.load(data.bytes);
+              this.computeMs += performance.now() - t;
+              this.states.set(key, data.fetchedBytes ? "loaded" : "cached");
+              if (data.fetchedBytes) this.fetched.add(key);
+            } else throw new Error("Invalid routing cell response");
+          }
+          if (missing.length)
+            return {
+              status: "missing-data",
+              missing,
+              reason,
+              snapshot: this.snapshot,
+              profile,
+              computeMs: this.computeMs,
+              graphCached: this.fetchedBytes === 0,
+              graphBytes: this.fetchedBytes,
+              cells: this.progress("missing-data"),
+            };
+          lastYield = performance.now();
+          continue;
+        }
+        this.progress("searching");
+        // Avoid 4ms setTimeout clamping: only yield once our slice budget (~12ms) expires.
+        if (performance.now() - lastYield >= YIELD_SLICE_MS) {
+          await yieldTurn();
+          lastYield = performance.now();
+        }
       }
-      this.progress("searching");
-      // Yield between bounded WASM batches, including on the Bun server.
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      throw new Error("Router disposed");
+    } catch (e) {
+      if (signal?.aborted) {
+        // Cancel active search cleanly while keeping the 96 MiB WASM cell cache intact!
+        this.pending = undefined;
+        this.kernel?.cancel();
+        throw makeAbortError(signal);
+      }
+      throw e;
     }
-    throw new Error("Router disposed");
   }
+
   destroy() {
     this.dead = true;
     this.kernel?.free();

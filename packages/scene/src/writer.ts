@@ -10,18 +10,21 @@ import {
   type SceneIndex,
 } from "./automatic";
 const encoder = new TextEncoder();
-/** Emit independent, bounded evidence and geometry blocks. Shared water geometry is stored once. */
+/** Emit independent, spatially-ordered evidence pages with a compact name-prefix index.
+ * Shared water geometry is stored once. */
 export class SceneWriter {
   index: SceneIndex = {
-    version: 1,
+    version: 3,
     counts: { bridge: 0, island: 0 },
     pages: [],
+    prefixes: [],
   };
   private page: Anchor[] = [];
   private pack: Record<string, Geometry> = {};
   private packSize = 2;
   private packNo = 0;
   private assigned = new Map<string, number>();
+  private prefixPages = new Map<string, number[]>();
   constructor(readonly writer: BlockWriter) {}
   private async add(key: string, data: unknown) {
     await this.writer.add({ key, bytes: encoder.encode(JSON.stringify(data)) });
@@ -45,21 +48,37 @@ export class SceneWriter {
   }
   private async flush() {
     if (!this.page.length) return;
-    const first = this.page[0]!,
-      last = this.page.at(-1)!;
+    const first = this.page[0]!;
+    const pageNo = this.index.pages.length;
     const bounds: Box = [...first.bounds];
+    let named = 0;
+    let water = 0;
+    const pagePrefixes = new Set<string>();
     for (const a of this.page) {
       bounds[0] = Math.min(bounds[0], a.bounds[0]);
       bounds[1] = Math.min(bounds[1], a.bounds[1]);
       bounds[2] = Math.max(bounds[2], a.bounds[2]);
       bounds[3] = Math.max(bounds[3], a.bounds[3]);
+      if (a.name) {
+        named++;
+        const n = normalized(a.name);
+        if (n.length >= 1) {
+          pagePrefixes.add(n.slice(0, Math.min(3, n.length)));
+        }
+      }
+      if (a.matches > 0) water++;
     }
-    await this.add(pageKey(this.index.pages.length), this.page);
+    for (const prefix of pagePrefixes) {
+      let list = this.prefixPages.get(prefix);
+      if (!list) this.prefixPages.set(prefix, (list = []));
+      list.push(pageNo);
+    }
+    await this.add(pageKey(pageNo), this.page);
     this.index.pages.push({
       role: first.role,
       bounds,
-      first: normalized(first.name),
-      last: normalized(last.name),
+      named,
+      water,
     });
     this.page = [];
   }
@@ -75,6 +94,9 @@ export class SceneWriter {
   async finish() {
     await this.flush();
     if (this.packSize > 2) await this.add(packKey(this.packNo), this.pack);
+    this.index.prefixes = [...this.prefixPages.entries()].sort((a, b) =>
+      a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0,
+    );
     await this.add(ROOT, this.index);
     return this.index;
   }

@@ -8,9 +8,12 @@ import { link, open, rm } from "node:fs/promises";
 import { StreamWriter } from "../../cli/src/stream-writer";
 import { AtlasReader, FileSource } from "../../format/src/reader";
 import {
+  HEADER_SIZE,
   sha256,
+  spatialAddress,
   TRANSPORT_MODES,
   type Manifest,
+  type RoutingCellZoom,
   type TransportMode,
   type Block,
 } from "../../format/src/index";
@@ -103,10 +106,6 @@ export function routingAmendmentSelection(
     throw new Error(
       "Routing must come from the exact same source PBF snapshot.",
     );
-  if (target.routing)
-    throw new Error(
-      "This revision has legacy routing. Migrating an existing legacy graph is not supported by this additive amendment.",
-    );
   const graph = source.transport?.graphSnapshot ?? source.snapshot;
   if (
     target.transport &&
@@ -187,8 +186,8 @@ async function preparePlan(
   }
   const index = target.index;
   const payloadBytes =
-    index.header.fileLength -
-    index.header.payloadOffset -
+    index.header.indexOffset -
+    HEADER_SIZE -
     index.pages.reduce((n, p) => n + p.length, 0);
   // Directory overhead is estimated, not reserved. The writer enforces maxBytes exactly.
   const estimate =
@@ -306,7 +305,7 @@ export async function amendRouting(
         await checkSpace();
         lastSpace = performance.now();
       }
-      const start = reader.index.header.payloadOffset + b.offset;
+      const start = HEADER_SIZE + b.offset;
       const bytes = await reader.source.read(start, start + b.length, signal);
       if (bytes.length !== b.length || (await sha256(bytes)) !== b.hash)
         throw new Error(`Amendment source checksum mismatch: ${b.key}`);
@@ -315,18 +314,34 @@ export async function amendRouting(
           b.codec === "gzip"
             ? Bun.gunzipSync(bytes as Uint8Array<ArrayBuffer>)
             : bytes;
-        if (
-          raw.length < 36 ||
-          new TextDecoder().decode(raw.subarray(0, 4)) !==
-            profiles[mode]!.codec.toUpperCase()
-        )
-          throw new Error(`Invalid routing cell ${b.key}`);
-        const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength),
-          profile = profiles[mode]!;
-        profile.count++;
-        profile.nodes += v.getUint32(20, true);
-        profile.segments += v.getUint32(24, true);
-        profile.turns += v.getUint32(28, true);
+        const magic = new TextDecoder().decode(raw.subarray(0, 4)),
+          v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength),
+          profile = profiles[mode]!,
+          addr = spatialAddress(b.key);
+        if (addr && (addr.z === 11 || addr.z === 8)) {
+          if (
+            raw.length < 44 ||
+            magic !== "MLD1" ||
+            v.getUint32(4, true) !== addr.z ||
+            !(
+              profile.overlayCodec === "mld1" ||
+              profile.codec === "mld1" ||
+              profile.codec === "rcl4"
+            )
+          )
+            throw new Error(`Invalid MLD routing overlay cell ${b.key}`);
+          profile.count++;
+          const zooms = new Set<RoutingCellZoom>(profile.zooms ?? [profile.zoom]);
+          zooms.add(addr.z as RoutingCellZoom);
+          profile.zooms = [...zooms].sort((a, b) => b - a);
+        } else {
+          if (raw.length < 36 || magic !== profile.codec.toUpperCase())
+            throw new Error(`Invalid routing cell ${b.key}`);
+          profile.count++;
+          profile.nodes += v.getUint32(20, true);
+          profile.segments += v.getUint32(24, true);
+          profile.turns += v.getUint32(28, true);
+        }
       }
       await writer!.add({ ...b, bytes }, { compress: false });
       p.completed += bytes.length;

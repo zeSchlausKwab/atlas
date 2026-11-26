@@ -573,3 +573,49 @@ test("source object packing emits measured totals and distinguishes later index 
   expect(tags.total).toBe(0);
   expect(tags.stagePercent).toBeUndefined();
 });
+
+test("readObjects fetches geometry concurrently with bounded parallelism without dynamic model import", async () => {
+  // Build distinct objects large enough to span multiple packed geometry blocks
+  const objects: SourceObject[] = Array.from({ length: 18 }, (_, i) => ({
+    id: `way/${5000 + i}`,
+    tags: { natural: "wood", name: `Wood ${i}` },
+    geometry: {
+      type: "LineString",
+      coordinates: Array.from({ length: 1500 }, (__, k) => [
+        16.001 + i * 0.001 + k * 1e-6,
+        48.001 + k * 1e-6,
+      ]),
+    },
+    geometryStatus: "complete",
+  }));
+  const base = await fixture(objects);
+  let active = 0,
+    peak = 0;
+  const delayed = base.fork(
+    {},
+    {
+      read: async (start, end, sig) => {
+        active++;
+        peak = Math.max(peak, active);
+        try {
+          await new Promise((r) => setTimeout(r, 3));
+          return await base.source.read(start, end, sig);
+        } finally {
+          active--;
+        }
+      },
+    },
+  );
+  try {
+    const out = [];
+    for await (const obj of readObjects(delayed, [16, 48, 16.2, 48.2], true, signal())) {
+      out.push(obj);
+    }
+    expect(out).toHaveLength(18);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(6);
+  } finally {
+    delayed.dispose();
+    base.dispose();
+  }
+});

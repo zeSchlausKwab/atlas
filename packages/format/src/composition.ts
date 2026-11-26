@@ -13,6 +13,7 @@ export {
 export function memberKey(id: string, chunk: number) {
   return `members/${id}/26/${chunk}/0`;
 }
+const MAX_MEMBER_CONCURRENCY = 8;
 /** Range-readable embedded archive; parent blocks are hash-verified before use. */
 export class MemberSource implements ByteSource {
   constructor(
@@ -28,21 +29,54 @@ export class MemberSource implements ByteSource {
     )
       throw new Error("Invalid member byte range");
     const output = new Uint8Array(end - start);
-    for (let at = start; at < end; ) {
-      signal?.throwIfAborted();
-      const chunk = Math.floor(at / MEMBER_CHUNK_BYTES),
-        offset = at % MEMBER_CHUNK_BYTES;
-      const bytes = await this.parent.block(memberKey(this.member.id, chunk));
+    if (start === end) return output;
+    signal?.throwIfAborted();
+    const firstChunk = Math.floor(start / MEMBER_CHUNK_BYTES);
+    const lastChunk = Math.floor((end - 1) / MEMBER_CHUNK_BYTES);
+    const chunks: Array<{
+      chunk: number;
+      sliceStart: number;
+      sliceEnd: number;
+      destOffset: number;
+      expected: number;
+    }> = [];
+    for (let chunk = firstChunk; chunk <= lastChunk; chunk++) {
+      const chunkStart = chunk * MEMBER_CHUNK_BYTES;
       const expected = Math.min(
         MEMBER_CHUNK_BYTES,
-        this.member.bytes - chunk * MEMBER_CHUNK_BYTES,
+        this.member.bytes - chunkStart,
       );
-      if (bytes.length !== expected)
-        throw new Error("Truncated embedded Atlas member");
-      const length = Math.min(bytes.length - offset, end - at);
-      output.set(bytes.subarray(offset, offset + length), at - start);
-      at += length;
+      const from = Math.max(start, chunkStart);
+      const to = Math.min(end, chunkStart + expected);
+      chunks.push({
+        chunk,
+        sliceStart: from - chunkStart,
+        sliceEnd: to - chunkStart,
+        destOffset: from - start,
+        expected,
+      });
     }
+    for (let i = 0; i < chunks.length; i += MAX_MEMBER_CONCURRENCY) {
+      signal?.throwIfAborted();
+      const batch = chunks.slice(i, i + MAX_MEMBER_CONCURRENCY);
+      const settled = await Promise.allSettled(
+        batch.map(async (item) => {
+          const bytes = await this.parent.block(
+            memberKey(this.member.id, item.chunk),
+          );
+          if (bytes.length !== item.expected)
+            throw new Error("Truncated embedded Atlas member");
+          output.set(
+            bytes.subarray(item.sliceStart, item.sliceEnd),
+            item.destOffset,
+          );
+        }),
+      );
+      for (const outcome of settled) {
+        if (outcome.status === "rejected") throw outcome.reason;
+      }
+    }
+    signal?.throwIfAborted();
     return output;
   }
 }

@@ -53,15 +53,15 @@ export class OfflineControls {
     for (const id of ["routing", "search", "queries", "ai-scene"]) {
       const input = el<HTMLInputElement>(id);
       input.checked = false;
-      input.disabled = !m.capabilities.includes(
-        id === "routing"
-          ? "walking-routing"
-          : id === "search"
+      input.disabled =
+        id === "routing" ||
+        !m.capabilities.includes(
+          id === "search"
             ? "location-search"
             : id === "ai-scene"
               ? "ai-scene"
               : "peak-query",
-      );
+        );
       input.addEventListener(
         "change",
         () => {
@@ -183,10 +183,7 @@ export class OfflineControls {
     this.map.setSelection(this.polygon, !this.drawing);
     for (const id of ["name", "min", "max"])
       el<HTMLInputElement>(id).disabled = this.busy;
-    el<HTMLInputElement>("routing").disabled =
-      this.busy ||
-      !this.operations.enabled.has("routing") ||
-      !this.reader.index.manifest.routing;
+    el<HTMLInputElement>("routing").disabled = true;
     el<HTMLInputElement>("search").disabled =
       this.busy ||
       !this.operations.enabled.has("search") ||

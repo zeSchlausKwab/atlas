@@ -345,18 +345,15 @@ pub(crate) fn node_location(node: &osmpbfreader::Node) -> Option<Value> {
     )
 }
 
-pub(crate) fn way_feature(
-    way: &osmpbfreader::Way,
-    nodes: &crate::node_store::NodeStore,
-) -> Result<Option<Value>, ()> {
+pub(crate) fn way_class(way: &osmpbfreader::Way) -> Option<(u8, bool)> {
     let tag = |key: &str| way.tags.get(key).map(|v| v.as_str()).unwrap_or("");
     let highway = tag("highway");
     let closed = way.nodes.len() >= 4 && way.nodes.first() == way.nodes.last();
     let area = closed.then(|| areas::class(&way.tags)).flatten();
-    let (class, polygon) = if let Some(class) = area {
-        (class, true)
+    if let Some(class) = area {
+        Some((class, true))
     } else if !highway.is_empty() {
-        (
+        Some((
             if [
                 "motorway",
                 "motorway_link",
@@ -378,25 +375,29 @@ pub(crate) fn way_feature(
                 3
             },
             false,
-        )
+        ))
     } else if !tag("railway").is_empty() {
-        (6, false)
+        Some((6, false))
     } else if !tag("waterway").is_empty() {
-        (1, closed && tag("area") == "yes")
+        Some((1, closed && tag("area") == "yes"))
     } else {
-        return Ok(None);
-    };
-    let coordinates: Option<Vec<[f64; 2]>> = way
-        .nodes
-        .iter()
-        .map(|id| nodes.get(id).map(|n| n.0))
-        .collect();
+        None
+    }
+}
+
+pub(crate) fn way_feature_with_coords(
+    way: &osmpbfreader::Way,
+    class_and_poly: (u8, bool),
+    coordinates: Option<&[[f64; 2]]>,
+) -> Result<Option<Value>, ()> {
+    let (class, polygon) = class_and_poly;
     let Some(coordinates) = coordinates else {
         return Err(());
     };
     if coordinates.len() < 2 {
         return Ok(None);
     }
+    let tag = |key: &str| way.tags.get(key).map(|v| v.as_str()).unwrap_or("");
     let geometry = if polygon {
         json!({"type":"Polygon","coordinates":[coordinates]})
     } else {
@@ -410,4 +411,19 @@ pub(crate) fn way_feature(
     Ok(Some(
         json!({"type":"Feature","geometry":geometry,"properties":{"id":format!("way/{}",way.id.0),"class":class,"name":tag("name"),"tags":tags}}),
     ))
+}
+
+pub(crate) fn way_feature(
+    way: &osmpbfreader::Way,
+    nodes: &crate::node_store::NodeStore,
+) -> Result<Option<Value>, ()> {
+    let Some(class_and_poly) = way_class(way) else {
+        return Ok(None);
+    };
+    let coordinates: Option<Vec<[f64; 2]>> = way
+        .nodes
+        .iter()
+        .map(|id| nodes.get(id).map(|n| n.0))
+        .collect();
+    way_feature_with_coords(way, class_and_poly, coordinates.as_deref())
 }

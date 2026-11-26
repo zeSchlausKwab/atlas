@@ -3,7 +3,7 @@ use geo::{
     Area, Coord, LineString, MapCoords, MultiPolygon, Polygon, Simplify, SimplifyVwPreserve,
     Validation,
 };
-use osmpbfreader::{OsmObj, Tags};
+use osmpbfreader::{Node, OsmObj, Relation, Tags, Way};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 type Error = Box<dyn std::error::Error>;
@@ -50,18 +50,23 @@ impl WorldProfile {
                 || tag(tags, "landuse") == "reservoir"
                 || (tag(tags, "waterway") == "river" && !tag(tags, "name").is_empty()))
     }
+    pub fn selected_node(&self, n: &Node) -> bool {
+        self.places
+            && matches!(tag(&n.tags, "place"), "city" | "town")
+            && !tag(&n.tags, "name").is_empty()
+    }
+    pub fn selected_way(&self, w: &Way) -> bool {
+        self.boundary(&w.tags) || self.water(&w.tags)
+    }
+    pub fn selected_relation(&self, r: &Relation) -> bool {
+        matches!(tag(&r.tags, "type"), "multipolygon" | "boundary")
+            && (self.boundary(&r.tags) || self.water(&r.tags))
+    }
     pub fn selected(&self, object: &OsmObj) -> bool {
         match object {
-            OsmObj::Node(n) => {
-                self.places
-                    && matches!(tag(&n.tags, "place"), "city" | "town")
-                    && !tag(&n.tags, "name").is_empty()
-            }
-            OsmObj::Way(w) => self.boundary(&w.tags) || self.water(&w.tags),
-            OsmObj::Relation(r) => {
-                matches!(tag(&r.tags, "type"), "multipolygon" | "boundary")
-                    && (self.boundary(&r.tags) || self.water(&r.tags))
-            }
+            OsmObj::Node(n) => self.selected_node(n),
+            OsmObj::Way(w) => self.selected_way(w),
+            OsmObj::Relation(r) => self.selected_relation(r),
         }
     }
     /// Simplify before SQLite packing/tiling. Keep every polygon component and

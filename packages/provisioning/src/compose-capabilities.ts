@@ -1,7 +1,7 @@
 import { sameRoutingFederation } from "../../format/src/routing-contract";
 import { link, open, rm } from "node:fs/promises";
 import { AtlasReader, FileSource } from "../../format/src/reader";
-import { sha256, type Manifest, type Block } from "../../format/src/index";
+import { HEADER_SIZE, sha256, type Manifest, type Block } from "../../format/src/index";
 import { StreamWriter } from "../../cli/src/stream-writer";
 import { blockFamily, installedCapabilities } from "./families";
 import type { PreparationProgress } from "./selection";
@@ -47,7 +47,7 @@ export async function composeCapabilities(
     const total = target.index.blockCount + (addition?.index.blockCount ?? 0);
     const copy = async (reader: AtlasReader, b: Block) => {
       signal.throwIfAborted();
-      const start = reader.index.header.payloadOffset + b.offset;
+      const start = HEADER_SIZE + b.offset;
       const bytes = await reader.source.read(start, start + b.length, signal);
       if (bytes.length !== b.length || (await sha256(bytes)) !== b.hash)
         throw new Error(`Checksum mismatch: ${b.key}`);
@@ -225,7 +225,6 @@ export async function composeCapabilities(
       buildingHeights: has("tile:buildings")
         ? owner("tile:buildings").buildingHeights
         : undefined,
-      routing: undefined,
       transport: routingOwner
         ? {
             ...owner(routingOwner).transport!,

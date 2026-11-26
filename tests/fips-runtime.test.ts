@@ -359,7 +359,7 @@ test("FIPS invokes the same operation registry, including custom code, host revo
   }
 }, 15000);
 
-test("abandoned FIPS reads leave the queue while remaining shared callers and new tiles complete", async () => {
+test("abandoned FIPS reads cancel in-flight slots immediately while shared callers and new tiles complete on the same stream", async () => {
   const directory = await mkdtemp("/tmp/atlas-fips-cancel-"),
     peers = new Map<string, MemoryCarrier>();
   const payloads = [
@@ -378,6 +378,7 @@ test("abandoned FIPS reads leave the queue while remaining shared callers and ne
     getBlob: async (hash) => {
       requested.push(hash);
       if (requested.length === 2) entered.resolve();
+      if (hash === hashes[2]) return payloads[2]!;
       await release.promise;
       return payloads[hashes.indexOf(hash)] ?? null;
     },
@@ -386,6 +387,7 @@ test("abandoned FIPS reads leave the queue while remaining shared callers and ne
     transports: () => [new MemoryCarrier(peers)],
     bootstrap: [{ transport: "memory", addr: server.peerId }],
     timeoutMs: 3000,
+    maxConcurrentTransfers: 2,
   });
   const providers = [
     { peerId: server.peerId, seedUrls: ["wss://fixture.invalid/fips"] },
@@ -418,22 +420,144 @@ test("abandoned FIPS reads leave the queue while remaining shared callers and ne
       Array(128).fill("cancelled"),
     );
     expect(client.status().queuedTransfers).toBe(0);
-    // The active TCP streams retain their two slots until they settle; cancellation
-    // of one shared caller must not disconnect the other caller.
-    expect(client.status().activeTransfers).toBe(2);
+    // Per-read cancellation immediately frees the abandoned slot without tearing down
+    // the shared persistent stream or disconnecting the remaining shared caller.
+    await Promise.resolve();
+    expect(client.status().activeTransfers).toBe(1);
     const visible = client.fetchBlob(hashes[2]!, providers);
-    expect(client.status().queuedTransfers).toBe(1);
+    expect(client.status().queuedTransfers).toBe(0);
+    // Visible tile completes immediately on the freed slot even while hashes[0] is still gated!
+    expect(await visible).toEqual(payloads[2]);
     release.resolve();
     expect(await shared).toEqual(payloads[0]);
-    expect(await visible).toEqual(payloads[2]);
     expect(requested.sort()).toEqual([...hashes].sort());
     expect(client.status().queuedTransfers).toBe(0);
     expect(client.status().retries).toBe(0);
+    // Persistent stream remained alive across cancellation and serves subsequent reads without reconnecting.
     expect(await client.fetchBlob(hashes[1]!, providers)).toEqual(payloads[1]);
+    expect(client.status().tcpConnectionsOpened).toBe(1);
   } finally {
     release.resolve();
     await client.stop();
     await server.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 15000);
+
+test("multiplexed persistent FIPS streams reuse one TCP connection for concurrent blobs and RPCs, support custom ports, and race peers", async () => {
+  const directory = await mkdtemp("/tmp/atlas-fips-mux-"),
+    peers = new Map<string, MemoryCarrier>();
+  const blobs = new Map<string, Uint8Array>();
+  const hashes: string[] = [];
+  for (let i = 0; i < 16; i++) {
+    const payload = new Uint8Array(4096);
+    payload.fill(i + 1);
+    const hash = await sha256(payload);
+    blobs.set(hash, payload);
+    hashes.push(hash);
+  }
+  const root = "b".repeat(64);
+  const rpcCancelled = Promise.withResolvers<void>();
+  const slowRelease = Promise.withResolvers<void>();
+  const fastServer = await startFipsServer({
+    keyPath: `${directory}/fast-key`,
+    seedUrls: [],
+    servicePort: 41018,
+    rpcPort: 41019,
+    transports: [new MemoryCarrier(peers)],
+    getBlob: async (h) => blobs.get(h) ?? null,
+    rpc: async (req, _peer, signal) => {
+      if (req.path === "slow") {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => {
+            rpcCancelled.resolve();
+            resolve();
+          }, { once: true });
+        });
+        return { status: 200, body: { done: true } };
+      }
+      return { status: 200, body: { echo: req.body } };
+    },
+  });
+  // Slow peer that stalls indefinitely — racing must bypass it immediately!
+  const slowServer = await startFipsServer({
+    keyPath: `${directory}/slow-key`,
+    seedUrls: [],
+    servicePort: 41018,
+    transports: [new MemoryCarrier(peers)],
+    getBlob: async () => {
+      await slowRelease.promise;
+      return null;
+    },
+  });
+  const client = new FipsClient({
+    transports: () => [new MemoryCarrier(peers)],
+    bootstrap: [
+      { transport: "memory", addr: fastServer.peerId },
+      { transport: "memory", addr: slowServer.peerId },
+    ],
+    timeoutMs: 4000,
+  });
+  const fastProvider = {
+    peerId: fastServer.peerId,
+    seedUrls: ["wss://fixture.invalid/fips"],
+    servicePort: 41018,
+    rpcPort: 41019,
+  };
+  const slowProvider = {
+    peerId: slowServer.peerId,
+    seedUrls: ["wss://fixture.invalid/fips"],
+    servicePort: 41018,
+  };
+  try {
+    // 1. Default concurrency > 2 (8 concurrent) multiplexed over ONE persistent blob TCP connection on custom port 41018.
+    const batch1 = await Promise.all(
+      hashes.slice(0, 12).map((h) => client.fetchBlob(h, [fastProvider])),
+    );
+    for (let i = 0; i < 12; i++) expect(batch1[i]).toEqual(blobs.get(hashes[i]!)!);
+    // Sequential follow-ups reuse the exact same persistent stream.
+    for (let i = 12; i < 16; i++)
+      expect(await client.fetchBlob(hashes[i]!, [fastProvider])).toEqual(blobs.get(hashes[i]!)!);
+    expect(client.status().tcpConnectionsOpened).toBe(1);
+
+    // 2. Concurrent RPCs + per-RPC cancellation over ONE persistent RPC TCP connection on custom port 41019.
+    const cancelSlow = new AbortController();
+    const slowRpc = client
+      .request(fastProvider, { root, path: "slow", method: "POST" }, cancelSlow.signal)
+      .catch(() => "aborted");
+    const fastRpcs = await Promise.all(
+      Array.from({ length: 6 }, (_, i) =>
+        client.request(fastProvider, { root, path: "echo", method: "POST", body: { i } }),
+      ),
+    );
+    expect(fastRpcs.map((r) => (r.body as { echo: { i: number } }).echo.i)).toEqual([
+      0, 1, 2, 3, 4, 5,
+    ]);
+    cancelSlow.abort(new Error("RPC cancelled"));
+    expect(await slowRpc).toBe("aborted");
+    await rpcCancelled.promise;
+    // Persistent RPC stream stays alive after cancellation.
+    const afterCancel = await client.request(fastProvider, {
+      root,
+      path: "echo",
+      method: "POST",
+      body: { ok: true },
+    });
+    expect((afterCancel.body as { echo: { ok: boolean } }).echo.ok).toBe(true);
+    // 1 blob stream + 1 RPC stream = 2 total TCP connections for 24 total requests!
+    expect(client.status().tcpConnectionsOpened).toBe(2);
+
+    // 3. True multi-peer racing: slow provider listed FIRST does not stall fast provider!
+    const started = performance.now();
+    const raced = await client.fetchBlob(hashes[0]!, [slowProvider, fastProvider]);
+    const elapsedMs = performance.now() - started;
+    expect(raced).toEqual(blobs.get(hashes[0]!)!);
+    expect(elapsedMs).toBeLessThan(1500);
+  } finally {
+    slowRelease.resolve();
+    await client.stop();
+    await fastServer.stop();
+    await slowServer.stop();
     await rm(directory, { recursive: true, force: true });
   }
 }, 15000);

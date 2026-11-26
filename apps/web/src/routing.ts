@@ -1,9 +1,16 @@
 import { isRoutingCell } from "../../../packages/format/src/index";
 import type { RoutingProgress } from "../../../packages/routing/src/paged";
 import { OperationSession, executionText } from "./operations";
-import { type Position } from "../../../packages/routing/src/index";
+import {
+  DEFAULT_SNAP_LIMIT_METERS,
+  type Maneuver,
+  type Position,
+  type RouteResult,
+} from "../../../packages/routing/src/index";
 import { AtlasReader } from "../../../packages/format/src/reader";
 import type { WorkspaceMap } from "../../../packages/renderer/src/workspace-map";
+import { WorkerRouter } from "./worker-router";
+
 const element = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(id) as T;
 const button = (id: string) => element<HTMLButtonElement>(`route-${id}`);
@@ -11,14 +18,19 @@ const distance = (meters: number) =>
   meters >= 1000
     ? `${(meters / 1000).toFixed(2)} km`
     : `${Math.round(meters)} m`;
+
 export class RouteControls {
   private router: OperationSession;
+  private localWorker?: WorkerRouter;
+  private activeAbort?: AbortController;
   private points: [Position | null, Position | null] = [null, null];
   private names: [string, string] = [
     "Choose start on map",
     "Choose destination on map",
   ];
-  private picking: 0 | 1 | null = null;
+  private waypoints: Array<{ position: Position; name: string }> = [];
+  private snapLimitMeters = DEFAULT_SNAP_LIMIT_METERS;
+  private picking: 0 | 1 | "waypoint" | null = null;
   private busy = false;
   private mode: "device" | "server" = "device";
   private revision = 0;
@@ -27,6 +39,10 @@ export class RouteControls {
   private unsubscribeProgress?: () => void;
   private supported: boolean;
   private cells = new Map<string, { key: string; state: string }>();
+  private waypointsEl?: HTMLDivElement;
+  private addStopBtn?: HTMLButtonElement;
+  private snapSelect?: HTMLSelectElement;
+
   private progress(p: RoutingProgress) {
     this.cells = new Map(p.cells.map((c) => [c.key, c]));
     this.drawCells();
@@ -44,6 +60,7 @@ export class RouteControls {
     element("route-cell-metrics").textContent =
       `${p.loadedCells} cells used · ${p.reusedCells} reused · ${(p.fetchedBytes / 1e6).toFixed(2)} MB downloaded · ${(p.memoryBytes / 1048576).toFixed(1)} MiB estimated engine memory · ${p.computeMs.toFixed(0)} ms compute. ${this.reader.options.store?.available ? "Cached on this device (128 MiB limit)." : "Persistent storage unavailable; keep this tab open."}`;
   }
+
   private drawCells() {
     this.map.setRoutingCells(
       element<HTMLInputElement>("route-cell-overlay").checked
@@ -58,9 +75,8 @@ export class RouteControls {
     readonly operations: OperationSession,
   ) {
     this.router = operations;
-    this.supported =
-      reader.index.manifest.capabilities.includes("walking-routing") ||
-      !!reader.index.manifest.transport;
+    this.supported = !!reader.index.manifest.transport;
+    this.mountWaypointControls();
     const places = reader.index.manifest.places;
     const composed = operations.composed;
     const covered = (point: Position) =>
@@ -100,6 +116,8 @@ export class RouteControls {
     on("reverse", () => {
       this.points.reverse();
       this.names.reverse();
+      this.waypoints.reverse();
+      this.renderWaypoints();
       this.map.setEndpoints(...this.points);
       void this.calculate();
     });
@@ -112,6 +130,8 @@ export class RouteControls {
       if (!start || !b) return;
       this.points = [start.coordinates, b.coordinates];
       this.names = [start.name, b.name];
+      this.waypoints = [];
+      this.renderWaypoints();
       this.map.setEndpoints(...this.points);
       this.map.fitPositions([start.coordinates, b.coordinates]);
       void this.calculate();
@@ -129,12 +149,14 @@ export class RouteControls {
             element<HTMLSelectElement>("route-budget").value,
           ),
         });
+        this.localWorker?.dispose();
+        this.localWorker = undefined;
         this.profileChanged();
       },
       { signal: this.abort.signal },
     );
     on("cancel", () => {
-      operations.cancelRoute();
+      this.cancelActive();
       this.revision++;
       this.busy = false;
       this.update();
@@ -142,9 +164,7 @@ export class RouteControls {
       element("route-result").dataset.state = "cancelled";
     });
     element("route-cell-panel").hidden = !(
-      operations.composition ||
-      reader.index.manifest.routing?.cells ||
-      reader.index.manifest.transport
+      operations.composition || reader.index.manifest.transport
     );
     this.unsubscribeProgress = operations.subscribeProgress((p) => {
       if (!this.dead) this.progress(p);
@@ -166,6 +186,8 @@ export class RouteControls {
         [16.3124, 48.1859],
       ];
       this.names = ["Stephansplatz", "Schönbrunn"];
+      this.waypoints = [];
+      this.renderWaypoints();
       map.setEndpoints(...this.points);
       map.fitPositions(this.points.filter((p): p is Position => p !== null));
       void this.calculate();
@@ -184,6 +206,129 @@ export class RouteControls {
       element("route-hint").textContent =
         "This package has no walking graph. Rebuild it with the current generator.";
   }
+
+  private mountWaypointControls() {
+    const startBtn = document.getElementById("route-start");
+    const endpointsContainer = startBtn?.parentElement;
+    if (!endpointsContainer) return;
+
+    const list = document.createElement("div");
+    list.className = "route-waypoints";
+    list.id = "route-waypoints";
+    const endBtn = document.getElementById("route-end");
+    endpointsContainer.insertBefore(list, endBtn ?? null);
+    this.waypointsEl = list;
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.id = "route-add-stop";
+    addBtn.className = "text-button";
+    addBtn.textContent = "+ Add stop";
+    addBtn.addEventListener("click", () => this.pick("waypoint"), {
+      signal: this.abort.signal,
+    });
+    endpointsContainer.append(addBtn);
+    this.addStopBtn = addBtn;
+
+    const snapWrap = document.createElement("label");
+    snapWrap.className = "route-snap-limit";
+    snapWrap.textContent = "Snap radius ";
+    const select = document.createElement("select");
+    select.id = "route-snap-limit";
+    for (const meters of [150, 300, 500, 1000, 2000]) {
+      const opt = document.createElement("option");
+      opt.value = String(meters);
+      opt.textContent = meters >= 1000 ? `${meters / 1000} km` : `${meters} m`;
+      if (meters === DEFAULT_SNAP_LIMIT_METERS) opt.selected = true;
+      select.append(opt);
+    }
+    select.addEventListener(
+      "change",
+      () => {
+        this.setSnapLimit(Number(select.value));
+      },
+      { signal: this.abort.signal },
+    );
+    snapWrap.append(select);
+    endpointsContainer.append(snapWrap);
+    this.snapSelect = select;
+  }
+
+  private renderWaypoints() {
+    if (!this.waypointsEl) return;
+    this.waypointsEl.replaceChildren(
+      ...this.waypoints.map((wp, idx) => {
+        const row = document.createElement("div");
+        row.className = "route-waypoint-row";
+        const label = document.createElement("span");
+        label.textContent = `Stop ${idx + 1}: ${wp.name}`;
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "text-button";
+        remove.textContent = "×";
+        remove.setAttribute("aria-label", `Remove stop ${idx + 1}`);
+        remove.disabled = this.busy;
+        remove.addEventListener("click", () => this.removeWaypoint(idx), {
+          signal: this.abort.signal,
+        });
+        row.append(label, remove);
+        return row;
+      }),
+    );
+  }
+
+  addWaypoint(position: Position, name?: string) {
+    if (!this.supported) return;
+    this.waypoints.push({
+      position,
+      name: name ?? `${position[1].toFixed(5)}, ${position[0].toFixed(5)}`,
+    });
+    this.renderWaypoints();
+    this.update();
+    if (this.points[0] && this.points[1]) void this.calculate();
+  }
+
+  removeWaypoint(index: number) {
+    if (index < 0 || index >= this.waypoints.length) return;
+    this.waypoints.splice(index, 1);
+    this.renderWaypoints();
+    this.update();
+    if (this.points[0] && this.points[1]) void this.calculate();
+  }
+
+  setWaypoints(waypoints: Position[]) {
+    if (waypoints.length < 2) return;
+    const first = waypoints[0]!;
+    const last = waypoints[waypoints.length - 1]!;
+    this.points = [first, last];
+    this.names = [
+      `${first[1].toFixed(5)}, ${first[0].toFixed(5)}`,
+      `${last[1].toFixed(5)}, ${last[0].toFixed(5)}`,
+    ];
+    this.waypoints = waypoints.slice(1, -1).map((position) => ({
+      position,
+      name: `${position[1].toFixed(5)}, ${position[0].toFixed(5)}`,
+    }));
+    this.renderWaypoints();
+    this.map.setEndpoints(...this.points);
+    this.update();
+    void this.calculate();
+  }
+
+  setSnapLimit(meters: number) {
+    if (!Number.isFinite(meters) || meters < 1 || meters > 2000) return;
+    this.snapLimitMeters = meters;
+    if (this.snapSelect) this.snapSelect.value = String(meters);
+    if (this.points[0] && this.points[1] && !this.busy) void this.calculate();
+  }
+
+  private cancelActive() {
+    this.activeAbort?.abort();
+    this.activeAbort = undefined;
+    this.localWorker?.cancel();
+    this.operations.cancelRoute();
+  }
+
   profileChanged() {
     this.clear();
     this.map.setRoute(null);
@@ -191,6 +336,7 @@ export class RouteControls {
     this.drawCells();
     this.refresh();
   }
+
   refresh() {
     if (
       !this.operations.composed &&
@@ -199,7 +345,12 @@ export class RouteControls {
       button("example").textContent =
         `Try ${this.operations.profile === "driving" ? "Schottentor" : "Stephansplatz"} → Praterstern ↗`;
     element("route-proof").hidden = true;
-    if (this.busy) this.operations.cancelRoute();
+    if (this.busy) this.cancelActive();
+    const expectedSource = this.operations.composition ?? this.reader;
+    if (this.localWorker && this.localWorker.reader !== expectedSource) {
+      this.localWorker.dispose();
+      this.localWorker = undefined;
+    }
     this.revision++;
     this.busy = false;
     this.picking = null;
@@ -215,6 +366,7 @@ export class RouteControls {
     }
     element<HTMLSelectElement>("route-budget").disabled =
       this.mode === "server";
+    if (this.snapSelect) this.snapSelect.disabled = this.mode === "server";
     this.supported = this.operations.routingAvailable;
     const scope = element("route-composition-scope");
     scope.hidden = !this.operations.composed;
@@ -226,6 +378,7 @@ export class RouteControls {
     if (!this.supported) this.map.setRoute(null);
     this.update();
   }
+
   private update() {
     button("cancel").disabled = !this.busy;
     button("compare").disabled =
@@ -234,12 +387,21 @@ export class RouteControls {
       this.busy ||
       !this.points[0] ||
       !this.points[1] ||
+      this.waypoints.length > 0 ||
+      this.snapLimitMeters !== DEFAULT_SNAP_LIMIT_METERS ||
       !this.operations.remote ||
       this.reader.offline;
     for (const [i, id] of ["start", "end"].entries()) {
       button(id).disabled = !this.supported || this.busy;
       button(id).setAttribute("aria-pressed", String(this.picking === i));
       element(`route-${id}-label`).textContent = this.names[i]!;
+    }
+    if (this.addStopBtn) {
+      this.addStopBtn.disabled = !this.supported || this.busy;
+      this.addStopBtn.setAttribute(
+        "aria-pressed",
+        String(this.picking === "waypoint"),
+      );
     }
     button("example").disabled = !this.supported || this.busy;
     button("beyond").disabled = !this.supported || this.busy;
@@ -249,7 +411,11 @@ export class RouteControls {
         !this.supported || this.busy || !this.points[0] || !this.points[1];
     button("clear").disabled =
       !this.supported ||
-      (!this.points[0] && !this.points[1] && this.picking === null);
+      (!this.points[0] &&
+        !this.points[1] &&
+        this.waypoints.length === 0 &&
+        this.picking === null);
+    this.renderWaypoints();
     if (this.picking === null) this.map.endPicking("route");
     else
       this.map.beginPicking(
@@ -259,11 +425,19 @@ export class RouteControls {
           this.picking = null;
           this.update();
         },
-        `Choose ${this.picking === 0 ? "start A" : "destination B"} on the map. Drag to pan; Enter chooses the center; Escape cancels.`,
+        this.picking === "waypoint"
+          ? "Choose an intermediate stop on the map. Drag to pan; Enter chooses the center; Escape cancels."
+          : `Choose ${this.picking === 0 ? "start A" : "destination B"} on the map. Drag to pan; Enter chooses the center; Escape cancels.`,
       );
   }
+
   private choosePoint(position: Position) {
     if (this.picking === null || this.busy) return;
+    if (this.picking === "waypoint") {
+      this.picking = null;
+      this.addWaypoint(position);
+      return;
+    }
     const i = this.picking;
     element("route-proof").hidden = true;
     this.points[i] = position;
@@ -272,6 +446,7 @@ export class RouteControls {
     if (this.points[0] && this.points[1]) void this.calculate();
     else this.pick(i === 0 ? 1 : 0);
   }
+
   useLocation(i: 0 | 1, position: Position, name: string) {
     if (!this.supported) return;
     this.revision++;
@@ -285,12 +460,15 @@ export class RouteControls {
     if (this.points[0] && this.points[1]) void this.calculate();
     else this.pick(i === 0 ? 1 : 0);
   }
-  private pick(i: 0 | 1) {
+
+  private pick(i: 0 | 1 | "waypoint") {
     this.picking = this.picking === i ? null : i;
     const text =
       this.picking === null
         ? "Pick A and B on the map, or try the example."
-        : `Choose ${this.picking === 0 ? "start A" : "destination B"} on the map. Drag to pan; Enter chooses the map center.`;
+        : this.picking === "waypoint"
+          ? "Choose an intermediate stop on the map. Drag to pan; Enter chooses the map center."
+          : `Choose ${this.picking === 0 ? "start A" : "destination B"} on the map. Drag to pan; Enter chooses the map center.`;
     element("route-hint").textContent = text;
     this.update();
     if (this.picking !== null) {
@@ -299,21 +477,142 @@ export class RouteControls {
       this.map.canvas.focus({ preventScroll: true });
     }
   }
+
   private clear() {
-    this.operations.cancelRoute();
+    this.cancelActive();
     button("resume").hidden = true;
     element("route-proof").hidden = true;
     this.revision++;
     this.busy = false;
     this.points = [null, null];
     this.names = ["Choose start on map", "Choose destination on map"];
+    this.waypoints = [];
     this.picking = null;
+    this.renderWaypoints();
     this.map.setEndpoints(null, null);
     element("route-result").hidden = true;
     element("route-hint").textContent =
       "Pick A and B on the map, or try the example.";
     this.update();
   }
+
+  private renderManeuvers(maneuvers: Maneuver[]) {
+    const details = document.createElement("details");
+    details.className = "route-maneuvers-panel";
+    const summary = document.createElement("summary");
+    summary.textContent = `Turn-by-turn directions (${maneuvers.length} steps)`;
+    const list = document.createElement("ol");
+    list.className = "route-maneuvers";
+    for (const step of maneuvers) {
+      const li = document.createElement("li");
+      const meta =
+        step.type === "arrive"
+          ? ""
+          : ` · ${distance(step.meters)} (${Math.max(1, Math.round(step.seconds))} s)`;
+      li.textContent = `${step.instruction}${meta}`;
+      list.append(li);
+    }
+    details.append(summary, list);
+    return details;
+  }
+
+  private async runMultiStopOrCustom(
+    stops: Position[],
+    signal: AbortSignal,
+  ): Promise<RouteResult & { execution: { side: "device" | "server"; operation: string; computeMs: number; sourceBytes: number; responseBytes: number } }> {
+    const started = performance.now();
+    if (this.operations.mode === "device") {
+      this.localWorker ??= new WorkerRouter(
+        this.operations.composition ?? this.reader,
+        (p) => {
+          if (!this.dead) this.progress(p);
+        },
+        this.operations.routingBudget,
+      );
+      const result = await this.localWorker.routeWaypoints(
+        stops,
+        this.operations.profile,
+        { snapLimitMeters: this.snapLimitMeters, signal },
+      );
+      return {
+        ...result,
+        execution: {
+          side: "device",
+          operation: "route",
+          computeMs: performance.now() - started,
+          sourceBytes: result.graphBytes,
+          responseBytes: 0,
+        },
+      };
+    }
+    // Server mode: compose consecutive legs through OperationSession.
+    const coordinates: Position[] = [];
+    const wayIds: string[] = [];
+    const maneuvers: Maneuver[] = [];
+    let meters = 0;
+    let seconds = 0;
+    let visited = 0;
+    let responseBytes = 0;
+    let lastExec = {
+      side: "server" as const,
+      operation: "route",
+      computeMs: 0,
+      sourceBytes: 0,
+      responseBytes: 0,
+    };
+    let startSnap: Extract<RouteResult, { status: "found" }>["start"] | undefined;
+    let endSnap: Extract<RouteResult, { status: "found" }>["end"] | undefined;
+    let snapshot = this.reader.index.manifest.snapshot;
+    for (let i = 0; i < stops.length - 1; i++) {
+      signal.throwIfAborted();
+      const leg = await this.router.route(stops[i]!, stops[i + 1]!);
+      responseBytes += leg.execution.responseBytes;
+      lastExec = {
+        side: "server",
+        operation: "route",
+        computeMs: performance.now() - started,
+        sourceBytes: leg.execution.sourceBytes,
+        responseBytes,
+      };
+      snapshot = leg.snapshot;
+      if (leg.status !== "found") {
+        return { ...leg, execution: lastExec };
+      }
+      startSnap ??= leg.start;
+      endSnap = leg.end;
+      const offset = coordinates.length > 0 ? coordinates.length - 1 : 0;
+      if (coordinates.length === 0) coordinates.push(...leg.coordinates);
+      else coordinates.push(...leg.coordinates.slice(1));
+      for (const w of leg.wayIds) {
+        if (wayIds[wayIds.length - 1] !== w) wayIds.push(w);
+      }
+      for (const m of leg.maneuvers ?? []) {
+        maneuvers.push({ ...m, coordinateIndex: offset + m.coordinateIndex });
+      }
+      meters += leg.meters;
+      seconds += leg.seconds ?? leg.meters / (4.8 / 3.6);
+      visited += leg.visited;
+    }
+    return {
+      status: "found",
+      coordinates,
+      meters,
+      seconds,
+      visited,
+      start: startSnap!,
+      end: endSnap!,
+      wayIds,
+      maneuvers,
+      waypoints: stops,
+      snapshot,
+      profile: this.operations.profile,
+      computeMs: performance.now() - started,
+      graphCached: false,
+      graphBytes: 0,
+      execution: lastExec,
+    };
+  }
+
   private async calculate() {
     element("route-proof").hidden = true;
     button("resume").hidden = true;
@@ -333,13 +632,23 @@ export class RouteControls {
     box.textContent =
       this.operations.mode === "server"
         ? "Calculating on the server…"
-        : this.reader.cache.has("routing/walking")
-          ? "Calculating in WASM…"
-          : `Loading the ${this.operations.profile} network…`;
+        : `Loading the ${this.operations.profile} network…`;
     element("route-hint").textContent =
       "Routing uses the network independently of visible tiles.";
+    const controller = new AbortController();
+    this.activeAbort = controller;
     try {
-      const result = await this.router.route(this.points[0], this.points[1]);
+      const useExtended =
+        this.waypoints.length > 0 ||
+        this.snapLimitMeters !== DEFAULT_SNAP_LIMIT_METERS;
+      const stops: Position[] = [
+        this.points[0],
+        ...this.waypoints.map((w) => w.position),
+        this.points[1],
+      ];
+      const result = useExtended
+        ? await this.runMultiStopOrCustom(stops, controller.signal)
+        : await this.router.route(this.points[0], this.points[1]);
       if (this.dead || revision !== this.revision) return;
       if (result.cells && result.execution.side === "device")
         this.progress(result.cells);
@@ -350,7 +659,10 @@ export class RouteControls {
       box.dataset.state = result.status;
       if (result.status === "found") {
         const title = document.createElement("strong");
-        title.textContent = distance(result.meters);
+        title.textContent =
+          this.waypoints.length > 0
+            ? `${distance(result.meters)} (${stops.length} stops)`
+            : distance(result.meters);
         const time = document.createElement("p");
         time.className = "route-time";
         const minutes =
@@ -368,6 +680,9 @@ export class RouteControls {
         const snap = document.createElement("p");
         snap.textContent = `Snapped A ${Math.round(result.start.distanceMeters)} m / B ${Math.round(result.end.distanceMeters)} m to the network. Dotted offsets are excluded from distance and time.`;
         box.append(title, time, computation, snap);
+        if (result.maneuvers?.length) {
+          box.append(this.renderManeuvers(result.maneuvers));
+        }
         this.map.setRoute(result);
         this.map.fitRoute();
       } else if (result.status === "no-route") {
@@ -386,15 +701,18 @@ export class RouteControls {
       }
     } catch (e) {
       if (this.dead || revision !== this.revision) return;
+      if (e instanceof Error && e.name === "AbortError") return;
       box.dataset.state = "error";
       box.textContent = e instanceof Error ? e.message : String(e);
     } finally {
+      if (this.activeAbort === controller) this.activeAbort = undefined;
       if (!this.dead && revision === this.revision) {
         this.busy = false;
         this.update();
       }
     }
   }
+
   private async compare() {
     if (!this.points[0] || !this.points[1]) return;
     const revision = ++this.revision;
@@ -425,13 +743,15 @@ export class RouteControls {
       }
     }
   }
+
   destroy() {
     this.dead = true;
     this.revision++;
     this.abort.abort();
-
+    this.cancelActive();
+    this.localWorker?.dispose();
+    this.localWorker = undefined;
     this.unsubscribeProgress?.();
-    this.operations.cancelRoute();
     this.map.setRoutingCells([]);
     this.map.endPicking("route");
     for (const id of [

@@ -7,6 +7,7 @@ import {
   UPLOAD_CHUNK_BYTES,
 } from "../apps/server/archive-uploads";
 import { importArchive } from "../apps/server/archive-import";
+import { HEADER_SIZE } from "../packages/format/src/index";
 import { AtlasReader, FileSource } from "../packages/format/src/reader";
 import { pluginFixture } from "./helpers/plugin-fixture";
 async function setup() {
@@ -224,7 +225,7 @@ test("corrupt archives fail verification, remain resumable, and are never advert
   try {
     const bytes = new Uint8Array(s.fixture.bytes),
       block = (await s.fixture.reader.allBlocks())[0]!;
-    bytes[s.fixture.reader.index.header.payloadOffset + block.offset] ^= 255;
+    bytes[HEADER_SIZE + block.offset] ^= 255;
     const u = await s.create("corrupt.atlas", bytes.length);
     await s.call(`/${u.id}?offset=0`, "PUT", bytes);
     await s.call(`/${u.id}/finish`, "POST");

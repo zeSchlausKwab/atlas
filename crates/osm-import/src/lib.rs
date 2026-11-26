@@ -6,7 +6,7 @@ mod transport;
 mod transport_import;
 mod walking;
 pub use display::import as import_display;
-pub use transport_import::import as import_transport;
+pub use transport_import::{build_rcl4_and_mld_blocks, import as import_transport};
 
 mod graph_checkpoint;
 mod transport_partitioned;
@@ -17,6 +17,8 @@ mod source_store;
 pub use source_store::import as import_source_store;
 
 mod objects;
+mod tiler;
 mod world;
 mod world_select;
+pub use tiler::run as tile_display;
 pub use world_select::select as select_world;

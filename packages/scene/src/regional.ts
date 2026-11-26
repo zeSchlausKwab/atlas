@@ -3,6 +3,7 @@ import type { Manifest } from "../../format/src";
 import type { AtlasReader } from "../../format/src/reader";
 import type { DataFamily } from "../../format/src/families";
 import { validateDrawing } from "../../spatial/src/drawing";
+import { rootBlock } from "./automatic";
 import { readPath, readScene, type PathId } from "./reach";
 
 export const regionalFamily = "atlas/regional-scene";
@@ -64,7 +65,7 @@ export function hasRegion(m: Manifest) {
 async function load(reader: AtlasReader, key: string, max: number) {
   if (!hasRegion(reader.index.manifest))
     throw Error("This map has no compatible regional scene.");
-  const entry = reader.index.blocks.find((b) => b.key === prefix + key);
+  const entry = rootBlock(reader, prefix + key);
   if (!entry || Math.max(entry.length, entry.rawLength ?? 0) > max)
     throw Error("Missing or oversized regional scene block");
   return JSON.parse(new TextDecoder().decode(await reader.block(entry.key)));

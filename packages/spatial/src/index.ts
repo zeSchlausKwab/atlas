@@ -1,27 +1,20 @@
-import area from "@turf/area";
-import length from "@turf/length";
-import buffer from "@turf/buffer";
-import centroid from "@turf/centroid";
-import pointOnFeature from "@turf/point-on-feature";
-import intersects from "@turf/boolean-intersects";
-import pointInPolygon from "@turf/boolean-point-in-polygon";
-import intersect from "@turf/intersect";
-import union from "@turf/union";
-import difference from "@turf/difference";
-import distance from "@turf/distance";
-import nearestPointOnLine from "@turf/nearest-point-on-line";
-import convex from "@turf/convex";
-import bboxClip from "@turf/bbox-clip";
 import type {
   Feature,
   FeatureCollection,
   Geometry,
-  LineString,
-  MultiLineString,
   Polygon,
   MultiPolygon,
   Position,
 } from "geojson";
+import { ensureSpatialWasm } from "./wasm";
+
+export {
+  ensureSpatialWasm,
+  getSpatialWasmSync,
+  initSpatialWasm,
+  isSpatialWasmReady,
+  type SpatialWasm,
+} from "./wasm";
 
 export type Bounds = [number, number, number, number];
 export type Shape = Feature<Exclude<Geometry, { type: "GeometryCollection" }>>;
@@ -48,8 +41,11 @@ export interface SpatialInput {
   mode?: string;
   distanceMeters?: number;
   maxDistanceMeters?: number;
+  k?: number;
   bounds?: Bounds;
   cellMeters?: number;
+  sparse?: boolean;
+  preserveAttributes?: boolean;
   field?: string;
   excludeSameId?: boolean;
   invert?: boolean;
@@ -79,13 +75,18 @@ export function property(props: Properties | null, key: string): unknown {
 export const numeric = (v: unknown): v is number =>
   typeof v === "number" && Number.isFinite(v);
 export function boundsOf(f: Feature): Bounds {
+  return geometryBoundsOf(f.geometry);
+}
+export function geometryBoundsOf(g: Geometry): Bounds {
   const b: Bounds = [Infinity, Infinity, -Infinity, -Infinity];
-  coordinates(f.geometry).forEach((p) => {
-    b[0] = Math.min(b[0], p[0]!);
-    b[1] = Math.min(b[1], p[1]!);
-    b[2] = Math.max(b[2], p[0]!);
-    b[3] = Math.max(b[3], p[1]!);
-  });
+  for (const p of coordinates(g)) {
+    const x = p[0]!,
+      y = p[1]!;
+    if (x < b[0]) b[0] = x;
+    if (y < b[1]) b[1] = y;
+    if (x > b[2]) b[2] = x;
+    if (y > b[3]) b[3] = y;
+  }
   return b;
 }
 export function coordinates(g: Geometry): Position[] {
@@ -223,70 +224,8 @@ export class BoxTree {
 }
 const overlap = (a: Bounds, b: Bounds) =>
   a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1];
-function arcBounds(f: Feature): Bounds {
-  const b = boundsOf(f);
-  // A great-circle segment stays within its angular length of an endpoint.
-  // Padding latitude conservatively avoids pruning a north/south-bowing arc.
-  let span = 0;
-  for (const line of segments(f.geometry))
-    for (let i = 1; i < line.length; i++)
-      span = Math.max(
-        span,
-        Math.abs(line[i]![0]! - line[i - 1]![0]!) +
-          Math.abs(line[i]![1]! - line[i - 1]![1]!),
-      );
-  return [b[0], Math.max(-90, b[1] - span), b[2], Math.min(90, b[3] + span)];
-}
-function radiusBounds(p: Position, meters: number): Bounds {
-  const a = meters / 6371008.8,
-    lat = (p[1]! * Math.PI) / 180;
-  if (a >= Math.PI || Math.abs(lat) + a >= Math.PI / 2)
-    return [-180, -90, 180, 90];
-  const lon = (Math.asin(Math.sin(a) / Math.cos(lat)) * 180) / Math.PI,
-    d = (a * 180) / Math.PI;
-  if (p[0]! - lon < -180 || p[0]! + lon > 180)
-    return [-180, p[1]! - d, 180, p[1]! + d];
-  return [p[0]! - lon, p[1]! - d, p[0]! + lon, p[1]! + d];
-}
-function closest(p: Position, f: Feature): { meters: number; point: Position } {
-  const g = f.geometry;
-  if (polygon(f) && pointInPolygon(p, f)) return { meters: 0, point: p };
-  if (g.type === "Point")
-    return {
-      meters: distance(p, g.coordinates, { units: "meters" }),
-      point: g.coordinates,
-    };
-  if (g.type === "MultiPoint")
-    return g.coordinates
-      .map((q) => ({ meters: distance(p, q, { units: "meters" }), point: q }))
-      .sort((a, b) => a.meters - b.meters)[0]!;
-  const lines = segments(g);
-  const q = nearestPointOnLine(
-    { type: "MultiLineString", coordinates: lines },
-    p,
-    { units: "meters" },
-  );
-  return { meters: q.properties.pointDistance, point: q.geometry.coordinates };
-}
-async function merged(
-  features: Feature[],
-  tick: () => Promise<void>,
-): Promise<Surface | null> {
-  let out: Surface | null = null;
-  for (const f of features) {
-    if (!polygon(f))
-      throw new Error(
-        "Polygon overlay requires only Polygon/MultiPolygon inputs; use spatial_filter for points or lines",
-      );
-    out = out
-      ? union(fc([out, f]) as FeatureCollection<Polygon | MultiPolygon>)
-      : f;
-    await tick();
-  }
-  return out;
-}
 
-/** No I/O. All results retain source properties and explicit operation semantics. */
+/** No I/O. Backed by the shared Rust/WASM spatial kernel; retains source properties and semantics. */
 export async function spatialOperation(
   input: SpatialInput,
   source: FeatureCollection,
@@ -294,6 +233,7 @@ export async function spatialOperation(
   signal: AbortSignal,
   progress: (message: string) => void = () => {},
 ): Promise<Output> {
+  const wasm = await ensureSpatialWasm();
   let steps = 0,
     lastYield = performance.now();
   const tick = async () => {
@@ -318,40 +258,46 @@ export async function spatialOperation(
     ],
   };
   const out = result.collection.features;
+
   if (input.operation === "measure") {
-    for (const f of source.features) {
-      const isArea = polygon(f),
-        lines = segments(f.geometry);
-      const meters = lines.length
-        ? length(
-            {
-              type: "Feature",
-              properties: {},
-              geometry: { type: "MultiLineString", coordinates: lines },
-            },
-            { units: "meters" },
-          )
-        : null;
-      out.push(
-        derived(f, {
-          areaM2: isArea ? area(f) : null,
-          lengthM: isArea ? null : meters,
-          perimeterM: isArea ? meters : null,
-        }),
-      );
-      await tick();
+    if (source.features.length) {
+      const measured = JSON.parse(
+        wasm.measure_batch(
+          JSON.stringify(source.features.map((f) => f.geometry)),
+        ),
+      ) as Array<{
+        areaM2: number | null;
+        lengthM: number | null;
+        perimeterM: number | null;
+      }>;
+      for (let i = 0; i < source.features.length; i++) {
+        out.push(derived(source.features[i]!, measured[i]!));
+      }
     }
     result.units = { areaM2: "m²", lengthM: "m", perimeterM: "m" };
     result.notes.push(
       "Spherical area subtracts holes; perimeter includes hole boundaries. Non-applicable metrics are null. Sum of feature areas/lengths may double-count overlaps or parallel tracks.",
     );
   } else if (input.operation === "points") {
-    for (const f of source.features) {
-      const p = input.mode === "centroid" ? centroid(f) : pointOnFeature(f);
-      out.push(
-        derived(f, { pointMethod: input.mode ?? "surface" }, p.geometry),
-      );
-      await tick();
+    if (source.features.length) {
+      const mode = input.mode === "centroid" ? "centroid" : "surface";
+      const pts = JSON.parse(
+        wasm.points_batch(
+          JSON.stringify(source.features.map((f) => f.geometry)),
+          mode,
+        ),
+      ) as Array<[number, number] | null>;
+      for (let i = 0; i < source.features.length; i++) {
+        const pt = pts[i];
+        if (!pt) continue;
+        out.push(
+          derived(
+            source.features[i]!,
+            { pointMethod: input.mode ?? "surface" },
+            { type: "Point", coordinates: pt },
+          ),
+        );
+      }
     }
     result.notes.push(
       input.mode === "centroid"
@@ -360,83 +306,153 @@ export async function spatialOperation(
     );
   } else if (input.operation === "buffer") {
     positive(input.distanceMeters, "distanceMeters");
-    for (const f of source.features) {
-      const b = buffer(f, input.distanceMeters, { units: "meters", steps: 16 });
-      if (!b) throw new Error("Buffer failed for " + f.id);
-      out.push(derived(f, { bufferMeters: input.distanceMeters }, b.geometry));
-      await tick();
+    if (source.features.length) {
+      const buffered = JSON.parse(
+        wasm.buffer_batch(
+          JSON.stringify(source.features.map((f) => f.geometry)),
+          input.distanceMeters,
+          16,
+        ),
+      ) as Array<Polygon | MultiPolygon | null>;
+      for (let i = 0; i < source.features.length; i++) {
+        const geom = buffered[i];
+        if (!geom) throw new Error("Buffer failed for " + source.features[i]!.id);
+        out.push(
+          derived(
+            source.features[i]!,
+            { bufferMeters: input.distanceMeters },
+            geom,
+          ),
+        );
+      }
     }
     result.units = { bufferMeters: "m" };
     result.notes.push(
-      "Approximate geographic buffers using a projection per feature and polygonal arcs; not travel-time areas. Overlaps remain separate; union them for a single region.",
+      "Approximate geographic buffers using a local azimuthal equidistant projection per feature and bounded polygonal arcs; not travel-time areas. Overlaps remain separate; union them for a single region.",
     );
   } else if (input.operation === "overlay") {
-    if (input.mode !== "union" && !target)
+    const mode = input.mode ?? "intersection";
+    if (mode !== "union" && !target)
       throw new Error("Intersection and difference need another result");
-    const a = await merged(source.features, tick),
-      b = await merged(target?.features ?? [], tick);
-    let shape: Surface | null;
-    if (input.mode === "union")
-      shape =
-        a && b
-          ? union(fc([a, b]) as FeatureCollection<Polygon | MultiPolygon>)
-          : (a ?? b);
-    else if (input.mode === "difference")
-      shape =
-        a && b
-          ? difference(fc([a, b]) as FeatureCollection<Polygon | MultiPolygon>)
-          : a;
-    else {
-      if (!target) throw new Error("Intersection needs another result");
-      shape =
-        a && b
-          ? intersect(fc([a, b]) as FeatureCollection<Polygon | MultiPolygon>)
-          : null;
-    }
-    if (shape)
-      out.push({
-        ...shape,
-        id: "overlay",
-        properties: { operation: input.mode, areaM2: area(shape) },
-      });
-    result.units = { areaM2: "m²" };
-    result.notes.push(
-      "Each side is dissolved before the set operation. Overlay attributes describe the combined area; source identities remain in provenance.",
+    if (
+      source.features.some((f) => !polygon(f)) ||
+      (target?.features.some((f) => !polygon(f)) ?? false)
+    )
+      throw new Error(
+        "Polygon overlay requires only Polygon/MultiPolygon inputs; use spatial_filter for points or lines",
+      );
+    const srcJson = JSON.stringify(source.features.map((f) => f.geometry));
+    const tgtJson = JSON.stringify(
+      (target?.features ?? []).map((f) => f.geometry),
     );
-  } else if (input.operation === "clip") {
-    validBounds(input.bounds);
-    const box = rect(input.bounds);
-    for (const f of source.features) {
-      let shape: Feature | null = null;
-      if (polygon(f))
-        shape = intersect(
-          fc([f, box]) as FeatureCollection<Polygon | MultiPolygon>,
+    if (input.preserveAttributes && mode !== "union") {
+      const pieces = JSON.parse(
+        wasm.overlay_preserve(srcJson, tgtJson, mode),
+      ) as Array<{
+        sourceIndex: number;
+        targetIndex: number | null;
+        geometry: Polygon | MultiPolygon;
+        areaM2: number;
+      }>;
+      for (const piece of pieces) {
+        const src = source.features[piece.sourceIndex]!;
+        const tgt =
+          piece.targetIndex !== null
+            ? target!.features[piece.targetIndex]!
+            : undefined;
+        out.push(
+          derived(
+            src,
+            {
+              operation: mode,
+              sourceId: identity(src, piece.sourceIndex),
+              ...(tgt
+                ? {
+                    targetId: identity(tgt, piece.targetIndex!),
+                    targetProperties: tgt.properties ?? {},
+                  }
+                : {}),
+              areaM2: piece.areaM2,
+            },
+            piece.geometry,
+          ),
         );
-      else if (f.geometry.type === "Point")
-        shape = pointInPolygon(f as Feature<GeoJSON.Point>, box) ? f : null;
-      else if (f.geometry.type === "MultiPoint") {
-        const points = f.geometry.coordinates.filter((p) =>
-          pointInPolygon(p, box),
-        );
-        if (points.length)
-          shape = derived(f, {}, { type: "MultiPoint", coordinates: points });
-      } else {
-        const clipped = bboxClip(
-          f as Feature<LineString | MultiLineString>,
-          input.bounds,
-        );
-        if (coordinates(clipped.geometry).length) shape = clipped;
       }
-      if (shape) out.push(derived(f, { clipped: true }, shape.geometry));
-      await tick();
+      result.units = { areaM2: "m²" };
+      result.notes.push(
+        "Attribute-preserving polygon overlay computed via R-tree candidate indexing. Source attributes are preserved on each output polygon.",
+      );
+    } else {
+      const res = JSON.parse(
+        wasm.overlay_op(srcJson, tgtJson, mode),
+      ) as { geometry: Polygon | MultiPolygon | null; areaM2: number };
+      if (res.geometry)
+        out.push({
+          type: "Feature",
+          id: "overlay",
+          geometry: res.geometry,
+          properties: { operation: mode, areaM2: res.areaM2 },
+        });
+      result.units = { areaM2: "m²" };
+      result.notes.push(
+        "Each side is dissolved with balanced O(N log N) union before the set operation. Overlay attributes describe the combined area; source identities remain in provenance.",
+      );
+    }
+  } else if (input.operation === "clip") {
+    const hasTarget = Boolean(target && target.features.length > 0);
+    if (!hasTarget) validBounds(input.bounds);
+    else if (input.bounds) validBounds(input.bounds);
+    if (target && target.features.some((f) => !polygon(f)))
+      throw new Error(
+        "Polygon clipping mask must contain only Polygon/MultiPolygon inputs",
+      );
+    let maskGeoms: Array<Polygon | MultiPolygon>;
+    if (hasTarget && input.bounds) {
+      const intersected = JSON.parse(
+        wasm.overlay_op(
+          JSON.stringify(target!.features.map((f) => f.geometry)),
+          JSON.stringify([rect(input.bounds).geometry]),
+          "intersection",
+        ),
+      ) as { geometry: Polygon | MultiPolygon | null };
+      maskGeoms = intersected.geometry ? [intersected.geometry] : [];
+    } else if (hasTarget) {
+      maskGeoms = target!.features.map((f) => f.geometry as Polygon | MultiPolygon);
+    } else {
+      maskGeoms = [rect(input.bounds!).geometry];
+    }
+    if (source.features.length && maskGeoms.length) {
+      const clipped = JSON.parse(
+        wasm.clip_batch(
+          JSON.stringify(source.features.map((f) => f.geometry)),
+          JSON.stringify(maskGeoms),
+        ),
+      ) as Array<Geometry | null>;
+      for (let i = 0; i < source.features.length; i++) {
+        const g = clipped[i];
+        if (g) out.push(derived(source.features[i]!, { clipped: true }, g));
+      }
     }
     result.notes.push(
-      "Geometry clipped to the requested rectangle; measurement afterwards applies to clipped geometry.",
+      hasTarget
+        ? "Geometry clipped to the supplied polygon/isochrone mask; measurement afterwards applies to clipped geometry."
+        : "Geometry clipped to the requested rectangle; measurement afterwards applies to clipped geometry.",
     );
   } else if (input.operation === "hull") {
-    const shape = convex(source);
-    if (shape)
-      out.push({ ...shape, id: "hull", properties: { areaM2: area(shape) } });
+    if (source.features.length) {
+      const res = JSON.parse(
+        wasm.convex_hull_batch(
+          JSON.stringify(source.features.map((f) => f.geometry)),
+        ),
+      ) as { geometry: Polygon | null; areaM2: number };
+      if (res.geometry)
+        out.push({
+          type: "Feature",
+          id: "hull",
+          geometry: res.geometry,
+          properties: { areaM2: res.areaM2 },
+        });
+    }
     result.units = { areaM2: "m²" };
     result.notes.push(
       "Convex hull can include large gaps and is not actual coverage; collinear/fewer-than-three distinct vertices yield an empty result.",
@@ -444,50 +460,115 @@ export async function spatialOperation(
   } else if (input.operation === "nearest") {
     if (!target) throw new Error("Nearest needs a target result");
     positive(input.maxDistanceMeters, "maxDistanceMeters");
-    const tree = new BoxTree(
-      target.features.map((f, index) => ({ box: arcBounds(f), index })),
+    const k = input.k ?? 1;
+    if (!Number.isInteger(k) || k < 1)
+      throw new Error("k must be a positive integer");
+    const tgtIds = target.features.map((f, i) => identity(f, i));
+    const srcIds = source.features.map((f, i) => identity(f, i));
+    const index = new wasm.WasmSpatialIndex(
+      JSON.stringify(target.features.map((f) => f.geometry)),
+      JSON.stringify(tgtIds),
     );
     let matched = 0,
       candidates = 0;
-    for (let index = 0; index < source.features.length; index++) {
-      const f = source.features[index]!,
-        p = pointOnFeature(f).geometry.coordinates;
-      let best: { i: number; meters: number; point: Position } | undefined;
-      for (const i of tree.search(radiusBounds(p, input.maxDistanceMeters))) {
-        const other = target.features[i]!;
-        if (input.excludeSameId && identity(other, i) === identity(f, index))
-          continue;
-        const d = closest(p, other);
-        candidates++;
-        if (
-          d.meters <= input.maxDistanceMeters &&
-          (!best ||
-            d.meters < best.meters ||
-            (d.meters === best.meters &&
-              identity(other, i) < identity(target.features[best.i]!, best.i)))
-        )
-          best = { i, ...d };
-        await tick();
-      }
-      if (best) matched++;
-      const other = best ? target.features[best.i] : null;
-      out.push(
-        derived(
-          f,
-          {
-            nearestId: other ? identity(other, best!.i) : null,
-            nearestName: other?.properties?.name ?? null,
-            distanceM: best?.meters ?? null,
-            nearestPoint: best?.point ?? null,
-            originPoint: p,
-            matched: !!best,
-          },
-          input.mode === "connectors" && best
-            ? { type: "LineString", coordinates: [p, best.point] }
-            : f.geometry,
+    try {
+      const batch = JSON.parse(
+        index.knn_batch(
+          JSON.stringify(source.features.map((f) => f.geometry)),
+          JSON.stringify(srcIds),
+          k,
+          input.maxDistanceMeters,
+          Boolean(input.excludeSameId),
         ),
-      );
-      await tick();
+      ) as Array<{
+        originPoint: Position;
+        hits: Array<{
+          targetIndex: number;
+          distanceM: number;
+          nearestPoint: Position;
+        }>;
+        candidateChecks: number;
+      }>;
+      for (let i = 0; i < source.features.length; i++) {
+        const f = source.features[i]!;
+        const entry = batch[i]!;
+        candidates += entry.candidateChecks;
+        if (entry.hits.length) matched++;
+        if (k > 1 && input.mode === "connectors") {
+          if (!entry.hits.length) {
+            out.push(
+              derived(f, {
+                rank: null,
+                nearestId: null,
+                nearestName: null,
+                distanceM: null,
+                nearestPoint: null,
+                originPoint: entry.originPoint,
+                matched: false,
+              }),
+            );
+          } else {
+            for (let r = 0; r < entry.hits.length; r++) {
+              const hit = entry.hits[r]!;
+              const other = target.features[hit.targetIndex]!;
+              out.push(
+                derived(
+                  f,
+                  {
+                    rank: r + 1,
+                    nearestId: tgtIds[hit.targetIndex]!,
+                    nearestName: other.properties?.name ?? null,
+                    distanceM: hit.distanceM,
+                    nearestPoint: hit.nearestPoint,
+                    originPoint: entry.originPoint,
+                    matched: true,
+                  },
+                  {
+                    type: "LineString",
+                    coordinates: [entry.originPoint, hit.nearestPoint],
+                  },
+                ),
+              );
+            }
+          }
+          continue;
+        }
+        const best = entry.hits[0];
+        const other = best ? target.features[best.targetIndex] : null;
+        out.push(
+          derived(
+            f,
+            {
+              nearestId: best ? tgtIds[best.targetIndex]! : null,
+              nearestName: other?.properties?.name ?? null,
+              distanceM: best?.distanceM ?? null,
+              nearestPoint: best?.nearestPoint ?? null,
+              originPoint: entry.originPoint,
+              matched: Boolean(best),
+              ...(k > 1
+                ? {
+                    matchCount: entry.hits.length,
+                    nearestMatches: entry.hits.map((h, r) => ({
+                      rank: r + 1,
+                      id: tgtIds[h.targetIndex]!,
+                      name: target.features[h.targetIndex]!.properties?.name ?? null,
+                      distanceM: h.distanceM,
+                      point: h.nearestPoint,
+                    })),
+                  }
+                : {}),
+            },
+            input.mode === "connectors" && best
+              ? {
+                  type: "LineString",
+                  coordinates: [entry.originPoint, best.nearestPoint],
+                }
+              : f.geometry,
+          ),
+        );
+      }
+    } finally {
+      index.free();
     }
     result.summary = {
       ...result.summary,
@@ -495,61 +576,91 @@ export async function spatialOperation(
       unmatched: source.features.length - matched,
       candidateChecks: candidates,
       maxDistanceMeters: input.maxDistanceMeters,
+      ...(k > 1 ? { k } : {}),
     };
     result.units = { distanceM: "m" };
     result.notes.push(
-      "Spherical straight-line distance from each source's representative point to target geometry, not footprint-to-footprint or route distance. Inside a target polygon gives zero. Null means no retained target within the requested radius; it is not a real-world absence. Connector mode retains unmatched source shapes.",
+      "Spherical straight-line distance from each source's representative point to target geometry using best-first spatial index traversal, not footprint-to-footprint or route distance. Inside a target polygon gives zero. Null means no retained target within the requested radius; it is not a real-world absence. Connector mode retains unmatched source shapes.",
     );
   } else if (input.operation === "join" || input.operation === "filter") {
     if (!target) throw new Error("Spatial relation needs another result");
-    const tree = new BoxTree(
-      target.features.map((f, index) => ({ box: boundsOf(f), index })),
-    );
-    let pairs = 0;
+    const predicate = input.mode ?? "intersects";
+    const dwithinM =
+      predicate === "dwithin"
+        ? (input.distanceMeters ?? input.maxDistanceMeters)
+        : 0;
+    if (predicate === "dwithin") positive(dwithinM, "distanceMeters");
     if (
-      input.mode === "representative_within" &&
+      predicate === "representative_within" &&
       target.features.some((f) => !polygon(f))
     )
       throw new Error("representative_within requires polygon targets");
-    for (let index = 0; index < source.features.length; index++) {
-      const f = source.features[index]!,
-        p =
-          input.mode === "representative_within"
-            ? pointOnFeature(f)
-            : undefined;
-      const matches: number[] = [];
-      for (const i of tree.search(boundsOf(p ?? f))) {
-        const other = target.features[i]!;
-        if (input.excludeSameId && identity(f, index) === identity(other, i))
-          continue;
-        if (p ? pointInPolygon(p, other as Surface) : intersects(f, other))
-          matches.push(i);
-        await tick();
+
+    const tgtIds = target.features.map((f, i) => identity(f, i));
+    const srcIds = source.features.map((f, i) => identity(f, i));
+    const index = new wasm.WasmSpatialIndex(
+      JSON.stringify(target.features.map((f) => f.geometry)),
+      JSON.stringify(tgtIds),
+    );
+    let pairs = 0;
+    try {
+      if (input.operation === "join") {
+        const joined = JSON.parse(
+          index.spatial_join(
+            JSON.stringify(source.features.map((f) => f.geometry)),
+            JSON.stringify(srcIds),
+            predicate,
+            dwithinM ?? 0,
+            Boolean(input.excludeSameId),
+          ),
+        ) as { matches: number[][]; totalPairs: number };
+        pairs = joined.totalPairs;
+        for (let i = 0; i < source.features.length; i++) {
+          const matches = joined.matches[i]!;
+          out.push(
+            derived(source.features[i]!, {
+              matchCount: matches.length,
+              matchIds: matches.map((ti) => tgtIds[ti]!),
+              ...(input.field
+                ? aggregate(
+                    matches.map((ti) =>
+                      property(target.features[ti]!.properties, input.field!),
+                    ),
+                  )
+                : {}),
+            }),
+          );
+        }
+      } else {
+        const filtered = JSON.parse(
+          index.spatial_filter(
+            JSON.stringify(source.features.map((f) => f.geometry)),
+            JSON.stringify(srcIds),
+            predicate,
+            dwithinM ?? 0,
+            Boolean(input.excludeSameId),
+            Boolean(input.invert),
+          ),
+        ) as { matchedIndices: number[]; candidateChecks: number };
+        pairs = filtered.matchedIndices.length;
+        for (const i of filtered.matchedIndices) {
+          out.push(source.features[i]!);
+        }
       }
-      matches.sort((a, b) => a - b);
-      pairs += matches.length;
-      if (input.operation === "join")
-        out.push(
-          derived(f, {
-            matchCount: matches.length,
-            matchIds: matches.map((i) => identity(target.features[i]!, i)),
-            ...(input.field
-              ? aggregate(
-                  matches.map((i) =>
-                    property(target.features[i]!.properties, input.field!),
-                  ),
-                )
-              : {}),
-          }),
-        );
-      else if (Boolean(matches.length) !== Boolean(input.invert)) out.push(f);
-      await tick();
+    } finally {
+      index.free();
     }
     result.summary = { ...result.summary, pairs, outputCount: out.length };
     result.notes.push(
-      input.mode === "representative_within"
+      predicate === "representative_within"
         ? "Source representative points inside/on target polygons; polygon holes excluded."
-        : "Geometry intersection includes touching boundaries and line crossings. Whole source features are retained; this is not clipping.",
+        : predicate === "dwithin"
+          ? `Retained features within ${dwithinM} m straight-line distance of target geometry.`
+          : predicate === "contains" ||
+              predicate === "within" ||
+              predicate === "touches"
+            ? `DE-9IM spatial predicate '${predicate}' evaluated via R-tree candidate indexing. Whole source features are retained.`
+            : "Geometry intersection includes touching boundaries and line crossings. Whole source features are retained; this is not clipping.",
     );
     if (input.field)
       result.notes.push(
@@ -558,74 +669,76 @@ export async function spatialOperation(
   } else if (input.operation === "grid") {
     validBounds(input.bounds);
     positive(input.cellMeters, "cellMeters");
-    const b = input.bounds,
-      lat = (((b[1] + b[3]) / 2) * Math.PI) / 180;
-    const dy = ((input.cellMeters / 6371008.8) * 180) / Math.PI,
-      dx = dy / Math.cos(lat);
-    const cols = Math.ceil((b[2] - b[0]) / dx),
-      rows = Math.ceil((b[3] - b[1]) / dy);
-    if (!Number.isSafeInteger(cols * rows))
-      throw new Error("Grid dimensions exceed numeric precision");
-    const buckets = new Map<number, number[]>();
-    let outside = 0;
-    for (let i = 0; i < source.features.length; i++) {
-      const p = pointOnFeature(source.features[i]!).geometry.coordinates;
-      if (p[0]! < b[0] || p[0]! > b[2] || p[1]! < b[1] || p[1]! > b[3])
-        outside++;
-      else {
-        const x = Math.min(cols - 1, Math.floor((p[0]! - b[0]) / dx)),
-          y = Math.min(rows - 1, Math.floor((p[1]! - b[1]) / dy)),
-          key = y * cols + x;
-        const list = buckets.get(key) ?? [];
-        list.push(i);
-        buckets.set(key, list);
-      }
-      await tick();
+    const mode = input.mode ?? "rect";
+    const isHex = mode === "hex" || mode === "hexagon";
+    const sparse = input.sparse ?? isHex;
+    const gridOut = JSON.parse(
+      wasm.grid_aggregate(
+        JSON.stringify(source.features.map((f) => f.geometry)),
+        input.bounds[0],
+        input.bounds[1],
+        input.bounds[2],
+        input.bounds[3],
+        input.cellMeters,
+        mode,
+        sparse,
+      ),
+    ) as {
+      cells: Array<{
+        id: string;
+        geometry: Polygon;
+        featureIndices: number[];
+        areaM2: number;
+        densityPerKm2: number;
+      }>;
+      assigned: number;
+      outside: number;
+      columns: number;
+      rows: number;
+      sparse: boolean;
+      shape: string;
+    };
+    for (const cell of gridOut.cells) {
+      out.push({
+        type: "Feature",
+        id: cell.id,
+        geometry: cell.geometry,
+        properties: {
+          count: cell.featureIndices.length,
+          areaM2: cell.areaM2,
+          densityPerKm2: cell.densityPerKm2,
+          ...(input.field
+            ? aggregate(
+                cell.featureIndices.map((i) =>
+                  property(source.features[i]!.properties, input.field!),
+                ),
+              )
+            : {}),
+        },
+      });
     }
-    for (let y = 0; y < rows; y++)
-      for (let x = 0; x < cols; x++) {
-        const cell = rect([
-            b[0] + x * dx,
-            b[1] + y * dy,
-            Math.min(b[2], b[0] + (x + 1) * dx),
-            Math.min(b[3], b[1] + (y + 1) * dy),
-          ]),
-          ids = buckets.get(y * cols + x) ?? [],
-          areaM2 = area(cell);
-        out.push({
-          ...cell,
-          id: `cell-${x}-${y}`,
-          properties: {
-            count: ids.length,
-            areaM2,
-            densityPerKm2: ids.length / (areaM2 / 1e6),
-            ...(input.field
-              ? aggregate(
-                  ids.map((i) =>
-                    property(source.features[i]!.properties, input.field!),
-                  ),
-                )
-              : {}),
-          },
-        });
-        await tick();
-      }
     result.units = { areaM2: "m²", densityPerKm2: "features/km²" };
     result.summary = {
       ...result.summary,
-      assigned: source.features.length - outside,
-      outside,
-      columns: cols,
-      rows,
+      assigned: gridOut.assigned,
+      outside: gridOut.outside,
+      columns: gridOut.columns,
+      rows: gridOut.rows,
+      sparse: gridOut.sparse,
+      shape: gridOut.shape,
     };
     result.notes.push(
-      "Each feature assigned once by representative surface point, not by intersected area or clipped line length. Approximate metre-sized geographic cells at the bounds' mid-latitude; density uses each cell's spherical area. Empty cells are zero retained observations, not proof of complete source coverage.",
+      sparse
+        ? "Each feature assigned once by representative surface point into sparse occupied cells (empty cells omitted). Approximate metre-sized geographic cells at the bounds' mid-latitude; density uses each cell's spherical area."
+        : "Each feature assigned once by representative surface point, not by intersected area or clipped line length. Approximate metre-sized geographic cells at the bounds' mid-latitude; density uses each cell's spherical area. Empty cells are zero retained observations, not proof of complete source coverage.",
     );
   } else throw new Error("Unknown spatial operation");
+
   signal.throwIfAborted();
   result.summary.outputCount = out.length;
   return result;
 }
+
 export function aggregate(values: unknown[]) {
   const numbers = values.filter(numeric);
   let sum = 0,

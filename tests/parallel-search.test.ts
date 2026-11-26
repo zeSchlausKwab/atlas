@@ -61,7 +61,8 @@ test("parallel index is byte-identical to serial search across shard boundaries,
   };
   try {
     const serial = await build(1);
-    for (const workers of [3, 6]) expect(await build(workers)).toEqual(serial);
+    // Include workers=12 (> SQLITE_MAX_ATTACHED=10) to verify k-way streaming merge scales past 10 shards.
+    for (const workers of [3, 6, 12]) expect(await build(workers)).toEqual(serial);
     expect(await build(3, 0)).toEqual(await build(1, 0));
     const data = await encodePackage(
       {

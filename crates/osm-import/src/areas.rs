@@ -219,6 +219,109 @@ fn contains(ring: &Ring, p: [f64; 2]) -> bool {
     }
     yes
 }
+fn ring_bbox(ring: &Ring) -> [f64; 4] {
+    let mut b = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for p in ring {
+        b[0] = b[0].min(p[0]);
+        b[1] = b[1].min(p[1]);
+        b[2] = b[2].max(p[0]);
+        b[3] = b[3].max(p[1]);
+    }
+    b
+}
+fn bbox_contains(b: [f64; 4], p: [f64; 2]) -> bool {
+    p[0] >= b[0] && p[0] <= b[2] && p[1] >= b[1] && p[1] <= b[3]
+}
+fn point_on_ring_boundary(ring: &Ring, p: [f64; 2]) -> bool {
+    const EPS: f64 = 1e-12;
+    for edge in ring.windows(2) {
+        let (a, b) = (edge[0], edge[1]);
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len_sq = dx * dx + dy * dy;
+        if len_sq == 0.0 {
+            if (p[0] - a[0]).hypot(p[1] - a[1]) <= EPS {
+                return true;
+            }
+            continue;
+        }
+        let min_x = a[0].min(b[0]) - EPS;
+        let max_x = a[0].max(b[0]) + EPS;
+        let min_y = a[1].min(b[1]) - EPS;
+        let max_y = a[1].max(b[1]) + EPS;
+        if p[0] < min_x || p[0] > max_x || p[1] < min_y || p[1] > max_y {
+            continue;
+        }
+        let cross = ((p[0] - a[0]) * dy - (p[1] - a[1]) * dx).abs();
+        if cross <= EPS * len_sq.sqrt() {
+            return true;
+        }
+    }
+    false
+}
+fn strictly_inside(ring: &Ring, p: [f64; 2]) -> bool {
+    !point_on_ring_boundary(ring, p) && contains(ring, p)
+}
+/// Compute a guaranteed strictly interior point of a simple polygon ring so
+/// hole-to-outer containment never suffers boundary-vertex ray-cast ambiguity.
+fn interior_point(ring: &Ring) -> [f64; 2] {
+    let b = ring_bbox(ring);
+    let center = [(b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5];
+    if strictly_inside(ring, center) {
+        return center;
+    }
+    let mut ys: Vec<f64> = ring.iter().map(|p| p[1]).filter(|y| y.is_finite()).collect();
+    ys.sort_by(|a, b| a.total_cmp(b));
+    let mut unique_ys: Vec<f64> = Vec::with_capacity(ys.len());
+    for y in ys {
+        if unique_ys
+            .last()
+            .is_none_or(|prev| (y - *prev).abs() > 1e-12)
+        {
+            unique_ys.push(y);
+        }
+    }
+    let mut intervals: Vec<(f64, f64)> = unique_ys
+        .windows(2)
+        .map(|w| (w[1] - w[0], (w[0] + w[1]) * 0.5))
+        .collect();
+    // Try largest vertical strips first to maximize numerical margin from vertices.
+    intervals.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut xs = Vec::new();
+    for &(_, y_mid) in &intervals {
+        xs.clear();
+        for edge in ring.windows(2) {
+            let (a, b) = (edge[0], edge[1]);
+            if (a[1] > y_mid) != (b[1] > y_mid) {
+                let x = a[0] + (b[0] - a[0]) * (y_mid - a[1]) / (b[1] - a[1]);
+                xs.push(x);
+            }
+        }
+        if xs.len() < 2 {
+            continue;
+        }
+        xs.sort_by(|a, b| a.total_cmp(b));
+        let mut best: Option<(f64, [f64; 2])> = None;
+        for pair in xs.chunks_exact(2) {
+            let width = pair[1] - pair[0];
+            if width > 0.0 {
+                let cand = [(pair[0] + pair[1]) * 0.5, y_mid];
+                if best.is_none_or(|(w, _)| width > w) && strictly_inside(ring, cand) {
+                    best = Some((width, cand));
+                }
+            }
+        }
+        if let Some((_, pt)) = best {
+            return pt;
+        }
+    }
+    ring[0]
+}
 pub fn assemble(
     relation: &Relation,
     ways: &HashMap<WayId, Vec<NodeId>>,
@@ -274,12 +377,17 @@ pub fn assemble(
     if polygons.is_empty() {
         return Err("Missing outer");
     }
+    let outer_meta: Vec<([f64; 4], f64)> = polygons
+        .iter()
+        .map(|p| (ring_bbox(&p[0]), area(&p[0]).abs()))
+        .collect();
     for hole in coordinates(inner, nodes, false)? {
+        let pt = interior_point(&hole);
         let candidate = polygons
             .iter()
             .enumerate()
-            .filter(|(_, p)| contains(&p[0], hole[0]))
-            .min_by(|(_, a), (_, b)| area(&a[0]).abs().total_cmp(&area(&b[0]).abs()))
+            .filter(|(i, p)| bbox_contains(outer_meta[*i].0, pt) && contains(&p[0], pt))
+            .min_by(|(i, _), (j, _)| outer_meta[*i].1.total_cmp(&outer_meta[*j].1))
             .map(|(i, _)| i)
             .ok_or("Hole outside outer")?;
         polygons[candidate].push(hole);
@@ -439,6 +547,81 @@ mod tests {
             .collect();
         assert_eq!(stitch(parts), Err("Ambiguous intersecting rings"));
         assert!(stitch(vec![vec![NodeId(1), NodeId(2), NodeId(1)]]).is_err());
+    }
+    #[test]
+    fn hole_touching_outer_vertex_and_concave_hole_assign_to_smallest_enclosing_outer() {
+        // Outer A: [0,0]..[10,10], Hole touching outer corner (0,0) and concave C-shaped hole
+        // whose bbox center lies outside the hole, plus smaller nested outer B inside big hole.
+        let nodes = HashMap::from([
+            // Big outer [0..20, 0..20]
+            (NodeId(1), [0., 0.]),
+            (NodeId(2), [20., 0.]),
+            (NodeId(3), [20., 20.]),
+            (NodeId(4), [0., 20.]),
+            // Hole 1 touches outer corner (0,0) as its first vertex
+            (NodeId(5), [4., 0.]),
+            (NodeId(6), [4., 4.]),
+            (NodeId(7), [0., 4.]),
+            // Concave C-shaped hole in [6..16, 6..16] (bbox center (11,11) is outside!)
+            (NodeId(10), [6., 6.]),
+            (NodeId(11), [16., 6.]),
+            (NodeId(12), [16., 8.]),
+            (NodeId(13), [8., 8.]),
+            (NodeId(14), [8., 14.]),
+            (NodeId(15), [16., 14.]),
+            (NodeId(16), [16., 16.]),
+            (NodeId(17), [6., 16.]),
+            // Inner nested outer inside [9..15, 9..13] (inside the concavity of the C-hole, inside big outer)
+            (NodeId(20), [9., 9.]),
+            (NodeId(21), [15., 9.]),
+            (NodeId(22), [15., 13.]),
+            (NodeId(23), [9., 13.]),
+            // Hole inside the smaller outer [10..12, 10..12]
+            (NodeId(30), [10., 10.]),
+            (NodeId(31), [12., 10.]),
+            (NodeId(32), [12., 12.]),
+            (NodeId(33), [10., 12.]),
+        ]);
+        let ids = |v: &[i64]| v.iter().copied().map(NodeId).collect::<Vec<_>>();
+        let ways = HashMap::from([
+            (WayId(1), ids(&[1, 2, 3, 4, 1])),
+            (WayId(2), ids(&[1, 5, 6, 7, 1])),
+            (WayId(3), ids(&[10, 11, 12, 13, 14, 15, 16, 17, 10])),
+            (WayId(4), ids(&[20, 21, 22, 23, 20])),
+            (WayId(5), ids(&[30, 31, 32, 33, 30])),
+        ]);
+        let relation = Relation {
+            id: RelationId(10),
+            tags: Tags::new(),
+            refs: [
+                (1, "outer"),
+                (2, "inner"),
+                (3, "inner"),
+                (4, "outer"),
+                (5, "inner"),
+            ]
+            .into_iter()
+            .map(|(id, role)| Ref {
+                member: OsmId::Way(WayId(id)),
+                role: role.into(),
+            })
+            .collect(),
+        };
+        let polygons = assemble(&relation, &ways, &|id| nodes.get(id).copied()).unwrap();
+        assert_eq!(polygons.len(), 2);
+        // Big outer gets both the corner-touching hole and the concave C-hole.
+        let big = polygons
+            .iter()
+            .find(|p| (area(&p[0]) - 400.).abs() < 1e-6)
+            .unwrap();
+        assert_eq!(big.len(), 3);
+        // Small outer gets its own hole (area 24 outer, -4 hole).
+        let small = polygons
+            .iter()
+            .find(|p| (area(&p[0]) - 24.).abs() < 1e-6)
+            .unwrap();
+        assert_eq!(small.len(), 2);
+        assert!((area(&small[1]) + 4.).abs() < 1e-6);
     }
 }
 

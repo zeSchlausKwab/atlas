@@ -5,12 +5,18 @@ import {
 } from "./posting-spool";
 import { writeSearchCell } from "./cell-build";
 import { parallelNameIndex } from "./parallel-index";
-import { Database } from "bun:sqlite";
+import { Database, type Statement } from "bun:sqlite";
 import { rm } from "node:fs/promises";
 import type { BlockWriter } from "../../cli/src/stream-writer";
 import { project } from "../../format/src/index";
-import { validPosition, type Location, type Street } from "./model";
 import {
+  streetIdentity,
+  validPosition,
+  type Location,
+  type Street,
+} from "./model";
+import {
+  encodePostingPage,
   termKey,
   ordinalKey,
   RECORDS_PER_PAGE,
@@ -24,6 +30,8 @@ const encoder = new TextEncoder();
 /** External-memory search construction. Input records may arrive in arbitrary order. */
 export class PagedSearchBuilder {
   private db: Database;
+  private insertLocation: Statement;
+  private insertStreet: Statement;
   private inserts = 0;
   constructor(readonly path: string) {
     this.db = new Database(path, { create: true });
@@ -33,6 +41,12 @@ export class PagedSearchBuilder {
       CREATE INDEX locations_cell ON locations(cell,id);
       CREATE TABLE streets(cell INTEGER, id TEXT, json TEXT, PRIMARY KEY(cell,id)) WITHOUT ROWID;
       BEGIN;`);
+    this.insertLocation = this.db.query(
+      "INSERT INTO locations VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET cell=excluded.cell,json=excluded.json",
+    );
+    this.insertStreet = this.db.query(
+      "INSERT INTO streets VALUES(?,?,?) ON CONFLICT(cell,id) DO UPDATE SET json=excluded.json",
+    );
   }
   private tick() {
     if (++this.inserts % 10000 === 0) this.db.run("COMMIT; BEGIN;");
@@ -45,11 +59,7 @@ export class PagedSearchBuilder {
     const cell =
       Math.max(0, Math.min(n - 1, Math.floor(x * n))) * n +
       Math.max(0, Math.min(n - 1, Math.floor(y * n)));
-    this.db
-      .query(
-        "INSERT INTO locations VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET cell=excluded.cell,json=excluded.json",
-      )
-      .run(record.id, cell, JSON.stringify(record));
+    this.insertLocation.run(record.id, cell, JSON.stringify(record));
     this.tick();
   }
   addStreet(street: Street) {
@@ -74,21 +84,12 @@ export class PagedSearchBuilder {
     }
     if ((x1 - x0 + 1) * (y1 - y0 + 1) > 4096)
       throw new Error(`Street ${street.id} spans too many search cells`);
-    const json = JSON.stringify(street),
-      insert = this.db.query(
-        "INSERT INTO streets VALUES(?,?,?) ON CONFLICT(cell,id) DO UPDATE SET json=excluded.json",
-      );
+    // Compute identity and JSON once before the cell loop (zero per-cell hashing or JSON.stringify).
+    const identity = streetIdentity(street);
+    const json = JSON.stringify(street);
     for (let x = x0; x <= x1; x++)
       for (let y = y0; y <= y1; y++)
-        insert.run(
-          x * n + y,
-          street.id +
-            ":" +
-            new Bun.CryptoHasher("sha256")
-              .update(JSON.stringify(street.coordinates))
-              .digest("hex"),
-          json,
-        );
+        this.insertStreet.run(x * n + y, identity, json);
     this.tick();
   }
   async finish(
@@ -104,6 +105,16 @@ export class PagedSearchBuilder {
     const write = async (key: string, value: unknown, features = 0) => {
       signal?.throwIfAborted();
       const bytes = encoder.encode(JSON.stringify(value));
+      if (bytes.length > MAX_SEARCH_PAGE)
+        throw new Error(`${key} exceeds the 4 MiB search page limit`);
+      await writer.add({ key, bytes, features });
+    };
+    const writeBinary = async (
+      key: string,
+      bytes: Uint8Array,
+      features = 0,
+    ) => {
+      signal?.throwIfAborted();
       if (bytes.length > MAX_SEARCH_PAGE)
         throw new Error(`${key} exceeds the 4 MiB search page limit`);
       await writer.add({ key, bytes, features });
@@ -182,6 +193,9 @@ export class PagedSearchBuilder {
         let postingPage = 0,
           bucket = -1,
           catalog: Term[] = [];
+        const chunkQuery = this.db.query<PostingChunk, [number, string]>(
+          "SELECT first,count,data FROM postings WHERE bucket=? AND term=? ORDER BY first",
+        );
         // GROUP BY follows the on-disk primary key; only one bucket/catalog and one posting page are resident.
         for (const row of this.db
           .query<
@@ -192,43 +206,42 @@ export class PagedSearchBuilder {
           if (bucket !== row.bucket) {
             if (bucket >= 0)
               await write(termKey(bucket), {
-                schema: "terms-v1",
+                schema: "terms-v3",
                 terms: catalog,
               });
             bucket = row.bucket;
             catalog = [];
           }
+          const maxIds: number[] = [];
           const term: Term = {
             term: row.term,
             count: row.count,
             start: postingPage,
             pages: 0,
+            maxIds,
           };
           let ids: number[] = [];
-          for (const chunk of this.db
-            .query<
-              PostingChunk,
-              [number, string]
-            >("SELECT first,count,data FROM postings WHERE bucket=? AND term=? ORDER BY first")
-            .iterate(bucket, row.term)) {
+          for (const chunk of chunkQuery.iterate(bucket, row.term)) {
             signal?.throwIfAborted();
             for (const rid of decodePostingChunk(chunk)) {
               ids.push(rid);
               if (ids.length === POSTINGS_PER_PAGE) {
-                await write(ordinalKey("postings", postingPage++), {
-                  schema: "postings-v1",
-                  ids,
-                });
+                await writeBinary(
+                  ordinalKey("postings", postingPage++),
+                  encodePostingPage(ids),
+                );
+                maxIds.push(ids[ids.length - 1]!);
                 term.pages++;
                 ids = [];
               }
             }
           }
           if (ids.length) {
-            await write(ordinalKey("postings", postingPage++), {
-              schema: "postings-v1",
-              ids,
-            });
+            await writeBinary(
+              ordinalKey("postings", postingPage++),
+              encodePostingPage(ids),
+            );
+            maxIds.push(ids[ids.length - 1]!);
             term.pages++;
           }
           posted += row.count;
@@ -238,7 +251,7 @@ export class PagedSearchBuilder {
             throw new Error("Search term hash bucket is too large");
         }
         if (bucket >= 0)
-          await write(termKey(bucket), { schema: "terms-v1", terms: catalog });
+          await write(termKey(bucket), { schema: "terms-v3", terms: catalog });
       }
       const n = 2 ** STREET_ZOOM;
       let completedCells = 0;
@@ -254,6 +267,9 @@ export class PagedSearchBuilder {
           .get()!.n,
         "cells",
       );
+      const cellLocationsQuery = this.db.query<{ json: string }, [number]>(
+        "SELECT json FROM locations WHERE cell=? ORDER BY id",
+      );
       for (const { cell } of this.db
         .query<
           { cell: number },
@@ -263,12 +279,7 @@ export class PagedSearchBuilder {
         await writeSearchCell(
           "locations",
           `search/locations-data/${STREET_ZOOM}/${Math.floor(cell / n)}/${cell % n}`,
-          this.db
-            .query<
-              { json: string },
-              [number]
-            >("SELECT json FROM locations WHERE cell=? ORDER BY id")
-            .iterate(cell),
+          cellLocationsQuery.iterate(cell),
           () => ordinalKey("location-pages", locationPage++),
           write,
           signal,
@@ -279,6 +290,7 @@ export class PagedSearchBuilder {
         "search/locations",
         {
           schema: "locations-paged-v1",
+          format: "v3",
           names: true,
           records,
           pages: recordPage,
@@ -302,6 +314,9 @@ export class PagedSearchBuilder {
           .get()!.n,
         "cells",
       );
+      const cellStreetsQuery = this.db.query<{ json: string }, [number]>(
+        "SELECT json FROM streets WHERE cell=? ORDER BY id",
+      );
       for (const { cell } of this.db
         .query<
           { cell: number },
@@ -311,12 +326,7 @@ export class PagedSearchBuilder {
         await writeSearchCell(
           "streets",
           `search/streets-data/${STREET_ZOOM}/${Math.floor(cell / n)}/${cell % n}`,
-          this.db
-            .query<
-              { json: string },
-              [number]
-            >("SELECT json FROM streets WHERE cell=? ORDER BY id")
-            .iterate(cell),
+          cellStreetsQuery.iterate(cell),
           () => ordinalKey("street-pages", streetPage++),
           write,
           signal,

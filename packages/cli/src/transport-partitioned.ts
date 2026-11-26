@@ -6,9 +6,11 @@ import { consumeRoutingOutput } from "./routing-output";
 import { spawn } from "node:child_process";
 import { nativeDiagnostics } from "./native-diagnostics";
 import { fileURLToPath } from "node:url";
+import { ensureNativeBinary } from "../../provisioning/src/native-binary";
 import type { BlockWriter } from "./stream-writer";
 import {
   TRANSPORT_MODES,
+  type RoutingCellZoom,
   type TransportMetadata,
   type TransportMode,
 } from "../../format/src/index";
@@ -23,20 +25,28 @@ export async function addPartitionedTransport(
   progress: (message: string) => void = console.log,
   sourceHash = "",
   federation?: RoutingFederation,
+  options: { codec?: "rcl2" | "rcl3" | "rcl4"; mld?: boolean } = {},
 ): Promise<TransportMetadata> {
   signal.throwIfAborted();
   if (federation) validateRoutingFederation(federation);
-  const child = spawn(
-    `${ROOT}/target/release/transport-partitioned`,
-    [input, work],
-    {
+  const codec = options.codec ?? (federation ? "rcl3" : "rcl2");
+  const binary = await ensureNativeBinary("transport-partitioned", {
+    signal,
+    progress,
+  });
+  const child = spawn(binary, [input, work], {
       cwd: ROOT,
       env: {
         ...process.env,
         TMPDIR: work,
         ATLAS_GRAPH_SOURCE_HASH: sourceHash,
         ATLAS_GRAPH_OUTPUT_ACK: "1",
-        ATLAS_ROUTING_IDS: federation?.segmentIdentity ?? "legacy",
+        ATLAS_ROUTING_IDS:
+          codec === "rcl4"
+            ? "osm-way-segment-v1"
+            : (federation?.segmentIdentity ?? "legacy"),
+        ...(codec === "rcl4" ? { ATLAS_ROUTING_CODEC: "rcl4" } : {}),
+        ...(options.mld ? { ATLAS_ROUTING_MLD: "1" } : {}),
       },
       detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
@@ -75,6 +85,7 @@ export async function addPartitionedTransport(
           ? await diagnostics.failure("Partitioned graph compiler")
           : new Error("Truncated native compiler frame");
       },
+      { codec },
     );
     const [{ code }] = await Promise.all([exited, stderr]);
     signal.throwIfAborted();
@@ -89,15 +100,22 @@ export async function addPartitionedTransport(
       statistics: "cell-records",
       ...(federation ? { federation } : {}),
       profiles: Object.fromEntries(
-        modes.map((mode) => [
-          mode,
-          {
-            ...metadata[mode],
-            prefix: `routing/${mode}/cells`,
-            zoom: 14,
-            codec: federation ? "rcl3" : "rcl2",
-          },
-        ]),
+        modes.map((mode) => {
+          const { zooms, overlayCodec, ...rest } = metadata[mode];
+          return [
+            mode,
+            {
+              ...rest,
+              prefix: `routing/${mode}/cells`,
+              zoom: 14 as const,
+              ...(Array.isArray(zooms) && zooms.length
+                ? { zooms: zooms as RoutingCellZoom[] }
+                : {}),
+              codec,
+              ...(overlayCodec === "mld1" ? { overlayCodec: "mld1" as const } : {}),
+            },
+          ];
+        }),
       ),
     };
   } finally {

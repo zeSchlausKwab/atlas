@@ -158,3 +158,63 @@ test("cancellation does not release another batch", async () => {
   ).rejects.toThrow();
   expect(ack).toBe(false);
 });
+test("protocol v2 pipelined sliding credit window accepts larger batches and enforces negotiated limit", async () => {
+  const v2Protocol = frame(
+    "protocol",
+    text.encode(
+      JSON.stringify({ version: 2, windowBytes: 4 * 1024 ** 2, credits: 4 }),
+    ),
+  );
+  let written = 0,
+    acks = 0;
+  const result = await consumeRoutingOutput(
+    {
+      add: async () => {
+        written++;
+      },
+    },
+    parts([
+      v2Protocol,
+      cell(1, 1_500_000),
+      cell(2, 1_500_000),
+      frame("ack"),
+      cell(3, 2_000_000),
+      frame("ack"),
+      metadata(),
+    ]),
+    ["walking"],
+    true,
+    async () => {
+      acks++;
+    },
+  );
+  expect(written).toBe(3);
+  expect(acks).toBe(2);
+  expect(result).toEqual({ walking: { count: 2 } });
+
+  // Exceeding v2 negotiated window without ack must still fail.
+  await expect(
+    consumeRoutingOutput(
+      { add: async () => {} },
+      parts([v2Protocol, cell(1, 2_500_000), cell(2, 2_500_000)]),
+      ["walking"],
+      true,
+      async () => {},
+    ),
+  ).rejects.toThrow("output window");
+
+  // Invalid v2 credits/windowBytes are rejected.
+  const badV2 = frame(
+    "protocol",
+    text.encode(JSON.stringify({ version: 2, windowBytes: 64 * 1024 ** 2, credits: 4 })),
+  );
+  await expect(
+    consumeRoutingOutput(
+      { add: async () => {} },
+      parts([badV2]),
+      ["walking"],
+      true,
+      async () => {},
+    ),
+  ).rejects.toThrow("Unsupported routing output protocol");
+});

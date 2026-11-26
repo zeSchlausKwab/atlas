@@ -1,9 +1,17 @@
 import {
   FipsTcpEndpoint,
-  State,
   type ConnectionId,
   type FipsDatagramEndpoint,
 } from "@fips/tcp";
+import {
+  ActivitySignal,
+  EMPTY_BYTES,
+  FIPS_TCP_POLL_INTERVAL_MS,
+  MuxStream,
+  abortablePromise,
+  createSignalingEndpoint,
+  waitTcpEstablished,
+} from "./mux";
 
 /** Atlas application protocol over authenticated FIPS/TCP, independent of NAP domains. */
 export const FIPS_RPC_PORT = 39019;
@@ -11,8 +19,18 @@ export const FIPS_RPC_TIMEOUT_MS = 10 * 60_000;
 const MAX_REQUEST = 2 * 1024 * 1024;
 const MAX_JSON = 64 * 1024 ** 2;
 const MAX_BINARY = 256 * 1024 ** 2;
+const MAX_FRAME_RESPONSE = 4 + MAX_REQUEST + MAX_BINARY;
+const MAX_SERVER_ACTIVE_RPCS = 16;
+const CONNECT_TIMEOUT_MS = 30_000;
+
+const RPC_KIND_REQUEST = 1;
+const RPC_KIND_RESPONSE_JSON = 2;
+const RPC_KIND_RESPONSE_BYTES = 3;
+const RPC_KIND_CANCEL = 5;
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
+
 export interface FipsRpcRequest {
   root: string;
   path: string;
@@ -30,6 +48,7 @@ export type FipsRpcHandler = (
   peerId: string,
   signal: AbortSignal,
 ) => Promise<FipsRpcResponse>;
+
 export function validateRpcRequest(value: unknown): FipsRpcRequest {
   const v = value as FipsRpcRequest;
   if (
@@ -47,6 +66,7 @@ export function validateRpcRequest(value: unknown): FipsRpcRequest {
     ...(v.body === undefined ? {} : { body: v.body }),
   };
 }
+
 function headers(value: unknown): Record<string, string> {
   if (value === undefined) return {};
   if (!value || typeof value !== "object" || Array.isArray(value))
@@ -64,145 +84,238 @@ function headers(value: unknown): Record<string, string> {
   }
   return result;
 }
-function u32(n: number) {
-  const b = new Uint8Array(4);
-  new DataView(b.buffer).setUint32(0, n);
-  return b;
-}
+
 export function abortable<T>(
   task: Promise<T>,
   signal: AbortSignal,
 ): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    task
-      .then(resolve, reject)
-      .finally(() => signal.removeEventListener("abort", abort));
-  });
+  return abortablePromise(task, signal);
 }
-function pause(signal: AbortSignal) {
-  return new Promise<void>((resolve, reject) => {
-    signal.throwIfAborted();
-    const abort = () => {
-      clearTimeout(timer);
-      reject(signal.reason);
+
+function encodeRpcResponsePayload(
+  meta: { status: number; headers: Record<string, string> },
+  body: Uint8Array,
+): Uint8Array {
+  const metaBytes = encoder.encode(JSON.stringify(meta));
+  if (metaBytes.length > MAX_REQUEST)
+    throw new Error("Atlas FIPS frame exceeds its size limit");
+  const out = new Uint8Array(4 + metaBytes.length + body.length);
+  new DataView(out.buffer).setUint32(0, metaBytes.length);
+  out.set(metaBytes, 4);
+  out.set(body, 4 + metaBytes.length);
+  return out;
+}
+
+function decodeRpcResponsePayload(
+  kind: number,
+  payload: Uint8Array,
+): FipsRpcResponse {
+  if (payload.byteLength < 4) throw new Error("Invalid Atlas FIPS response");
+  const metaLen = new DataView(
+    payload.buffer,
+    payload.byteOffset,
+    4,
+  ).getUint32(0);
+  if (
+    !metaLen ||
+    metaLen > MAX_REQUEST ||
+    4 + metaLen > payload.byteLength
+  )
+    throw new Error("Invalid Atlas FIPS response");
+  const meta = JSON.parse(
+    decoder.decode(payload.subarray(4, 4 + metaLen)),
+  ) as { status?: unknown; headers?: unknown };
+  if (
+    !meta ||
+    typeof meta !== "object" ||
+    !Number.isInteger(meta.status) ||
+    (meta.status as number) < 200 ||
+    (meta.status as number) > 599
+  )
+    throw new Error("Invalid Atlas FIPS response");
+  const bodySlice = payload.subarray(4 + metaLen);
+  const responseHeaders = headers(meta.headers);
+  if (kind === RPC_KIND_RESPONSE_BYTES) {
+    if (bodySlice.byteLength > MAX_BINARY)
+      throw new Error("Atlas FIPS frame exceeds its size limit");
+    return {
+      status: meta.status as number,
+      headers: responseHeaders,
+      bytes: bodySlice.slice(),
     };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", abort);
-      resolve();
-    }, 10);
-    signal.addEventListener("abort", abort, { once: true });
-  });
+  }
+  if (kind === RPC_KIND_RESPONSE_JSON) {
+    if (bodySlice.byteLength > MAX_JSON)
+      throw new Error("Atlas FIPS frame exceeds its size limit");
+    return {
+      status: meta.status as number,
+      headers: responseHeaders,
+      body: JSON.parse(decoder.decode(bodySlice)),
+    };
+  }
+  throw new Error("Invalid Atlas FIPS response");
 }
-/** A bounded, cancellable request per TCP stream. No HTTP is involved. */
+
+interface PendingRpc {
+  resolve: (response: FipsRpcResponse) => void;
+  reject: (error: unknown) => void;
+}
+
+interface ClientRpcSession {
+  mux: MuxStream;
+  pending: Map<number, PendingRpc>;
+}
+
+interface ServerRpcSession {
+  mux: MuxStream;
+  active: Map<number, AbortController>;
+}
+
+/** Persistent multiplexed RPC endpoint over authenticated FIPS/TCP. No HTTP is involved. */
 export class FipsRpcEndpoint {
   private readonly tcp: FipsTcpEndpoint;
+  private readonly activity = new ActivitySignal();
   private readonly lifetime = new AbortController();
-  private readonly connections = new Set<ConnectionId>();
   private readonly timer: ReturnType<typeof setInterval>;
-  private pumping = false;
-  private active = 0;
+  private readonly clientSessions = new Map<string, Promise<ClientRpcSession>>();
+  private readonly liveClientSessions = new Set<ClientRpcSession>();
+  private readonly serverSessions = new Set<ServerRpcSession>();
+  private polling = false;
+  private accepting = false;
+  private activeServerRpcs = 0;
+  private connectionsOpenedCount = 0;
   private closed?: Promise<void>;
+
   constructor(
     endpoint: FipsDatagramEndpoint,
     private readonly handler?: FipsRpcHandler,
     port = FIPS_RPC_PORT,
     private readonly timeoutMs = FIPS_RPC_TIMEOUT_MS,
   ) {
-    this.tcp = new FipsTcpEndpoint(endpoint, port, {
+    const signaling = createSignalingEndpoint(endpoint, () => {
+      this.activity.notify();
+      if (!this.lifetime.signal.aborted) void this.acceptIncoming().catch(() => {});
+    });
+    this.tcp = new FipsTcpEndpoint(signaling, port, {
       sendBuffer: 1024 * 1024,
       receiveBuffer: 0xffff,
       maxConnections: 24,
       maxConnectionsPerPeer: 6,
     });
-    this.timer = setInterval(() => void this.pump(), 10);
+    this.timer = setInterval(() => {
+      void this.pollTick().catch(() => {});
+    }, FIPS_TCP_POLL_INTERVAL_MS);
+    if (typeof this.timer === "object" && "unref" in this.timer)
+      this.timer.unref();
   }
-  private async pump() {
-    if (this.pumping || this.lifetime.signal.aborted) return;
-    this.pumping = true;
+
+  stats() {
+    return {
+      tcpConnectionsOpened: this.connectionsOpenedCount,
+      activeClientStreams: this.liveClientSessions.size,
+      activeServerStreams: this.serverSessions.size,
+      activeServerRpcs: this.activeServerRpcs,
+    };
+  }
+
+  private async pollTick() {
+    if (this.polling || this.lifetime.signal.aborted) return;
+    this.polling = true;
     try {
       await this.tcp.poll();
-      for (;;) {
-        const id = await this.tcp.accept();
-        if (id === undefined) break;
-        if (!this.handler || this.active >= 8) {
-          await this.tcp.abort(id);
-          continue;
-        }
-        this.active++;
-        this.connections.add(id);
-        void this.serve(id)
-          .catch(() => this.tcp.abort(id).catch(() => {}))
-          .finally(() => {
-            this.active--;
-            this.connections.delete(id);
-          });
-      }
+      this.activity.notify();
+      await this.acceptIncoming();
     } catch {
       /* Closed connections are retried by their caller, never an unhandled pump rejection. */
     } finally {
-      this.pumping = false;
+      this.polling = false;
     }
   }
-  private async read(id: ConnectionId, length: number, signal: AbortSignal) {
-    const result = new Uint8Array(length);
-    let offset = 0;
-    while (offset < length) {
-      signal.throwIfAborted();
-      const bytes = await abortable(
-        this.tcp.read(id, Math.min(65536, length - offset)),
-        signal,
-      );
-      if (bytes.length) {
-        result.set(bytes, offset);
-        offset += bytes.length;
-      } else {
-        if (await this.tcp.isReadClosed(id))
-          throw new Error(
-            "FIPS operation stream closed before its response completed",
-          );
-        await pause(signal);
+
+  private async acceptIncoming() {
+    if (this.accepting || this.lifetime.signal.aborted) return;
+    this.accepting = true;
+    try {
+      for (;;) {
+        const id = await this.tcp.accept();
+        if (id === undefined || this.lifetime.signal.aborted) break;
+        if (!this.handler) {
+          await this.tcp.abort(id).catch(() => {});
+          continue;
+        }
+        void this.attachServerConnection(id).catch(() =>
+          this.tcp.abort(id).catch(() => {}),
+        );
       }
-    }
-    return result;
-  }
-  private async write(
-    id: ConnectionId,
-    bytes: Uint8Array,
-    signal: AbortSignal,
-  ) {
-    let at = 0;
-    while (at < bytes.length) {
-      signal.throwIfAborted();
-      const n = await abortable(
-        this.tcp.write(id, bytes.subarray(at, at + 65536)),
-        signal,
-      );
-      at += n;
-      if (!n) await pause(signal);
+    } finally {
+      this.accepting = false;
     }
   }
-  private async readJson(id: ConnectionId, max: number, signal: AbortSignal) {
-    const prefix = await this.read(id, 4, signal),
-      length = new DataView(prefix.buffer).getUint32(0);
-    if (!length || length > max)
-      throw new Error("Atlas FIPS frame exceeds its size limit");
-    return JSON.parse(decoder.decode(await this.read(id, length, signal)));
+
+  private getClientSession(peerId: string): Promise<ClientRpcSession> {
+    const existing = this.clientSessions.get(peerId);
+    if (existing) return existing;
+    const promise = (async () => {
+      this.lifetime.signal.throwIfAborted();
+      const id = await abortable(this.tcp.connect(peerId), this.lifetime.signal);
+      if (this.lifetime.signal.aborted) {
+        void this.tcp.abort(id).catch(() => {});
+        throw this.lifetime.signal.reason;
+      }
+      this.connectionsOpenedCount++;
+      try {
+        await waitTcpEstablished(
+          this.tcp,
+          id,
+          this.activity,
+          Date.now() + Math.min(this.timeoutMs, CONNECT_TIMEOUT_MS),
+          this.lifetime.signal,
+        );
+      } catch (error) {
+        void this.tcp.abort(id).catch(() => {});
+        throw error;
+      }
+      const pending = new Map<number, PendingRpc>();
+      let session!: ClientRpcSession;
+      const mux = new MuxStream({
+        tcp: this.tcp,
+        id,
+        peerId,
+        activity: this.activity,
+        lifetime: this.lifetime.signal,
+        maxFramePayload: MAX_FRAME_RESPONSE,
+        shouldDiscard: (reqId) => !pending.has(reqId),
+        onFrame: (reqId, kind, payload) => {
+          const entry = pending.get(reqId);
+          if (!entry) return;
+          pending.delete(reqId);
+          try {
+            entry.resolve(decodeRpcResponsePayload(kind, payload));
+          } catch (error) {
+            entry.reject(error);
+          }
+        },
+        onClose: (error) => {
+          this.liveClientSessions.delete(session);
+          if (this.clientSessions.get(peerId) === promise)
+            this.clientSessions.delete(peerId);
+          for (const entry of pending.values()) entry.reject(error);
+          pending.clear();
+        },
+      });
+      session = { mux, pending };
+      this.liveClientSessions.add(session);
+      mux.startReader();
+      return session;
+    })();
+    this.clientSessions.set(peerId, promise);
+    promise.catch(() => {
+      if (this.clientSessions.get(peerId) === promise)
+        this.clientSessions.delete(peerId);
+    });
+    return promise;
   }
-  private async writeJson(
-    id: ConnectionId,
-    value: unknown,
-    max: number,
-    signal: AbortSignal,
-  ) {
-    const bytes = encoder.encode(JSON.stringify(value));
-    if (bytes.length > max)
-      throw new Error("Atlas FIPS frame exceeds its size limit");
-    await this.write(id, u32(bytes.length), signal);
-    await this.write(id, bytes, signal);
-  }
+
   async request(
     peerId: string,
     request: FipsRpcRequest,
@@ -211,7 +324,8 @@ export class FipsRpcEndpoint {
     const v = validateRpcRequest(request);
     if (!/^(02|03)[a-f0-9]{64}$/.test(peerId))
       throw new Error("Invalid FIPS provider identity");
-    if (encoder.encode(JSON.stringify(v)).length > MAX_REQUEST)
+    const encoded = encoder.encode(JSON.stringify(v));
+    if (encoded.length > MAX_REQUEST)
       throw new Error("FIPS operation request is too large");
     const combined = AbortSignal.any([
       this.lifetime.signal,
@@ -219,130 +333,201 @@ export class FipsRpcEndpoint {
       ...(signal ? [signal] : []),
     ]);
     combined.throwIfAborted();
-    const id = await this.tcp.connect(peerId);
-    this.connections.add(id);
-    let complete = false;
-    try {
-      while ((await this.tcp.state(id)) !== State.Established) {
-        combined.throwIfAborted();
-        await pause(combined);
-      }
-      await this.writeJson(id, { version: 1, ...v }, MAX_REQUEST, combined);
-      const metadata = await this.readJson(id, MAX_REQUEST, combined);
-      if (
-        metadata.version !== 1 ||
-        !Number.isInteger(metadata.status) ||
-        metadata.status < 200 ||
-        metadata.status > 599 ||
-        !["json", "bytes"].includes(metadata.kind) ||
-        !Number.isSafeInteger(metadata.length) ||
-        metadata.length < 0 ||
-        metadata.length > (metadata.kind === "bytes" ? MAX_BINARY : MAX_JSON)
-      )
-        throw new Error("Invalid Atlas FIPS response");
-      const responseHeaders = headers(metadata.headers);
-      const payload = await this.read(id, metadata.length, combined);
-      const response: FipsRpcResponse = {
-        status: metadata.status,
-        headers: responseHeaders,
+
+    const session = await abortable(this.getClientSession(peerId), combined);
+    combined.throwIfAborted();
+    if (session.mux.closed)
+      throw new Error("FIPS operation stream closed before request");
+
+    const reqId = session.mux.nextReqId();
+    return new Promise<FipsRpcResponse>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        combined.removeEventListener("abort", onAbort);
       };
-      if (metadata.kind === "bytes") response.bytes = payload;
-      else response.body = JSON.parse(decoder.decode(payload));
-      complete = true;
-      return response;
-    } finally {
-      this.connections.delete(id);
-      await (complete ? this.tcp.close(id) : this.tcp.abort(id)).catch(
-        () => {},
-      );
-    }
-  }
-  private async serve(id: ConnectionId) {
-    const disconnected = new AbortController();
-    const signal = AbortSignal.any([
-      this.lifetime.signal,
-      disconnected.signal,
-      AbortSignal.timeout(this.timeoutMs),
-    ]);
-    let checking = false;
-    const monitor = setInterval(() => {
-      if (checking) return;
-      checking = true;
-      void this.tcp
-        .isReadClosed(id)
-        .then(
-          (closed) => {
-            if (closed)
-              disconnected.abort(new Error("FIPS client disconnected"));
-          },
-          () => disconnected.abort(),
-        )
-        .finally(() => {
-          checking = false;
+      const finishResolve = (res: FipsRpcResponse) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      };
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+      const onAbort = () => {
+        if (session.pending.delete(reqId) && !session.mux.closed) {
+          void session.mux
+            .sendFrame(reqId, RPC_KIND_CANCEL, EMPTY_BYTES, { priority: true })
+            .catch(() => {});
+        }
+        finishReject(combined.reason);
+      };
+      combined.addEventListener("abort", onAbort, { once: true });
+      session.pending.set(reqId, {
+        resolve: finishResolve,
+        reject: finishReject,
+      });
+      void session.mux
+        .sendFrame(reqId, RPC_KIND_REQUEST, encoded, { signal: combined })
+        .catch((error) => {
+          session.pending.delete(reqId);
+          finishReject(error);
         });
-    }, 100);
-    try {
-      const raw = await this.readJson(
-        id,
-        MAX_REQUEST,
-        AbortSignal.any([signal, AbortSignal.timeout(30000)]),
-      );
-      if (raw.version !== 1)
-        throw new Error("Unsupported Atlas FIPS operation protocol");
-      const request = validateRpcRequest(raw),
-        peer = await this.tcp.peer(id);
-      if (!peer) throw new Error("Missing authenticated FIPS peer");
-      let response: FipsRpcResponse;
-      try {
-        response = await abortable(
-          this.handler!(request, peer, signal),
-          signal,
-        );
-      } catch (error) {
-        signal.throwIfAborted();
-        response = {
-          status: 500,
-          body: {
-            error: error instanceof Error ? error.message : String(error),
-          },
-        };
-      }
-      let payload =
-        response.bytes ?? encoder.encode(JSON.stringify(response.body ?? null));
-      if (payload.length > (response.bytes ? MAX_BINARY : MAX_JSON)) {
-        response = {
-          status: 413,
-          body: {
-            error:
-              "Operation response exceeds the FIPS transfer limit; narrow the selection",
-          },
-        };
-        payload = encoder.encode(JSON.stringify(response.body));
-      }
-      await this.writeJson(
-        id,
-        {
-          version: 1,
-          status: response.status,
-          headers: headers(response.headers),
-          kind: response.bytes ? "bytes" : "json",
-          length: payload.length,
-        },
-        MAX_REQUEST,
-        signal,
-      );
-      await this.write(id, payload, signal);
-      await this.tcp.close(id);
-    } finally {
-      clearInterval(monitor);
-    }
+    });
   }
+
+  private async attachServerConnection(id: ConnectionId) {
+    const peer = await this.tcp.peer(id);
+    if (!peer || !this.handler) {
+      await this.tcp.abort(id).catch(() => {});
+      return;
+    }
+    const active = new Map<number, AbortController>();
+    let session!: ServerRpcSession;
+    const mux = new MuxStream({
+      tcp: this.tcp,
+      id,
+      peerId: peer,
+      activity: this.activity,
+      lifetime: this.lifetime.signal,
+      maxFramePayload: MAX_REQUEST,
+      onFrame: (reqId, kind, payload) => {
+        if (kind === RPC_KIND_CANCEL) {
+          const ctrl = active.get(reqId);
+          if (ctrl) {
+            ctrl.abort(new Error("FIPS operation cancelled by client"));
+            active.delete(reqId);
+          }
+          return;
+        }
+        if (kind !== RPC_KIND_REQUEST) {
+          mux.close(true);
+          return;
+        }
+        if (active.has(reqId) || this.activeServerRpcs >= MAX_SERVER_ACTIVE_RPCS) {
+          const busy = encodeRpcResponsePayload(
+            { status: 503, headers: {} },
+            encoder.encode(
+              JSON.stringify({ error: "FIPS server operation queue is full" }),
+            ),
+          );
+          void mux.sendFrame(reqId, RPC_KIND_RESPONSE_JSON, busy).catch(() => {});
+          return;
+        }
+        let parsed: FipsRpcRequest;
+        try {
+          parsed = validateRpcRequest(JSON.parse(decoder.decode(payload)));
+        } catch (error) {
+          const bad = encodeRpcResponsePayload(
+            { status: 400, headers: {} },
+            encoder.encode(
+              JSON.stringify({
+                error: error instanceof Error ? error.message : String(error),
+              }),
+            ),
+          );
+          void mux.sendFrame(reqId, RPC_KIND_RESPONSE_JSON, bad).catch(() => {});
+          return;
+        }
+        const reqAbort = new AbortController();
+        const timeout = setTimeout(
+          () => reqAbort.abort(new Error("FIPS operation timed out")),
+          this.timeoutMs,
+        );
+        if (typeof timeout === "object" && "unref" in timeout) timeout.unref();
+        active.set(reqId, reqAbort);
+        this.activeServerRpcs++;
+        const reqSignal = AbortSignal.any([
+          this.lifetime.signal,
+          mux.signal,
+          reqAbort.signal,
+        ]);
+        void (async () => {
+          try {
+            let response: FipsRpcResponse;
+            try {
+              response = await abortable(
+                this.handler!(parsed, peer, reqSignal),
+                reqSignal,
+              );
+            } catch (error) {
+              reqSignal.throwIfAborted();
+              response = {
+                status: 500,
+                body: {
+                  error: error instanceof Error ? error.message : String(error),
+                },
+              };
+            }
+            reqSignal.throwIfAborted();
+            let bodyBytes =
+              response.bytes ??
+              encoder.encode(JSON.stringify(response.body ?? null));
+            let responseKind = response.bytes
+              ? RPC_KIND_RESPONSE_BYTES
+              : RPC_KIND_RESPONSE_JSON;
+            if (bodyBytes.length > (response.bytes ? MAX_BINARY : MAX_JSON)) {
+              response = {
+                status: 413,
+                body: {
+                  error:
+                    "Operation response exceeds the FIPS transfer limit; narrow the selection",
+                },
+              };
+              bodyBytes = encoder.encode(JSON.stringify(response.body));
+              responseKind = RPC_KIND_RESPONSE_JSON;
+            }
+            const framePayload = encodeRpcResponsePayload(
+              { status: response.status, headers: headers(response.headers) },
+              bodyBytes,
+            );
+            await mux.sendFrame(reqId, responseKind, framePayload, {
+              signal: reqSignal,
+            });
+          } catch {
+            /* Cancelled or disconnected stream. */
+          } finally {
+            clearTimeout(timeout);
+            if (active.get(reqId) === reqAbort) active.delete(reqId);
+            this.activeServerRpcs--;
+          }
+        })();
+      },
+      onClose: (error) => {
+        this.serverSessions.delete(session);
+        for (const ctrl of active.values()) ctrl.abort(error);
+        active.clear();
+      },
+    });
+    session = { mux, active };
+    this.serverSessions.add(session);
+    mux.startReader();
+  }
+
   close() {
     if (this.closed) return this.closed;
-    this.lifetime.abort(new Error("Atlas FIPS operations closed"));
+    const reason = new Error("Atlas FIPS operations closed");
+    this.lifetime.abort(reason);
     clearInterval(this.timer);
+    this.activity.notify();
+    const streams: MuxStream[] = [];
+    for (const s of this.liveClientSessions) streams.push(s.mux);
+    for (const s of this.serverSessions) {
+      for (const ctrl of s.active.values()) ctrl.abort(reason);
+      s.active.clear();
+      streams.push(s.mux);
+    }
+    this.liveClientSessions.clear();
+    this.serverSessions.clear();
+    this.clientSessions.clear();
     this.closed = Promise.all(
-      [...this.connections].map((id) => this.tcp.abort(id).catch(() => {})),
+      streams.map((mux) => {
+        mux.close(true);
+        return this.tcp.abort(mux.id).catch(() => {});
+      }),
     ).then(() => this.tcp.dispose());
     return this.closed;
   }

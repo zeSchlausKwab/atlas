@@ -3,14 +3,88 @@ import { TRANSPORT_MODES, type TransportMode } from "../../format/src/index";
 import type { FeatureCollection, MultiPolygon } from "geojson";
 export type { TransportMode };
 import { PagedRouter, readRoutingCell, type RoutingProgress } from "./paged";
-import init, { WalkingRouter } from "../pkg/atlas_routing_wasm";
+import init from "../pkg/atlas_routing_wasm";
 import { AtlasReader } from "../../format/src/reader";
+
 export type Position = [number, number];
+export type IsochroneUnit = "seconds" | "meters";
+export type RoadClass =
+  | "unknown"
+  | "motorway"
+  | "trunk"
+  | "primary"
+  | "secondary"
+  | "tertiary"
+  | "residential"
+  | "service"
+  | "track"
+  | "path"
+  | "footway"
+  | "cycleway"
+  | "steps"
+  | "ferry"
+  | "unclassified";
+
+export type ManeuverType =
+  | "depart"
+  | "left"
+  | "slight-left"
+  | "straight"
+  | "slight-right"
+  | "right"
+  | "u-turn"
+  | "arrive";
+
+export interface Maneuver {
+  type: ManeuverType;
+  instruction: string;
+  coordinates: Position;
+  coordinateIndex: number;
+  bearingBefore: number;
+  bearingAfter: number;
+  bearingDelta: number;
+  meters: number;
+  seconds: number;
+  wayId: string;
+  streetName?: string;
+  roadClass?: RoadClass;
+}
+
 export interface Snap {
   coordinates: Position;
   distanceMeters: number;
   wayId: string;
 }
+
+export interface RouteLeg {
+  start: Snap;
+  end: Snap;
+  coordinates: Position[];
+  meters: number;
+  seconds: number;
+  visited: number;
+  wayIds: string[];
+  maneuvers: Maneuver[];
+}
+
+export interface RouteOptions {
+  /** Maximum snapping distance in meters (default 150, allowed 1–2000). */
+  snapLimitMeters?: number;
+  /** Cooperative cancellation signal that preserves the decoded WASM cell cache. */
+  signal?: AbortSignal;
+  /** Optional intermediate stops between start and end. */
+  waypoints?: Position[];
+}
+
+export interface IsochroneOptions {
+  /** Time bands ("seconds", default) or distance bands ("meters"). */
+  unit?: IsochroneUnit;
+  /** Maximum snapping distance in meters (default 150, allowed 1–2000). */
+  snapLimitMeters?: number;
+  /** Cooperative cancellation signal that preserves the decoded WASM cell cache. */
+  signal?: AbortSignal;
+}
+
 export type WalkingResult =
   | {
       status: "found";
@@ -21,9 +95,24 @@ export type WalkingResult =
       start: Snap;
       end: Snap;
       wayIds: string[];
+      maneuvers?: Maneuver[];
+      legs?: RouteLeg[];
+      waypoints?: Position[];
     }
-  | { status: "no-route"; start: Snap; end: Snap; visited: number }
-  | { status: "unsnappable"; endpoint: "start" | "end"; limitMeters: number };
+  | {
+      status: "no-route";
+      start: Snap;
+      end: Snap;
+      visited: number;
+      legIndex?: number;
+    }
+  | {
+      status: "unsnappable";
+      endpoint: "start" | "end";
+      limitMeters: number;
+      waypointIndex?: number;
+    };
+
 export interface ResultMetrics {
   cells?: RoutingProgress;
   profile?: TransportMode;
@@ -32,20 +121,31 @@ export interface ResultMetrics {
   graphCached: boolean;
   graphBytes: number;
 }
+
 export type Incomplete =
   | { status: "missing-data"; missing: string[]; reason: string }
   | { status: "budget-exceeded" };
+
 export interface Reachable {
   status: "reachable";
   start: Snap;
   visited: number;
   contours: FeatureCollection<
     MultiPolygon,
-    { seconds: number; minutes: number; areaKm2: number; approximate: true }
+    {
+      seconds: number;
+      minutes: number;
+      meters?: number;
+      unit?: IsochroneUnit;
+      areaKm2: number;
+      approximate: true;
+    }
   >;
   resolutionMeters: number;
   segments: number;
+  unit?: IsochroneUnit;
 }
+
 export type RouteResult = (WalkingResult | Incomplete) & ResultMetrics;
 export type IsochroneResult = (
   | Reachable
@@ -53,12 +153,54 @@ export type IsochroneResult = (
   | Incomplete
 ) &
   ResultMetrics;
+
+export const DEFAULT_SNAP_LIMIT_METERS = 150;
+export const MIN_SNAP_LIMIT_METERS = 1;
+export const MAX_SNAP_LIMIT_METERS = 2000;
+
+export function validateSnapLimit(snapLimitMeters?: number) {
+  if (snapLimitMeters === undefined) return;
+  if (
+    typeof snapLimitMeters !== "number" ||
+    !Number.isFinite(snapLimitMeters) ||
+    snapLimitMeters < MIN_SNAP_LIMIT_METERS ||
+    snapLimitMeters > MAX_SNAP_LIMIT_METERS
+  ) {
+    throw new Error(
+      `Snap limit must be between ${MIN_SNAP_LIMIT_METERS} and ${MAX_SNAP_LIMIT_METERS} meters`,
+    );
+  }
+}
+
+export function validateWaypoints(waypoints: Position[]) {
+  if (
+    !Array.isArray(waypoints) ||
+    waypoints.length < 2 ||
+    waypoints.length > 100 ||
+    !waypoints.every(
+      (p) =>
+        Array.isArray(p) &&
+        p.length === 2 &&
+        Number.isFinite(p[0]) &&
+        Number.isFinite(p[1]) &&
+        Math.abs(p[0]) <= 180 &&
+        Math.abs(p[1]) <= 85,
+    )
+  ) {
+    throw new Error("Waypoints must be 2–100 finite [lon, lat] positions");
+  }
+}
+
 export function validateTransport(
   profile: unknown,
   bands?: unknown,
+  unit: IsochroneUnit = "seconds",
 ): asserts profile is TransportMode {
   if (!TRANSPORT_MODES.includes(profile as TransportMode))
     throw new Error("Unknown transport mode");
+  if (unit !== "seconds" && unit !== "meters")
+    throw new Error("Unknown isochrone unit");
+  const maxVal = unit === "meters" ? 50_000 : 1800;
   if (
     bands !== undefined &&
     (!Array.isArray(bands) ||
@@ -69,12 +211,17 @@ export function validateTransport(
           typeof n === "number" &&
           Number.isFinite(n) &&
           n > 0 &&
-          n <= 1800 &&
+          n <= maxVal &&
           (!i || n > bands[i - 1]),
       ))
   )
-    throw new Error("Use 1–4 increasing time bands between 0 and 1800 seconds");
+    throw new Error(
+      unit === "meters"
+        ? "Use 1–4 increasing distance bands between 0 and 50000 meters"
+        : "Use 1–4 increasing time bands between 0 and 1800 seconds",
+    );
 }
+
 export function profilePrefix(reader: AtlasReader, mode: TransportMode) {
   validateTransport(mode);
   const capability = routingCapability(reader.index.manifest, mode);
@@ -83,91 +230,74 @@ export function profilePrefix(reader: AtlasReader, mode: TransportMode) {
     `${mode} cells are unavailable. Compile transport data for this package.`,
   );
 }
+
 /** The same verified Rust/WASM engine runs in the browser or on the server. */
 export class AtlasRouter {
-  private engine?: WalkingRouter;
   private paged?: PagedRouter;
-  private loading?: Promise<void>;
   private dead = false;
   constructor(
     readonly reader: AtlasReader,
     readonly initialize: () => Promise<unknown> = () =>
       init({ module_or_path: "/wasm/atlas_routing_wasm_bg.wasm" }),
     readonly options: {
-      reference?: boolean;
       onProgress?: (p: RoutingProgress) => void;
     } = {},
   ) {}
+
   async route(
     start: Position,
     end: Position,
     profile: TransportMode = "walking",
+    options?: RouteOptions,
   ): Promise<RouteResult> {
     validateTransport(profile);
-    if (
-      this.reader.options.purposes &&
-      !this.reader.options.purposes.includes("routing")
-    )
-      throw new Error("Routing is disabled");
-    if (this.dead) throw new Error("Router has been disposed");
-    if (
-      routingCapability(this.reader.index.manifest, profile)?.storage ===
-        "cells" &&
-      !this.options.reference
-    ) {
-      return this.getPaged().route(
-        start,
-        end,
+    validateSnapLimit(options?.snapLimitMeters);
+    options?.signal?.throwIfAborted();
+    if (options?.waypoints?.length) {
+      return this.routeWaypoints(
+        [start, ...options.waypoints, end],
         profile,
-        profilePrefix(this.reader, profile),
+        options,
       );
     }
-    if (profile !== "walking")
-      throw new Error("This package only supports walking");
-    const metadata = this.reader.index.manifest.routing;
-    if (
-      !metadata ||
-      !this.reader.index.manifest.capabilities.includes("walking-routing")
-    )
-      throw new Error(
-        "This package has no walking graph. Regenerate it with the current CLI.",
-      );
     if (
       this.reader.options.purposes &&
       !this.reader.options.purposes.includes("routing")
     )
       throw new Error("Routing is disabled");
-    const graphCached = !!this.engine || this.reader.cache.has(metadata.block);
-    if (!this.engine) {
-      if (!graphCached && this.reader.offline)
-        throw new Error(
-          "Walking graph is not cached. Turn off Cache only and try again to fetch it.",
-        );
-      this.loading ??= (async () => {
-        await this.initialize();
-        const bytes = await this.reader.block(metadata.block);
-        if (this.dead) throw new Error("Router has been disposed");
-        this.engine = new WalkingRouter(bytes);
-      })().finally(() => {
-        this.loading = undefined;
-      });
-      await this.loading;
-    }
     if (this.dead) throw new Error("Router has been disposed");
-    const begin = performance.now();
-    const result = JSON.parse(
-      this.engine!.route(...start, ...end),
-    ) as WalkingResult;
-    return {
-      ...result,
-      snapshot: this.reader.index.manifest.snapshot,
-      computeMs: performance.now() - begin,
-      graphCached,
-      graphBytes: this.reader.index.blocks.find(
-        (b) => b.key === metadata.block,
-      )!.length,
-    };
+    return this.getPaged().route(
+      start,
+      end,
+      profile,
+      profilePrefix(this.reader, profile),
+      options,
+    );
   }
+
+  async routeWaypoints(
+    waypoints: Position[],
+    profile: TransportMode = "walking",
+    options?: RouteOptions,
+  ): Promise<RouteResult> {
+    validateTransport(profile);
+    validateWaypoints(waypoints);
+    validateSnapLimit(options?.snapLimitMeters);
+    options?.signal?.throwIfAborted();
+    if (
+      this.reader.options.purposes &&
+      !this.reader.options.purposes.includes("routing")
+    )
+      throw new Error("Routing is disabled");
+    if (this.dead) throw new Error("Router has been disposed");
+    return this.getPaged().routeWaypoints(
+      waypoints,
+      profile,
+      profilePrefix(this.reader, profile),
+      options,
+    );
+  }
+
   private getPaged() {
     return (this.paged ??= new PagedRouter(
       this.reader.index.manifest.snapshot,
@@ -176,12 +306,15 @@ export class AtlasRouter {
       this.initialize,
     ));
   }
+
   isochrone(
     start: Position,
     bands: number[],
     profile: TransportMode = "walking",
+    options?: IsochroneOptions,
   ): Promise<IsochroneResult> {
-    validateTransport(profile, bands);
+    validateTransport(profile, bands, options?.unit);
+    validateSnapLimit(options?.snapLimitMeters);
     if (
       this.reader.options.purposes &&
       !this.reader.options.purposes.includes("routing")
@@ -193,12 +326,12 @@ export class AtlasRouter {
       bands,
       profile,
       profilePrefix(this.reader, profile),
+      options,
     );
   }
+
   destroy() {
     this.dead = true;
     this.paged?.destroy();
-    this.engine?.free();
-    this.engine = undefined;
   }
 }

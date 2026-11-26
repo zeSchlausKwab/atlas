@@ -1,5 +1,4 @@
 import { decodePostingChunk, type PostingChunk } from "./posting-spool";
-import { compilerWorkers } from "../../compiler/src/settings";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -9,13 +8,75 @@ import { measuredProgress } from "../../provisioning/src/compiler-progress";
 import {
   RECORDS_PER_PAGE,
   POSTINGS_PER_PAGE,
+  encodePostingPage,
   ordinalKey,
   termKey,
   MAX_SEARCH_PAGE,
   type Term,
 } from "./paging";
 import type { IndexTask, IndexResult } from "./search-index-worker";
-/** Build independent ordinal ranges, then stream a deterministic merge through the archive writer. */
+
+type PostingRow = PostingChunk & { bucket: number; term: string };
+
+interface HeapEntry {
+  row: PostingRow;
+  iter: Iterator<PostingRow>;
+}
+
+function compareRows(a: PostingRow, b: PostingRow): number {
+  if (a.bucket !== b.bucket) return a.bucket - b.bucket;
+  if (a.term !== b.term) return a.term < b.term ? -1 : 1;
+  return a.first - b.first;
+}
+
+class PostingMinHeap {
+  private items: HeapEntry[] = [];
+  get size() {
+    return this.items.length;
+  }
+  push(entry: HeapEntry) {
+    const items = this.items;
+    items.push(entry);
+    let i = items.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (compareRows(items[i]!.row, items[p]!.row) >= 0) break;
+      const tmp = items[p]!;
+      items[p] = items[i]!;
+      items[i] = tmp;
+      i = p;
+    }
+  }
+  pop(): HeapEntry | undefined {
+    const items = this.items;
+    if (!items.length) return undefined;
+    const top = items[0]!;
+    const last = items.pop()!;
+    if (items.length) {
+      items[0] = last;
+      let i = 0;
+      const n = items.length;
+      while (true) {
+        const l = (i << 1) + 1;
+        const r = l + 1;
+        let smallest = i;
+        if (l < n && compareRows(items[l]!.row, items[smallest]!.row) < 0)
+          smallest = l;
+        if (r < n && compareRows(items[r]!.row, items[smallest]!.row) < 0)
+          smallest = r;
+        if (smallest === i) break;
+        const tmp = items[i]!;
+        items[i] = items[smallest]!;
+        items[smallest] = tmp;
+        i = smallest;
+      }
+    }
+    return top;
+  }
+}
+
+/** Build independent ordinal ranges, then perform a k-way streaming merge across any number of shards
+ * without hitting SQLite's SQLITE_MAX_ATTACHED (10) limit. */
 export async function parallelNameIndex(
   source: Database,
   path: string,
@@ -24,13 +85,14 @@ export async function parallelNameIndex(
   signal: AbortSignal | undefined,
   progress: (line: string) => void,
 ) {
-  compilerWorkers(workers);
+  if (!Number.isInteger(workers) || workers < 1 || workers > 64)
+    throw new Error("Search index workers must be an integer from 1 to 64");
   const total = source
     .query<{ n: number }, []>("SELECT count(*) AS n FROM locations")
     .get()!.n;
   if (total >= 2 ** 32) throw new Error("Search record identity overflow");
   const work = await mkdtemp(resolve(path) + ".parallel-");
-  const merge = new Database(":memory:");
+  const shards: Database[] = [];
   try {
     const stride = Math.max(
       RECORDS_PER_PAGE,
@@ -76,11 +138,12 @@ export async function parallelNameIndex(
       "records",
     );
     let sortProgress: ReturnType<typeof measuredProgress> | undefined;
-    const results: IndexResult[] = [];
-    for await (const { result } of parallelMap<IndexTask, IndexResult>(
+    const concurrency = Math.min(workers, 8);
+    const results: Array<{ start: number; result: IndexResult }> = [];
+    for await (const { input, result } of parallelMap<IndexTask, IndexResult>(
       new URL("./search-index-worker.ts", import.meta.url),
       tasks,
-      workers,
+      concurrency,
       signal,
       (i, value) => {
         done[i] = value.records;
@@ -100,8 +163,9 @@ export async function parallelNameIndex(
       },
       work,
     ))
-      results.push(result);
+      results.push({ start: input.start, result });
     signal?.throwIfAborted();
+    results.sort((a, b) => a.start - b.start);
     const encode = new TextEncoder();
     const write = async (key: string, value: unknown, features = 0) => {
       signal?.throwIfAborted();
@@ -110,20 +174,23 @@ export async function parallelNameIndex(
         throw new Error(`${key} exceeds 4 MiB`);
       await writer.add({ key, bytes, features });
     };
-    for (let i = 0; i < results.length; i++)
-      merge.query(`ATTACH DATABASE ? AS shard${i}`).run(results[i]!.path);
-    merge.run(
-      "PRAGMA query_only=ON; PRAGMA temp_store=FILE; PRAGMA cache_size=-4096",
-    );
-    for (let i = 0; i < results.length; i++)
-      merge.run(
-        `PRAGMA shard${i}.cache_size=-4096; PRAGMA shard${i}.mmap_size=0`,
-      );
-    if (results.length) {
-      const select = (columns: string, table: string) =>
-        results
-          .map((_, i) => `SELECT ${columns} FROM shard${i}.${table}`)
-          .join(" UNION ALL ");
+    const writeBinary = async (
+      key: string,
+      bytes: Uint8Array,
+      features = 0,
+    ) => {
+      signal?.throwIfAborted();
+      if (bytes.length > MAX_SEARCH_PAGE)
+        throw new Error(`${key} exceeds 4 MiB`);
+      await writer.add({ key, bytes, features });
+    };
+    // Open each shard independently (bypasses SQLITE_MAX_ATTACHED=10 completely).
+    for (const { result } of results) {
+      const db = new Database(result.path, { readonly: true });
+      db.run("PRAGMA query_only=ON; PRAGMA cache_size=-4096; PRAGMA mmap_size=0");
+      shards.push(db);
+    }
+    if (shards.length) {
       const recordsReport = measuredProgress(
         progress,
         "search-record-pages",
@@ -132,28 +199,43 @@ export async function parallelNameIndex(
         "records",
       );
       let count = 0;
-      for (const row of merge
-        .query<
-          { page: number; json: string; count: number },
-          []
-        >(select("page,json,count", "records") + " ORDER BY page")
-        .iterate()) {
-        signal?.throwIfAborted();
-        await writer.add({
-          key: ordinalKey("records", row.page),
-          bytes: encode.encode(row.json),
-          features: row.count,
-        });
-        count += row.count;
-        recordsReport(count);
+      // Shards partition record pages into strictly increasing contiguous ranges.
+      for (const db of shards) {
+        for (const row of db
+          .query<
+            { page: number; json: string; count: number },
+            []
+          >("SELECT page,json,count FROM records ORDER BY page")
+          .iterate()) {
+          signal?.throwIfAborted();
+          await writer.add({
+            key: ordinalKey("records", row.page),
+            bytes: encode.encode(row.json),
+            features: row.count,
+          });
+          count += row.count;
+          recordsReport(count);
+        }
       }
       const postingReport = measuredProgress(
         progress,
         "search-postings",
         "Merging and packing search postings",
-        results.reduce((n, r) => n + r.postings, 0),
+        results.reduce((n, r) => n + r.result.postings, 0),
         "records",
       );
+      // K-way streaming merge over pre-sorted shard posting tables.
+      const heap = new PostingMinHeap();
+      for (const db of shards) {
+        const iter = db
+          .query<
+            PostingRow,
+            []
+          >("SELECT bucket,term,first,count,data FROM postings ORDER BY bucket,term,first")
+          .iterate();
+        const next = iter.next();
+        if (!next.done) heap.push({ row: next.value, iter });
+      }
       let posted = 0,
         postingPage = 0,
         bucket = -1,
@@ -162,10 +244,11 @@ export async function parallelNameIndex(
         ids: number[] = [];
       const page = async () => {
         if (ids.length) {
-          await write(ordinalKey("postings", postingPage++), {
-            schema: "postings-v1",
-            ids,
-          });
+          await writeBinary(
+            ordinalKey("postings", postingPage++),
+            encodePostingPage(ids),
+          );
+          term!.maxIds!.push(ids[ids.length - 1]!);
           term!.pages++;
           ids = [];
         }
@@ -178,24 +261,29 @@ export async function parallelNameIndex(
             throw new Error("Search term hash bucket is too large");
         }
       };
-      for (const row of merge
-        .query<
-          PostingChunk & { bucket: number; term: string },
-          []
-        >(select("bucket,term,first,count,data", "postings") + " ORDER BY bucket,term,first")
-        .iterate()) {
+      while (heap.size > 0) {
+        const entry = heap.pop()!;
+        const row = entry.row;
+        const next = entry.iter.next();
+        if (!next.done) heap.push({ row: next.value, iter: entry.iter });
         if (!term || term.term !== row.term || bucket !== row.bucket) {
           await finishTerm();
           if (bucket !== row.bucket) {
             if (bucket >= 0)
               await write(termKey(bucket), {
-                schema: "terms-v1",
+                schema: "terms-v3",
                 terms: catalog,
               });
             bucket = row.bucket;
             catalog = [];
           }
-          term = { term: row.term, count: 0, start: postingPage, pages: 0 };
+          term = {
+            term: row.term,
+            count: 0,
+            start: postingPage,
+            pages: 0,
+            maxIds: [],
+          };
         }
         signal?.throwIfAborted();
         for (const rid of decodePostingChunk(row)) {
@@ -210,12 +298,12 @@ export async function parallelNameIndex(
       }
       await finishTerm();
       if (bucket >= 0)
-        await write(termKey(bucket), { schema: "terms-v1", terms: catalog });
+        await write(termKey(bucket), { schema: "terms-v3", terms: catalog });
       postingReport(posted);
     }
     return { records: total, pages: Math.ceil(total / RECORDS_PER_PAGE) };
   } finally {
-    merge.close();
+    for (const db of shards) db.close();
     await rm(work, { recursive: true, force: true });
   }
 }

@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Polygon } from "geojson";
+import { HEADER_SIZE } from "../packages/format/src/index";
 import { AtlasReader, FileSource } from "../packages/format/src/reader";
 import { prepareReach, readScene, readPath } from "../packages/scene/src/reach";
 import {
@@ -187,7 +188,7 @@ withOsm(
     const block = prepared.index.blocks.find(
       (b) => b.key === "scene/river-reach/scene",
     )!;
-    damaged[prepared.index.header.payloadOffset + block.offset] ^= 1;
+    damaged[HEADER_SIZE + block.offset] ^= 1;
     const bad = await openArchive(damaged);
     await expect(readScene(bad)).rejects.toThrow("Integrity check");
     bad.dispose();

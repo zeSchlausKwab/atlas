@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { mkdtemp, rm, readdir } from "node:fs/promises";
 import { AtlasReader, FileSource } from "../packages/format/src/reader";
 import { encodePackage, type InputBlock } from "../packages/format/src/writer";
-import type { Manifest } from "../packages/format/src/index";
+import { HEADER_SIZE, type Manifest } from "../packages/format/src/index";
 import { encodeTile } from "../packages/cli/src/tile-codec";
 import {
   amendRouting,
@@ -101,7 +101,7 @@ async function fixture() {
 async function changed(reader: AtlasReader, changes: Partial<Manifest>) {
   const blocks: InputBlock[] = [];
   for await (const b of reader.iterateBlocks()) {
-    const start = reader.index.header.payloadOffset + b.offset;
+    const start = HEADER_SIZE + b.offset;
     blocks.push({
       ...b,
       bytes: await reader.source.read(start, start + b.length),
@@ -338,7 +338,7 @@ test("cancelled or corrupt amendments remove partial output and preserve inputs"
     expect(await readdir(dir)).toEqual([]);
     const corruptBytes = f.bytes.slice(),
       b = (await f.target.allBlocks()).find((b) => b.key === "custom/demo")!;
-    corruptBytes[f.target.index.header.payloadOffset + b.offset] ^= 1;
+    corruptBytes[HEADER_SIZE + b.offset] ^= 1;
     const corrupt = await new AtlasReader(
       new FileSource(new Blob([corruptBytes])),
     ).open();

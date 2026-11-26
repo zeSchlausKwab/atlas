@@ -8,7 +8,10 @@ import {
 import { WebSocketTransport } from "@fips/transport-websocket";
 import { fromHex, toHex } from "@hashtree/core";
 import type { FipsProvider } from "../../hashtree/src/source";
-import { TcpBlobTransport } from "./vendor/tcpBlobTransport";
+import {
+  TCP_BLOB_SERVICE_PORT,
+  TcpBlobTransport,
+} from "./vendor/tcpBlobTransport";
 import {
   abortable,
   FipsRpcEndpoint,
@@ -16,14 +19,25 @@ import {
   type FipsRpcResponse,
 } from "./rpc";
 export { FIPS_RPC_TIMEOUT_MS } from "./rpc";
+
 /** Includes waiting for transfer slots; per-attempt budgets remain 30 seconds. */
 export const FIPS_REQUEST_TIMEOUT_MS = 20 * 60_000;
+const DEFAULT_MAX_CONCURRENT_TRANSFERS = 8;
+const DEFAULT_MAX_CONCURRENT_RPC = 8;
+
 const discardStore = {
   get: async () => null,
   put: async () => false,
   has: async () => false,
   delete: async () => false,
 };
+
+function validatePort(port: number): number {
+  if (!Number.isInteger(port) || port < 1 || port > 65535)
+    throw new Error("Invalid FIPS service port");
+  return port;
+}
+
 class Queue {
   active = 0;
   private waiting: Array<{
@@ -33,7 +47,7 @@ class Queue {
     abort: () => void;
   }> = [];
   private closed = false;
-  constructor(private limit = 2) {}
+  constructor(private limit = DEFAULT_MAX_CONCURRENT_TRANSFERS) {}
   acquire(signal?: AbortSignal): Promise<() => void> {
     signal?.throwIfAborted();
     if (this.closed) return Promise.reject(new Error("FIPS client closed"));
@@ -82,18 +96,21 @@ class Queue {
     return this.waiting.length;
   }
 }
+
 type Connection = {
   node: FipsNode;
-  blobs: TcpBlobTransport;
-  rpc: FipsRpcEndpoint;
+  blobsByPort: Map<number, TcpBlobTransport>;
+  rpcsByPort: Map<number, FipsRpcEndpoint>;
   websocket?: WebSocketTransport;
   peerId: string;
   peers: Set<string>;
 };
+
 export class FipsClient {
   private connections = new Map<string, Promise<Connection>>();
-  private queue = new Queue();
-  private rpcQueue = new Queue();
+  private resolvedConnections = new Set<Connection>();
+  private queue: Queue;
+  private rpcQueue: Queue;
   private inflight = new Map<
     string,
     {
@@ -111,21 +128,31 @@ export class FipsClient {
     failovers: 0,
     rpcRequests: 0,
   };
+
   constructor(
     private options: {
       transports?: (seedUrls: string[]) => Transport[];
       timeoutMs?: number;
       bootstrap?: TransportAddress[];
+      maxConcurrentTransfers?: number;
+      maxConcurrentRpc?: number;
     } = {},
-  ) {}
-  private async connection(provider: FipsProvider) {
-    if (
-      (provider.servicePort ?? 39018) !== 39018 ||
-      (provider.rpcPort !== undefined && provider.rpcPort !== 39019)
-    )
-      throw new Error("Unsupported Atlas FIPS service port");
+  ) {
+    this.queue = new Queue(
+      options.maxConcurrentTransfers ?? DEFAULT_MAX_CONCURRENT_TRANSFERS,
+    );
+    this.rpcQueue = new Queue(
+      options.maxConcurrentRpc ?? DEFAULT_MAX_CONCURRENT_RPC,
+    );
+  }
+
+  private seedKey(seedUrls: readonly string[]) {
+    return JSON.stringify([...new Set(seedUrls)].sort());
+  }
+
+  private async connection(seedUrls: readonly string[]) {
     this.lifetime.signal.throwIfAborted();
-    const seeds = [...new Set(provider.seedUrls)].sort();
+    const seeds = [...new Set(seedUrls)].sort();
     const key = JSON.stringify(seeds);
     let promise = this.connections.get(key);
     if (!promise) {
@@ -150,37 +177,58 @@ export class FipsClient {
           else if (event.state === "disconnected")
             peers.delete(event.remotePubkey);
         });
-        const blobs = new TcpBlobTransport({
-          endpoint: node,
-          timeoutMs: this.options.timeoutMs ?? 30000,
-          localStore: discardStore,
-          allowIncomingPeer: () => false,
-        });
-        const rpc = new FipsRpcEndpoint(node);
         try {
           await node.start();
           for (const address of this.options.bootstrap ?? [])
             await node.connect(address);
           this.lifetime.signal.throwIfAborted();
         } catch (error) {
-          await Promise.all([blobs.close(), rpc.close()]);
-          await node.stop();
+          await node.stop().catch(() => {});
           throw error;
         }
-        return {
+        const conn: Connection = {
           node,
-          blobs,
-          rpc,
+          blobsByPort: new Map(),
+          rpcsByPort: new Map(),
           websocket,
           peerId: toHex(identity.publicKey),
           peers,
         };
+        this.resolvedConnections.add(conn);
+        return conn;
       })();
       this.connections.set(key, promise);
       promise.catch(() => this.connections.delete(key));
     }
     return promise;
   }
+
+  private blobTransport(conn: Connection, port: number): TcpBlobTransport {
+    const validPort = validatePort(port);
+    let transport = conn.blobsByPort.get(validPort);
+    if (!transport) {
+      transport = new TcpBlobTransport({
+        endpoint: conn.node,
+        servicePort: validPort,
+        timeoutMs: this.options.timeoutMs ?? 30000,
+        localStore: discardStore,
+        allowIncomingPeer: () => false,
+      });
+      conn.blobsByPort.set(validPort, transport);
+    }
+    return transport;
+  }
+
+  private rpcEndpoint(conn: Connection, port: number): FipsRpcEndpoint {
+    const validPort = validatePort(port);
+    let rpc = conn.rpcsByPort.get(validPort);
+    if (!rpc) {
+      rpc = new FipsRpcEndpoint(conn.node, undefined, validPort);
+      conn.rpcsByPort.set(validPort, rpc);
+    }
+    return rpc;
+  }
+
   async fetchBlob(
     hash: string,
     providers: readonly FipsProvider[],
@@ -198,45 +246,12 @@ export class FipsClient {
     if (!task) {
       const abort = new AbortController();
       const taskSignal = AbortSignal.any([this.lifetime.signal, abort.signal]);
-      // Keep shared work only while at least one caller still wants it. A queued
-      // tile from an abandoned viewport must not delay the current viewport.
+      // Keep shared work only while at least one caller still wants it. Abandoned
+      // reads immediately cancel on the multiplexed stream and release their slot.
       const promise = (async () => {
         const release = await this.queue.acquire(taskSignal);
-        const errors: unknown[] = [];
-        let missing = 0;
         try {
-          for (const provider of providers) {
-            taskSignal.throwIfAborted();
-            try {
-              const connection = await this.connection(provider);
-              taskSignal.throwIfAborted();
-              this.counters.requests++;
-              const bytes = await this.readFromProvider(
-                connection.blobs,
-                hash,
-                provider.peerId,
-                taskSignal,
-              );
-              if (bytes === null) {
-                missing++;
-                continue;
-              }
-              if (bytes.length > 2 * 1024 ** 2)
-                throw new Error("Oversized Atlas blob");
-              // TcpBlobTransport verifies the hash before returning; HashtreeSource verifies again before persistent caching.
-              this.counters.bytesReceived += bytes.length;
-              return bytes;
-            } catch (error) {
-              taskSignal.throwIfAborted();
-              errors.push(error);
-              this.counters.failovers++;
-            }
-          }
-          if (missing === providers.length) return null;
-          throw new AggregateError(
-            errors,
-            "All FIPS providers failed for this blob",
-          );
+          return await this.raceProviders(hash, providers, taskSignal);
         } finally {
           release();
         }
@@ -258,25 +273,148 @@ export class FipsClient {
       task.waiters--;
       if (!task.waiters && !task.settled) {
         task.abort.abort(
-          new DOMException("Map read is no longer requested", "AbortError"),
+          signal?.aborted
+            ? signal.reason
+            : new DOMException("Map read is no longer requested", "AbortError"),
         );
         if (this.inflight.get(key) === task) this.inflight.delete(key);
       }
     }
   }
-  private async readFromProvider(
+
+  /** Group providers by (seedGroup, servicePort) and race all peers concurrently. */
+  private async raceProviders(
+    hash: string,
+    providers: readonly FipsProvider[],
+    signal: AbortSignal,
+  ): Promise<Uint8Array | null> {
+    signal.throwIfAborted();
+    const groups = new Map<
+      string,
+      { seedUrls: string[]; servicePort: number; peerIds: string[] }
+    >();
+    for (const provider of providers) {
+      const servicePort = validatePort(
+        provider.servicePort ?? TCP_BLOB_SERVICE_PORT,
+      );
+      const groupKey = `${this.seedKey(provider.seedUrls)}:${servicePort}`;
+      let group = groups.get(groupKey);
+      if (!group) {
+        group = {
+          seedUrls: [...new Set(provider.seedUrls)].sort(),
+          servicePort,
+          peerIds: [],
+        };
+        groups.set(groupKey, group);
+      }
+      if (!group.peerIds.includes(provider.peerId))
+        group.peerIds.push(provider.peerId);
+    }
+
+    const groupList = [...groups.values()];
+    if (groupList.length === 1) {
+      const g = groupList[0]!;
+      const conn = await abortable(this.connection(g.seedUrls), signal);
+      signal.throwIfAborted();
+      const blobs = this.blobTransport(conn, g.servicePort);
+      this.counters.requests++;
+      try {
+        const bytes = await this.readFromGroup(blobs, hash, g.peerIds, signal);
+        if (bytes === null) return null;
+        if (bytes.length > 2 * 1024 ** 2)
+          throw new Error("Oversized Atlas blob");
+        this.counters.bytesReceived += bytes.length;
+        return bytes;
+      } catch (error) {
+        signal.throwIfAborted();
+        this.counters.failovers++;
+        throw error;
+      }
+    }
+
+    // Multiple independent seed groups or service ports: race all groups concurrently.
+    const raceAbort = new AbortController();
+    const raceSignal = AbortSignal.any([signal, raceAbort.signal]);
+    type GroupOutcome =
+      | { kind: "found"; bytes: Uint8Array }
+      | { kind: "missing" }
+      | { kind: "failed"; error: unknown };
+    const pending = new Map<number, Promise<readonly [number, GroupOutcome]>>();
+    for (const [index, g] of groupList.entries()) {
+      pending.set(
+        index,
+        (async () => {
+          try {
+            const conn = await abortable(
+              this.connection(g.seedUrls),
+              raceSignal,
+            );
+            raceSignal.throwIfAborted();
+            const blobs = this.blobTransport(conn, g.servicePort);
+            this.counters.requests++;
+            const bytes = await this.readFromGroup(
+              blobs,
+              hash,
+              g.peerIds,
+              raceSignal,
+            );
+            if (bytes === null) return [index, { kind: "missing" }] as const;
+            if (bytes.length > 2 * 1024 ** 2)
+              throw new Error("Oversized Atlas blob");
+            return [index, { kind: "found", bytes }] as const;
+          } catch (error) {
+            return [index, { kind: "failed", error }] as const;
+          }
+        })(),
+      );
+    }
+
+    const errors: unknown[] = [];
+    let missing = 0;
+    try {
+      while (pending.size > 0) {
+        signal.throwIfAborted();
+        const [index, outcome] = await abortable(
+          Promise.race(pending.values()),
+          signal,
+        );
+        pending.delete(index);
+        if (outcome.kind === "found") {
+          raceAbort.abort(
+            new DOMException("Blob won by faster provider group", "AbortError"),
+          );
+          this.counters.bytesReceived += outcome.bytes.length;
+          return outcome.bytes;
+        }
+        if (outcome.kind === "missing") {
+          missing++;
+        } else if (!signal.aborted) {
+          errors.push(outcome.error);
+          this.counters.failovers++;
+        }
+      }
+    } catch (error) {
+      raceAbort.abort(error);
+      throw error;
+    } finally {
+      if (!raceAbort.signal.aborted) raceAbort.abort();
+    }
+    signal.throwIfAborted();
+    if (missing === groupList.length) return null;
+    throw new AggregateError(errors, "All FIPS providers failed for this blob");
+  }
+
+  private async readFromGroup(
     blobs: TcpBlobTransport,
     hash: string,
-    peerId: string,
+    peerIds: readonly string[],
     signal: AbortSignal,
   ) {
+    const hashBytes = fromHex(hash);
     for (let attempt = 0; ; attempt++) {
       signal.throwIfAborted();
       try {
-        // The transport has no per-read cancellation. Let an in-flight TCP read
-        // settle before releasing its slot, but do not retry abandoned work or
-        // close the connection used by unrelated reads.
-        const bytes = await blobs.get(fromHex(hash), [peerId], 0);
+        const bytes = await blobs.get(hashBytes, peerIds, 0, signal);
         signal.throwIfAborted();
         return bytes;
       } catch (error) {
@@ -290,36 +428,62 @@ export class FipsClient {
       }
     }
   }
+
   async request(
     provider: FipsProvider,
     request: FipsRpcRequest,
     signal?: AbortSignal,
   ): Promise<FipsRpcResponse> {
-    if (!provider.rpcPort)
+    if (provider.rpcPort === undefined)
       throw new Error(
         "This FIPS provider does not advertise server operations",
       );
+    const rpcPort = validatePort(provider.rpcPort);
     const combined = AbortSignal.any([
       this.lifetime.signal,
       ...(signal ? [signal] : []),
     ]);
     const release = await this.rpcQueue.acquire(combined);
     try {
-      const connection = await this.connection(provider);
+      const conn = await abortable(
+        this.connection(provider.seedUrls),
+        combined,
+      );
+      const rpc = this.rpcEndpoint(conn, rpcPort);
       this.counters.rpcRequests++;
-      return await connection.rpc.request(provider.peerId, request, combined);
+      return await rpc.request(provider.peerId, request, combined);
     } finally {
       release();
     }
   }
+
   status() {
+    let tcpConnectionsOpened = 0;
+    let activeBlobStreams = 0;
+    let activeRpcStreams = 0;
+    for (const c of this.resolvedConnections) {
+      for (const b of c.blobsByPort.values()) {
+        const s = b.stats();
+        tcpConnectionsOpened += s.tcpConnectionsOpened;
+        activeBlobStreams += s.activeClientStreams;
+      }
+      for (const r of c.rpcsByPort.values()) {
+        const s = r.stats();
+        tcpConnectionsOpened += s.tcpConnectionsOpened;
+        activeRpcStreams += s.activeClientStreams;
+      }
+    }
     return {
       ...this.counters,
       activeTransfers: this.queue.active,
       queuedTransfers: this.queue.queued,
       connections: this.connections.size,
+      tcpConnectionsOpened,
+      activeBlobStreams,
+      activeRpcStreams,
     };
   }
+
   async stop() {
     this.lifetime.abort(new Error("FIPS client closed"));
     this.queue.close();
@@ -328,14 +492,19 @@ export class FipsClient {
       [...this.connections.values()].map(async (task) => {
         const c = await task.catch(() => undefined);
         if (c) {
-          await Promise.all([c.blobs.close(), c.rpc.close()]);
+          await Promise.all([
+            ...[...c.blobsByPort.values()].map((b) => b.close()),
+            ...[...c.rpcsByPort.values()].map((r) => r.close()),
+          ]);
           await c.node.stop();
         }
       }),
     );
     this.connections.clear();
+    this.resolvedConnections.clear();
   }
 }
+
 let singleton: FipsClient | undefined;
 export function getFipsClient() {
   return (singleton ??= new FipsClient());

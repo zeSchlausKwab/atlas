@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { link, open } from "node:fs/promises";
+import { HEADER_SIZE } from "../../packages/format/src/index";
 import { AtlasReader } from "../../packages/format/src/reader";
 import { importMbtiles } from "../../packages/raster/src/mbtiles";
 import type { PreparationProgress } from "../../packages/provisioning/src/selection";
@@ -119,10 +120,10 @@ export async function importArchive(
       reader.index.blocks.reduce((n, b) => n + b.length, 0) +
       reader.index.pages.reduce((n, p) => n + p.length, 0);
     // The total payload size includes paged tiles as well as directory pages.
-    const payloadBytes = archive.size - reader.index.header.payloadOffset;
+    const payloadBytes = reader.index.header.indexOffset - HEADER_SIZE;
     for await (const block of reader.iterateBlocks()) {
       const hash = createHash("sha256"),
-        start = reader.index.header.payloadOffset + block.offset;
+        start = HEADER_SIZE + block.offset;
       for (let at = 0; at < block.length; at += 1024 * 1024) {
         const length = Math.min(1024 * 1024, block.length - at);
         hash.update(await read(start + at, start + at + length));

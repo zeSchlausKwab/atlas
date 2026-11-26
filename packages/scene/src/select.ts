@@ -12,6 +12,7 @@ import {
   packKey,
   pageKey,
   readShape,
+  rootBlock,
   ROOT,
 } from "./automatic";
 
@@ -20,7 +21,7 @@ export async function* selectedAnchors(
   reader: AtlasReader,
   polygon: Polygon,
   signal: AbortSignal,
-  used = (key: string) => {},
+  used = (_key: string) => {},
 ) {
   const box = bounds(polygon),
     outline: PolygonGeometry = {
@@ -32,12 +33,17 @@ export async function* selectedAnchors(
   for (const [page, meta] of index.pages.entries()) {
     signal.throwIfAborted();
     if (!overlaps(meta.bounds, box)) continue;
-    used(pageKey(page));
+    let pageRecorded = false;
     for (const anchor of await anchorPage(reader, page)) {
       if (!overlaps(anchor.bounds, box)) continue;
-      used(packKey(anchor.pack));
       const geometry = await readShape(reader, anchor);
       if (!booleanIntersects(geometry, outline)) continue;
+      // Record pageKey and shape packs only after confirming an intersecting anchor.
+      if (!pageRecorded) {
+        used(pageKey(page));
+        pageRecorded = true;
+      }
+      used(packKey(anchor.pack));
       for (const water of anchor.water) used(packKey(water.pack));
       yield { anchor, geometry };
     }
@@ -72,14 +78,9 @@ export async function sceneDependencies(
   polygon: Polygon,
   signal: AbortSignal,
 ) {
-  const descriptors = new Map(
-    reader.index.blocks
-      .filter((b) => b.key.startsWith("ai-scene/"))
-      .map((b) => [b.key, b]),
-  );
   const used = new Set<Block>();
   for await (const _ of selectedAnchors(reader, polygon, signal, (key) => {
-    const block = descriptors.get(key);
+    const block = rootBlock(reader, key);
     if (!block) throw Error("Missing AI scene block " + key);
     used.add(block);
   })) {

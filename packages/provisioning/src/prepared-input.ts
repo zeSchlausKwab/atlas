@@ -1,6 +1,5 @@
 import { rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { fileHash } from "../../cli/src/source";
 import { runCompiler } from "./process";
 import {
   PreparationStore,
@@ -8,6 +7,14 @@ import {
   type PreparationRecipe,
 } from "./preparation-store";
 import type { VerifiedBuildSource } from "./cached-build";
+
+/** Explicit semantic schema version for osmium smart-extract cache keys.
+ * Bump only when extraction semantics or filter rules change — never on OS patch updates. */
+export const PREPARED_INPUT_SCHEMA_VERSION = "atlas-osm-extract-smart-v1";
+export const PREPARED_INPUT_IMPLEMENTATION = new Bun.CryptoHasher("sha256")
+  .update(PREPARED_INPUT_SCHEMA_VERSION)
+  .digest("hex");
+
 type Bounds = [number, number, number, number];
 function covers(outer: Bounds, inner: Bounds) {
   return (
@@ -45,7 +52,7 @@ export async function preparedInput(o: {
   if (!executable)
     throw new Error("osmium is required to prepare a PBF source");
   if (!validBounds(o.bounds)) throw new Error("Invalid extraction bounds");
-  const implementation = await fileHash(executable, undefined, o.signal);
+  const implementation = PREPARED_INPUT_IMPLEMENTATION;
   const recipe: PreparationRecipe = {
     stage: "osm-extract",
     version: 1,

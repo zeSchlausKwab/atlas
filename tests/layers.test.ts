@@ -191,49 +191,37 @@ test("offline exports preserve the chosen layer subset without reading excluded 
     }),
   ).rejects.toThrow("Invalid selected");
 });
-test("existing packages migrate atomically, retain non-map payload hashes and remain legacy-readable", async () => {
-  const dir = await mkdtemp("/tmp/atlas-layers-");
-  try {
-    const input = `${dir}/input.atlas`,
-      output = `${dir}/output.atlas`,
-      { bytes } = tile(),
-      raw = new TextEncoder().encode("retained metadata ".repeat(500));
-    await Bun.write(
-      input,
-      await encodePackage(
-        manifest,
-        [
-          { key: "tile/0/0/0", z: 0, x: 0, y: 0, features: 8, bytes },
-          {
-            key: "source/test",
-            bytes: Bun.gzipSync(raw),
-            codec: "gzip",
-            rawLength: raw.length,
-          },
-        ],
-        { paged: true },
-      ),
-    );
-    const legacy = await new AtlasReader(
-      new FileSource(Bun.file(input)),
-    ).open();
-    expect((await legacy.tiles(0, 0, 0, 0, 0, ["buildings"]))[0]!.key).toBe(
-      "tile/0/0/0",
-    );
-    await splitPackageLayers(input, output, 1e6);
-    const migrated = await new AtlasReader(
-      new FileSource(Bun.file(output)),
-    ).open();
-    expect(migrated.index.blocks[0]!.hash).toBe(legacy.index.blocks[0]!.hash);
-    expect(await migrated.block("source/test")).toEqual(raw);
-    for (const p of splitTile(bytes))
-      expect(await migrated.block(`tile/${p.layer}/0/0/0`)).toEqual(p.bytes);
-    const before = await Bun.file(input).arrayBuffer();
-    await expect(splitPackageLayers(input, input, 10)).rejects.toThrow(
-      "budget",
-    );
-    expect(await Bun.file(input).arrayBuffer()).toEqual(before);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+test("v3 rejects unsplit tile layers and preserves split-layer payloads across disk writes", async () => {
+  const { bytes } = tile();
+  const raw = new TextEncoder().encode("retained metadata ".repeat(500));
+  const unsplit = await encodePackage(manifest, [
+    { key: "tile/0/0/0", z: 0, x: 0, y: 0, features: 8, bytes },
+  ]);
+  await expect(
+    new AtlasReader(new FileSource(new Blob([unsplit]))).open(),
+  ).rejects.toThrow("Invalid tile address");
+  const split = await encodePackage(
+    { ...manifest, tileLayers: [...MAP_LAYERS] },
+    [
+      ...splitTile(bytes).map((p) => ({
+        key: `tile/${p.layer}/0/0/0`,
+        z: 0,
+        x: 0,
+        y: 0,
+        features: p.features,
+        bytes: p.bytes,
+      })),
+      {
+        key: "source/test",
+        bytes: Bun.gzipSync(raw),
+        codec: "gzip" as const,
+        rawLength: raw.length,
+      },
+    ],
+  );
+  const reader = await new AtlasReader(new FileSource(new Blob([split]))).open();
+  expect(await reader.block("source/test")).toEqual(raw);
+  for (const p of splitTile(bytes))
+    expect(await reader.block(`tile/${p.layer}/0/0/0`)).toEqual(p.bytes);
+  reader.dispose();
 });

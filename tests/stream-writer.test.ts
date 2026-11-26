@@ -2,7 +2,12 @@ import { test, expect } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { StreamWriter } from "../packages/cli/src/stream-writer";
 import { AtlasReader, FileSource } from "../packages/format/src/reader";
-import type { Manifest } from "../packages/format/src/index";
+import {
+  FORMAT_VERSION,
+  HEADER_FLAG_GZIP_INDEX,
+  HEADER_SIZE,
+  type Manifest,
+} from "../packages/format/src/index";
 const m: Omit<Manifest, "snapshot"> = {
   format: "atlas",
   version: 1,
@@ -18,7 +23,7 @@ const m: Omit<Manifest, "snapshot"> = {
   limitations: [],
   tileLayers: ["water"],
 };
-test("disk directory preserves all blocks across multiple leaves and rejects duplicates", async () => {
+test("single-pass v3 writer preserves all blocks across multiple leaves without rewrite and rejects duplicates", async () => {
   const dir = await mkdtemp("/tmp/atlas-writer-");
   const writer = await new StreamWriter(
     dir + "/map.atlas",
@@ -33,20 +38,27 @@ test("disk directory preserves all blocks across multiple leaves and rejects dup
       writer.add({ key: "tile/water/6/0/1", bytes }),
     ).rejects.toThrow();
     const progress: { stage: string; done: number; total: number }[] = [];
-    await writer.finish(m, undefined, (stage, done, total) =>
+    const finalSize = await writer.finish(m, undefined, (stage, done, total) =>
       progress.push({ stage, done, total }),
     );
     expect(
       progress.filter((p) => p.stage === "directory").map((p) => p.done),
     ).toEqual([0, 1, 2]);
     const payload = progress.filter((p) => p.stage === "payload");
-    expect(payload[0]!.done).toBe(0);
-    expect(payload.at(-1)!.done).toBe(payload.at(-1)!.total);
-    expect(payload.at(-1)!.total).toBeGreaterThan(512);
+    expect(payload.length).toBe(1);
+    expect(payload[0]!.done).toBe(finalSize);
+    expect(payload[0]!.total).toBe(finalSize);
     const r = await new AtlasReader(
       new FileSource(Bun.file(dir + "/map.atlas")),
     ).open();
+    expect(r.index.header.version).toBe(FORMAT_VERSION);
+    expect(r.index.header.flags).toBe(HEADER_FLAG_GZIP_INDEX);
+    expect(r.index.header.fileLength).toBe(finalSize);
     expect(r.index.pages.length).toBe(2);
+    const lastPage = r.index.pages.at(-1)!;
+    expect(r.index.header.indexOffset).toBe(
+      HEADER_SIZE + lastPage.offset + lastPage.length,
+    );
     expect((await r.allBlocks()).length).toBe(64);
     expect(await r.block("tile/water/6/63/1")).toEqual(bytes);
     r.dispose();
@@ -56,14 +68,14 @@ test("disk directory preserves all blocks across multiple leaves and rejects dup
   }
 });
 
-test("in-place archive compaction preserves payload across overlapping chunks and failed replacement", async () => {
+test("large single-pass streaming archive preserves multi-chunk payload integrity and protects failed replacement", async () => {
   const { randomFillSync } = await import("node:crypto");
   const dir = await mkdtemp("/tmp/atlas-writer-large-");
   const path = dir + "/map.atlas";
   const writer = await new StreamWriter(path, 100 * 1024 ** 2).open();
   const hashes: string[] = [];
   try {
-    // More than the reserved 64 MiB prefix, and multiple 4 MiB copy chunks.
+    // 72 MiB payload (> old 64 MiB reserve) written single-pass directly from offset 32.
     for (let x = 0; x < 9; x++) {
       const bytes = randomFillSync(new Uint8Array(8 * 1024 ** 2));
       hashes.push(new Bun.CryptoHasher("sha256").update(bytes).digest("hex"));

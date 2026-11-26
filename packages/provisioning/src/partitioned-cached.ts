@@ -19,6 +19,7 @@ import {
   type VerifiedBuildSource,
 } from "./cached-build";
 import { compilePartitioned } from "../../cli/src/partitioned";
+import { ensureNativeBinaries } from "./native-binary";
 import { runCompiler } from "./process";
 import type { PackageSelection, PreparationProgress } from "./selection";
 import { compilerProgress } from "./compiler-progress";
@@ -226,19 +227,9 @@ export async function importPartitionedCached(
       }
     }
     progress("Verified regional PBF is ready; compiling bounded stages…");
-    await runCompiler(
-      [
-        "cargo",
-        "build",
-        "--release",
-        "--locked",
-        "-p",
-        "atlas-osm-import",
-        "--bins",
-      ],
-      ROOT,
-      signal,
-      (line) => progress(line),
+    await ensureNativeBinaries(
+      ["source-store", "transport-partitioned", "display-tiles"],
+      { signal, progress: (line) => progress(line) },
     );
     return await compilePartitioned({
       ocean,

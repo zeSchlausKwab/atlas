@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { encodePackage } from "../packages/format/src/writer";
-import { project, type Manifest } from "../packages/format/src/index";
+import { HEADER_SIZE, project, type Manifest } from "../packages/format/src/index";
 import { AtlasReader, FileSource } from "../packages/format/src/reader";
 import { ChatDataRuntime } from "../packages/chat/src/data";
 const encode = (v: unknown) => new TextEncoder().encode(JSON.stringify(v));
@@ -196,7 +196,7 @@ test("unfiltered broad preparation reports before reading and uses bounded concu
     16383,
   );
   const payloadOffsets = new Set(
-    cells.map((b) => reader.index.header.payloadOffset + b.offset),
+    cells.map((b) => HEADER_SIZE + b.offset),
   );
   const source = reader.source;
   const delayed = reader.fork(
@@ -295,7 +295,7 @@ test.each(["planning", "reading"] as const)(
         ? await reader.spatial("search/locations-data", 14, 0, 16383, 0, 16383)
         : [];
     const payloadOffsets = new Set(
-      cells.map((b) => reader.index.header.payloadOffset + b.offset),
+      cells.map((b) => HEADER_SIZE + b.offset),
     );
     const c = new AbortController();
     let pending = 0,

@@ -1,4 +1,5 @@
 //! Operation-only WASM facade. The native routing core has no browser dependencies.
+use atlas_routing::contours::IsochroneUnit;
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -60,9 +61,36 @@ impl CellWalkingRouter {
             .set_profile(profile)
             .map_err(|e| JsValue::from_str(&e))
     }
+    pub fn set_snap_limit(&mut self, meters: f64) -> Result<(), JsValue> {
+        self.inner
+            .set_snap_limit(meters)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+    pub fn set_mld_enabled(&mut self, enabled: bool) {
+        self.inner.set_mld_enabled(enabled);
+    }
+    pub fn cancel(&mut self) {
+        self.inner.cancel();
+    }
     pub fn begin_isochrone(&mut self, lon: f64, lat: f64, bands: &[f64]) -> Result<(), JsValue> {
         self.inner
             .begin_isochrone([lon, lat], bands.to_vec())
+            .map_err(|e| JsValue::from_str(&e))
+    }
+    pub fn begin_isochrone_with_unit(
+        &mut self,
+        lon: f64,
+        lat: f64,
+        bands: &[f64],
+        unit: &str,
+    ) -> Result<(), JsValue> {
+        let parsed = match unit {
+            "seconds" => IsochroneUnit::Seconds,
+            "meters" => IsochroneUnit::Meters,
+            _ => return Err(JsValue::from_str("Unknown isochrone unit (use 'seconds' or 'meters')")),
+        };
+        self.inner
+            .begin_isochrone_with_unit([lon, lat], bands.to_vec(), parsed)
             .map_err(|e| JsValue::from_str(&e))
     }
     pub fn begin(&mut self, ax: f64, ay: f64, bx: f64, by: f64) -> Result<(), JsValue> {
@@ -76,8 +104,21 @@ impl CellWalkingRouter {
     pub fn empty(&mut self, x: u32, y: u32) {
         self.inner.empty(x, y);
     }
+    pub fn empty_at(&mut self, z: u32, x: u32, y: u32) {
+        self.inner.empty_at(z, x, y);
+    }
     pub fn step(&mut self) -> Result<String, JsValue> {
-        let value = self.inner.step(2048).map_err(|e| JsValue::from_str(&e))?;
+        let value = self
+            .inner
+            .step(16_384)
+            .map_err(|e| JsValue::from_str(&e))?;
+        serde_json::to_string(&value).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+    pub fn step_limit(&mut self, limit: u32) -> Result<String, JsValue> {
+        let value = self
+            .inner
+            .step(limit as usize)
+            .map_err(|e| JsValue::from_str(&e))?;
         serde_json::to_string(&value).map_err(|e| JsValue::from_str(&e.to_string()))
     }
     pub fn used_keys(&self) -> String {

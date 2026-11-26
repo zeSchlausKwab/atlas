@@ -6,21 +6,22 @@ import {
 } from "./cache";
 import type { BlockStore } from "./store";
 import {
-  MAP_LAYERS,
-  tileLayer,
-  type MapLayer,
   HEADER_SIZE,
   INDEX_PAGE_SIZE,
-  spatialAddress,
-  validateBlocks,
-  type IndexPage,
+  MAP_LAYERS,
+  decodeIndex,
   parseHeader,
-  parseIndex,
   sha256,
-  type PackageIndex,
+  spatialAddress,
+  tileLayer,
+  validateBlocks,
   type Block,
+  type IndexPage,
+  type MapLayer,
+  type PackageIndex,
   type Peak,
 } from "./index";
+
 export type DataPurpose =
   | "map"
   | "labels"
@@ -77,6 +78,8 @@ export interface ReadEvent {
 }
 export interface ByteSource {
   read(start: number, end: number, signal?: AbortSignal): Promise<Uint8Array>;
+  /** True when bytes returned by read() are already cryptographically verified (e.g. Hashtree Merkle proof). */
+  readonly verifiedReads?: boolean;
 }
 export { HttpSource } from "./http-source";
 export { RemoteSource } from "./remote-source";
@@ -87,6 +90,29 @@ export class FileSource implements ByteSource {
     return new Uint8Array(await this.file.slice(start, end).arrayBuffer());
   }
 }
+
+const PAGE_COORD_STRIDE = 0x4000000; // 2^26, safely > ceil(2^26 / INDEX_PAGE_SIZE)
+interface SpatialPageBucket {
+  byCoord: Map<number, IndexPage>;
+  list: IndexPage[];
+}
+type SpatialPageIndex = Map<string, SpatialPageBucket>;
+
+function buildPageIndex(pages: readonly IndexPage[]): SpatialPageIndex {
+  const index: SpatialPageIndex = new Map();
+  for (const page of pages) {
+    const bucketKey = `${page.prefix}\0${page.z}`;
+    let bucket = index.get(bucketKey);
+    if (!bucket) {
+      bucket = { byCoord: new Map(), list: [] };
+      index.set(bucketKey, bucket);
+    }
+    bucket.byCoord.set(page.y * PAGE_COORD_STRIDE + page.x, page);
+    bucket.list.push(page);
+  }
+  return index;
+}
+
 export class AtlasReader {
   index!: PackageIndex;
   offline = false;
@@ -133,6 +159,7 @@ export class AtlasReader {
   private pending = new Map<string, Promise<Uint8Array>>();
   private pages: BudgetCache<string, Block[]>;
   private pageRequests = new Map<string, Promise<Block[]>>();
+  private pageIndex: SpatialPageIndex = new Map();
   private byKey = new Map<string, Block>();
   constructor(
     readonly source: ByteSource,
@@ -148,6 +175,10 @@ export class AtlasReader {
       beforeBlock?: (block: Block) => void;
       /** Observe completed source transfers, including independent scoped forks. Cache hits do not transfer bytes. */
       onTransfer?: (event: ReadEvent) => void;
+      /** Skip per-block SHA-256 verification when explicitly requested (or set false to force checks even on verifiedReads sources). */
+      skipHashCheck?: boolean;
+      /** Optional per-read trust hook returning true when the bytes are already cryptographically verified. */
+      isReadVerified?: (block: Block, fromStore: boolean) => boolean;
     } = {},
   ) {
     this.cache = new DecodedCache(options.cacheBudgets);
@@ -163,15 +194,17 @@ export class AtlasReader {
       },
     );
   }
-  /** An independent session pinned to this verified index; changing its policy never changes the map reader. */
+  /** An independent session pinned to this verified immutable index; changing its policy never changes the map reader. */
   fork(options: AtlasReader["options"] = {}, source: ByteSource = this.source) {
     this.active();
     const reader = new AtlasReader(source, undefined, {
       ...this.options,
       ...options,
     });
-    reader.index = structuredClone(this.index);
-    reader.byKey = new Map(reader.index.blocks.map((b) => [b.key, b]));
+    // Share the immutable opened index and spatial page index directly (no O(N) structuredClone).
+    reader.index = this.index;
+    reader.pageIndex = this.pageIndex;
+    reader.byKey = new Map(this.index.blocks.map((b) => [b.key, b]));
     for (const [key, blocks] of this.pages) {
       for (const b of blocks) reader.byKey.set(b.key, b);
       reader.pages.set(key, blocks);
@@ -183,6 +216,10 @@ export class AtlasReader {
   get memory() {
     return { decoded: this.cache.stats, directory: this.pages.stats };
   }
+  /** O(1) lookup for root or currently-loaded spatial block descriptors. */
+  blockDescriptor(key: string): Block | undefined {
+    return this.byKey.get(key);
+  }
   async open() {
     this.active();
     let headerBytes: Uint8Array, indexBytes: Uint8Array;
@@ -191,8 +228,8 @@ export class AtlasReader {
       const header = parseHeader(headerBytes);
       indexBytes = await this.readRange(
         "index",
-        HEADER_SIZE,
-        header.payloadOffset,
+        header.indexOffset,
+        header.fileLength,
       );
     } catch (error) {
       // Only transport failures permit using a previously validated snapshot.
@@ -204,7 +241,9 @@ export class AtlasReader {
       this.offline = true;
     }
     this.active();
-    this.index = parseIndex(parseHeader(headerBytes), indexBytes);
+    this.index = await decodeIndex(parseHeader(headerBytes), indexBytes);
+    this.active();
+    this.pageIndex = buildPageIndex(this.index.pages);
     this.byKey = new Map(this.index.blocks.map((b) => [b.key, b]));
     if (this.options.sourceId)
       await this.options.store?.putIndex(this.options.sourceId, {
@@ -234,15 +273,28 @@ export class AtlasReader {
     xmax: number,
     ymin: number,
     ymax: number,
-  ) {
-    return this.index.pages.filter(
-      (p) =>
-        (p.prefix ?? "tile") === prefix &&
-        p.z === z &&
-        p.x >= Math.floor(xmin / INDEX_PAGE_SIZE) &&
-        p.x <= Math.floor(xmax / INDEX_PAGE_SIZE) &&
-        p.y >= Math.floor(ymin / INDEX_PAGE_SIZE) &&
-        p.y <= Math.floor(ymax / INDEX_PAGE_SIZE),
+  ): IndexPage[] {
+    const bucket = this.pageIndex.get(`${prefix}\0${z}`);
+    if (!bucket) return [];
+    const px0 = Math.floor(xmin / INDEX_PAGE_SIZE);
+    const px1 = Math.floor(xmax / INDEX_PAGE_SIZE);
+    const py0 = Math.floor(ymin / INDEX_PAGE_SIZE);
+    const py1 = Math.floor(ymax / INDEX_PAGE_SIZE);
+    if (px1 < px0 || py1 < py0) return [];
+    const span = (px1 - px0 + 1) * (py1 - py0 + 1);
+    if (span <= bucket.list.length) {
+      const result: IndexPage[] = [];
+      for (let py = py0; py <= py1; py++) {
+        const row = py * PAGE_COORD_STRIDE;
+        for (let px = px0; px <= px1; px++) {
+          const p = bucket.byCoord.get(row + px);
+          if (p) result.push(p);
+        }
+      }
+      return result;
+    }
+    return bucket.list.filter(
+      (p) => p.x >= px0 && p.x <= px1 && p.y >= py0 && p.y <= py1,
     );
   }
   private async loadPage(page: IndexPage): Promise<Block[]> {
@@ -260,7 +312,7 @@ export class AtlasReader {
           const a = spatialAddress(b.key);
           return (
             !a ||
-            a.prefix !== (page.prefix ?? "tile") ||
+            a.prefix !== page.prefix ||
             a.z !== page.z ||
             Math.floor(a.x / INDEX_PAGE_SIZE) !== page.x ||
             Math.floor(a.y / INDEX_PAGE_SIZE) !== page.y ||
@@ -283,12 +335,10 @@ export class AtlasReader {
     }
   }
   private tilePrefixes(layers: readonly MapLayer[]) {
-    if (!layers.length) return [];
-    return this.index.manifest.tileLayers
-      ? layers
-          .filter((l) => this.index.manifest.tileLayers!.includes(l))
-          .map((l) => `tile/${l}`)
-      : ["tile"];
+    if (!layers.length || !this.index.manifest.tileLayers?.length) return [];
+    return layers
+      .filter((l) => this.index.manifest.tileLayers!.includes(l))
+      .map((l) => `tile/${l}`);
   }
   tilesCached(
     z: number,
@@ -436,7 +486,7 @@ export class AtlasReader {
   async *iterateBlocks(prefix = ""): AsyncGenerator<Block> {
     for (const b of this.index.blocks) if (b.key.startsWith(prefix)) yield b;
     for (const page of this.index.pages) {
-      const family = `${page.prefix ?? "tile"}/`;
+      const family = `${page.prefix}/`;
       if (prefix && !family.startsWith(prefix) && !prefix.startsWith(family))
         continue;
       for (const b of await this.loadPage(page))
@@ -487,7 +537,7 @@ export class AtlasReader {
     this.active();
     this.options.beforeBlock?.(block);
     const key = block.key;
-    const start = this.index.header.payloadOffset + block.offset;
+    const start = HEADER_SIZE + block.offset;
     const cached = this.cache.get(key);
     if (cached) {
       this.cacheHits++;
@@ -520,7 +570,13 @@ export class AtlasReader {
           cached: true,
         });
       }
-      if ((await sha256(bytes)) !== block.hash)
+      const skipHash =
+        this.options.skipHashCheck === false
+          ? false
+          : this.options.skipHashCheck === true ||
+            (!stored && this.source.verifiedReads === true) ||
+            this.options.isReadVerified?.(block, !!stored) === true;
+      if (!skipHash && (await sha256(bytes)) !== block.hash)
         throw new Error(`Integrity check failed: ${key}`);
       const decoded =
         block.codec === "gzip"

@@ -18,6 +18,7 @@ const manifest: Omit<Manifest, "snapshot"> = {
   features: 4096,
   peaks: 0,
   places: [],
+  tileLayers: ["land"],
   capabilities: ["vector-rendering"],
   limitations: [],
 };
@@ -36,6 +37,20 @@ test("independent byte budgets preserve frequently used map blocks through routi
   cache.set("tile/huge", new Uint8Array(10));
   expect(cache.stats.map.bytes).toBeLessThanOrEqual(4);
   expect(cache.has("tile/huge")).toBe(false);
+});
+test("raster and boundary-display blocks route into the map cache domain instead of semantic", () => {
+  const cache = new DecodedCache({ map: 10, semantic: 4 });
+  cache.set("raster/hillshade/8/1/2", new Uint8Array(4));
+  cache.set("boundary-display/8/1/2", new Uint8Array(4));
+  expect(cache.stats.map.bytes).toBe(8);
+  expect(cache.stats.semantic.bytes).toBe(0);
+  // Heavy semantic churn must never evict raster or boundary-display blocks.
+  for (let i = 0; i < 20; i++)
+    cache.set(`search/terms/${i}`, new Uint8Array(4));
+  expect(cache.has("raster/hillshade/8/1/2")).toBe(true);
+  expect(cache.has("boundary-display/8/1/2")).toBe(true);
+  expect(cache.stats.map.bytes).toBe(8);
+  expect(cache.stats.semantic.bytes).toBe(4);
 });
 test("active meshes survive budget pressure and become evictable when the view releases them", () => {
   const disposed: string[] = [];
@@ -57,7 +72,7 @@ test("active meshes survive budget pressure and become evictable when the view r
 });
 test("queries spanning more descriptors than the budget stay complete, including direct and concurrent reads", async () => {
   const inputs = Array.from({ length: 4096 }, (_, i) => ({
-    key: `tile/8/${128 + (i % 64)}/${64 + Math.floor(i / 64)}`,
+    key: `tile/land/8/${128 + (i % 64)}/${64 + Math.floor(i / 64)}`,
     z: 8,
     x: 128 + (i % 64),
     y: 64 + Math.floor(i / 64),
@@ -163,7 +178,7 @@ test("a destroyed tile scheduler never uploads an in-flight response", async () 
 });
 
 test("disposed readers cannot refill decoded or persistent caches after late downloads", async () => {
-  const key = "tile/8/128/64";
+  const key = "tile/land/8/128/64";
   const bytes = await encodePackage(manifest, [
     { key, z: 8, x: 128, y: 64, features: 1, bytes: new Uint8Array([1, 2]) },
   ]);

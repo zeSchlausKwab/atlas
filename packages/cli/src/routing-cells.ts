@@ -2,15 +2,18 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AtlasReader, FileSource } from "../../format/src/reader";
-import { sha256, type RoutingMetadata } from "../../format/src/index";
 import { DiskWriter } from "./disk-writer";
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
+export interface PartitionedCellsSummary {
+  zoom: 14;
+  count: number;
+  codec: "rcl2";
+}
 export async function addRoutingCells(
   writer: DiskWriter,
   bytes: Uint8Array,
   prefix = "routing/cells",
-): Promise<RoutingMetadata["cells"]> {
+): Promise<PartitionedCellsSummary | undefined> {
   const temp = await mkdtemp(join(tmpdir(), "atlas-routing-input-"));
   try {
     const source = join(temp, "graph.rte");
@@ -26,7 +29,7 @@ export async function addRoutingCellFile(
   writer: DiskWriter,
   source: string,
   prefix = "routing/cells",
-): Promise<RoutingMetadata["cells"]> {
+): Promise<PartitionedCellsSummary | undefined> {
   const temp = await mkdtemp(join(tmpdir(), "atlas-routing-"));
   try {
     const out = join(temp, "cells");
@@ -61,51 +64,19 @@ export async function addRoutingCellFile(
       });
     }
     return files.length
-      ? { zoom: 14, count: files.length, codec: "rcl1" }
+      ? { zoom: 14, count: files.length, codec: "rcl2" }
       : undefined;
   } finally {
     await rm(temp, { recursive: true, force: true });
   }
 }
 export async function partitionPackageRouting(
-  input: string,
-  output: string,
-  maxBytes: number,
-  progress = console.log,
-) {
-  const reader = await new AtlasReader(new FileSource(Bun.file(input))).open();
-  const routing = reader.index.manifest.routing;
-  if (!routing) throw new Error("Package has no reference walking graph");
-  if (routing.cells) throw new Error("Package already contains routing cells");
-  const writer = await new DiskWriter(output, maxBytes).open();
-  let n = 0;
-  for (const b of await reader.allBlocks()) {
-    const start = reader.index.header.payloadOffset + b.offset;
-    const bytes = await reader.source.read(start, start + b.length);
-    if ((await sha256(bytes)) !== b.hash)
-      throw new Error(`Integrity check failed: ${b.key}`);
-    await writer.add({ ...b, bytes });
-    if (++n % 50000 === 0)
-      progress(`Copied ${n.toLocaleString()} existing blocks…`);
-  }
-  progress("Partitioning the walking graph…");
-  const cells = await addRoutingCells(
-    writer,
-    await reader.block(routing.block),
+  _input: string,
+  _output: string,
+  _maxBytes: number,
+  _progress = console.log,
+): Promise<never> {
+  throw new Error(
+    "Legacy walking-v1 routing partitioning is removed in ATLAS v3; use `cli transport` instead.",
   );
-  const { snapshot, ...manifest } = reader.index.manifest;
-  const bytes = await writer.finish({
-    ...manifest,
-    routing: { ...routing, cells },
-    capabilities: [
-      ...manifest.capabilities,
-      ...(cells ? ["paged-walking-routing"] : []),
-    ],
-  });
-  return {
-    file: output,
-    bytes,
-    cells: cells?.count ?? 0,
-    parentSnapshot: snapshot,
-  };
 }

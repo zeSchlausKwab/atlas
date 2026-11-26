@@ -1,5 +1,4 @@
 //! Source semantics independent of display classes. References keep their original order.
-use crate::node_store::NodeStore;
 use osmpbfreader::{Node, OsmId, Relation, Tags, Way};
 use serde_json::{json, Value};
 pub fn enabled() -> bool {
@@ -65,12 +64,7 @@ fn is_area(t: &Tags) -> bool {
         .contains(&get("natural"))
         || get("waterway") == "riverbank"
 }
-pub fn way(w: &Way, nodes: &NodeStore) -> Value {
-    let points: Option<Vec<_>> = w
-        .nodes
-        .iter()
-        .map(|id| nodes.get(id).map(|n| n.0))
-        .collect();
+pub fn way_with_coords(w: &Way, points: Option<&[[f64; 2]]>) -> Value {
     let geometry = points.filter(|p| p.len() >= 2).map(|p| {
         if p.len() >= 4 && w.nodes.first() == w.nodes.last() && is_area(&w.tags) {
             json!({"type":"Polygon","coordinates":[p]})

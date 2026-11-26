@@ -1,10 +1,10 @@
 import { test, expect } from "bun:test";
 import init from "../packages/routing/pkg/atlas_routing_wasm";
 import { AtlasReader, FileSource } from "../packages/format/src/reader";
-import { encodePackage } from "../packages/format/src/writer";
+import { encodePackage, type InputBlock } from "../packages/format/src/writer";
+import { project } from "../packages/format/src/index";
 import { buildFeatures } from "../packages/features/src/compile";
 import {
-  AtlasFeatures,
   asPolylines,
   type FeatureQuery,
 } from "../packages/features/src/index";
@@ -14,26 +14,55 @@ import {
 } from "../packages/operations/src/index";
 import { createApiHandler } from "../apps/server/api";
 import type { FeatureCollection } from "geojson";
+
 const encode = (v: unknown) => new TextEncoder().encode(JSON.stringify(v));
-async function fixture() {
-  const graph = new Uint8Array(12 + 3 * 24 + 2 * 20),
-    v = new DataView(graph.buffer);
-  graph.set(new TextEncoder().encode("RTE1"));
+
+function walkingCells(): { inputs: InputBlock[]; count: number } {
+  const pts: [number, number][] = [
+    [9.0, 47],
+    [9.01, 47],
+    [9.02, 47],
+  ];
+  const raw = new Uint8Array(20 + 3 * 24 + 2 * 28);
+  const v = new DataView(raw.buffer);
+  raw.set(new TextEncoder().encode("RTE2"));
   v.setUint32(4, 3, true);
   v.setUint32(8, 2, true);
-  for (let i = 0; i < 3; i++) {
-    const p = 12 + i * 24;
-    v.setBigInt64(p, BigInt(100 + i), true);
-    v.setFloat64(p + 8, 9 + i * 0.01, true);
-    v.setFloat64(p + 16, 47, true);
-  }
+  v.setUint32(16, 0, true);
+  pts.forEach((p, i) => {
+    const at = 20 + i * 24;
+    v.setBigInt64(at, BigInt(100 + i), true);
+    v.setFloat64(at + 8, p[0], true);
+    v.setFloat64(at + 16, p[1], true);
+  });
   for (let i = 0; i < 2; i++) {
-    const p = 12 + 72 + i * 20;
-    v.setUint32(p, i, true);
-    v.setUint32(p + 4, i + 1, true);
-    v.setBigInt64(p + 8, BigInt(200 + i), true);
-    v.setUint8(p + 16, 3);
+    const at = 92 + i * 28;
+    v.setUint32(at, i, true);
+    v.setUint32(at + 4, i + 1, true);
+    v.setBigInt64(at + 8, BigInt(200 + i), true);
+    v.setUint8(at + 16, 3);
+    v.setFloat32(at + 20, 600, true);
+    v.setFloat32(at + 24, 600, true);
   }
+  const start = project(...pts[0]!).map((u) => Math.floor(u * 16384));
+  const end = project(...pts[2]!).map((u) => Math.floor(u * 16384));
+  const inputs: InputBlock[] = [];
+  for (let x = start[0]!; x <= end[0]!; x++) {
+    const cell = new Uint8Array(16 + raw.length + 8);
+    const cv = new DataView(cell.buffer);
+    cell.set(new TextEncoder().encode("RCL2"));
+    cv.setUint32(4, 14, true);
+    cv.setUint32(8, x, true);
+    cv.setUint32(12, start[1]!, true);
+    cell.set(raw, 16);
+    cv.setUint32(16 + raw.length + 4, 1, true);
+    inputs.push({ key: `routing/walking/cells/14/${x}/${start[1]}`, bytes: cell });
+  }
+  return { inputs, count: inputs.length };
+}
+
+async function fixture() {
+  const routing = walkingCells();
   const source: FeatureCollection = {
     type: "FeatureCollection",
     features: [
@@ -86,35 +115,43 @@ async function fixture() {
       peaks: 1,
       places: [],
       featureZoom: 12,
+      tileLayers: ["water"],
       capabilities: [
         "vector-rendering",
-        "walking-routing",
+        "transport-routing",
         "location-search",
         "reverse-street",
         "peak-query",
         "feature-extraction",
       ],
       limitations: [],
-      routing: {
-        block: "routing/walking",
-        profile: "walking-v1",
-        scope: "retained-source-extract",
-        nodes: 3,
-        segments: 2,
-        bytes: graph.length,
-        skippedWays: 0,
-        snapLimitMeters: 150,
+      transport: {
+        version: 1,
+        profiles: {
+          walking: {
+            prefix: "routing/walking/cells",
+            zoom: 14,
+            count: routing.count,
+            codec: "rcl2",
+            nodes: 3,
+            segments: 2,
+            turns: 0,
+            skippedWays: 0,
+            unsupportedRestrictions: 0,
+            excludedRestrictionWays: 0,
+          },
+        },
       },
     },
     [
       {
-        key: "tile/0/0/0",
+        key: "tile/water/0/0/0",
         z: 0,
         x: 0,
         y: 0,
         bytes: new Uint8Array([84, 73, 76, 49, 0, 0, 0, 0]),
       },
-      { key: "routing/walking", bytes: graph },
+      ...routing.inputs,
       {
         key: "query/peaks",
         bytes: encode([
@@ -165,7 +202,6 @@ async function fixture() {
         bytes: encode({ schema: "features-v1", features }),
       })),
     ],
-    { paged: true },
   );
   const reader = await new AtlasReader(
     new FileSource(new Blob([bytes])),
@@ -334,7 +370,7 @@ test("API rejects mismatched snapshots and invalid requests before reading any d
   engine.destroy();
 });
 
-test("capability discovery describes actual dependencies and legacy coverage without reading payloads", async () => {
+test("capability discovery describes v3 cell routing and coverage without reading payloads", async () => {
   const { reader, engine } = await fixture();
   const before = reader.bytesRead;
   const response = await createApiHandler(engine)(
@@ -348,12 +384,12 @@ test("capability discovery describes actual dependencies and legacy coverage wit
   expect(catalog.operations.route.dependencies).toEqual([
     {
       profile: "walking",
-      family: "routing/walking",
-      schema: "rte",
-      versions: [1],
+      family: "routing/walking/cells",
+      schema: "rcl",
+      versions: [2],
     },
   ]);
-  expect(catalog.operations.isochrone.available).toBe(false);
+  expect(catalog.operations.isochrone.available).toBe(true);
   expect(catalog.operations.search.available).toBe(true);
   expect(catalog.operations.reverse.available).toBe(true);
   expect(catalog.operations.peak.available).toBe(true);

@@ -1,14 +1,11 @@
-/** Geometry construction is deterministic and has no data-source or UI dependencies. */
-import buffer from "@turf/buffer";
-import union from "@turf/union";
-import difference from "@turf/difference";
-import intersect from "@turf/intersect";
-import area from "@turf/area";
-import valid from "@turf/boolean-valid";
-import kinks from "@turf/kinks";
-import pointInPolygon from "@turf/boolean-point-in-polygon";
-import intersects from "@turf/boolean-intersects";
-import type { Feature, FeatureCollection, Position } from "geojson";
+/** Geometry construction is deterministic, Rust/WASM-backed, and has no data-source or UI dependencies. */
+import type {
+  Feature,
+  FeatureCollection,
+  MultiPolygon,
+  Polygon,
+  Position,
+} from "geojson";
 import {
   fc,
   polygon,
@@ -21,6 +18,10 @@ import {
   type Surface,
   type Output,
 } from "./index";
+import { ensureSpatialWasm } from "./wasm";
+
+/** Hard cap on quarter-circle tessellation steps to prevent unbounded vertex blowup. */
+export const MAX_QUADRANT_STEPS = 64;
 
 export function checkpoint(
   signal: AbortSignal,
@@ -51,63 +52,74 @@ export function validateCoordinates(source: FeatureCollection) {
         );
   }
 }
-/** JSTS steps are segments per quarter-circle; sagitta bounds round-join tessellation. */
-function steps(radius: number, tolerance: number) {
+/** Quarter-circle tessellation steps bounded by sagitta tolerance and capped at MAX_QUADRANT_STEPS. */
+export function steps(radius: number, tolerance: number): number {
   positive(radius, "radiusMeters");
   positive(tolerance, "toleranceMeters");
   const angle = Math.acos(1 - Math.min(tolerance / radius, 1));
+  if (!Number.isFinite(angle) || angle <= 0) return MAX_QUADRANT_STEPS;
   const n = Math.max(8, Math.ceil(Math.PI / (4 * angle)));
-  if (!Number.isSafeInteger(n))
-    throw new Error(
-      "Tolerance is below floating-point precision for this radius",
-    );
-  return n;
+  if (!Number.isFinite(n)) return MAX_QUADRANT_STEPS;
+  return Math.min(n, MAX_QUADRANT_STEPS);
 }
-async function dissolve(
-  features: Surface[],
-  tick: (s: string) => Promise<void>,
-): Promise<Surface | null> {
-  // Balanced unions avoid repeatedly reprocessing a growing, complex polygon.
-  let level = features;
-  while (level.length > 1) {
-    const next: Surface[] = [];
-    for (let i = 0; i < level.length; i += 2) {
-      await tick(`Dissolving ${level.length} polygon parts`);
-      const shape = level[i + 1]
-        ? union(fc([level[i]!, level[i + 1]!]))
-        : level[i]!;
-      if (shape) next.push(shape);
-    }
-    level = next;
-  }
-  return level[0] ?? null;
+
+type PolyGeometry = Polygon | MultiPolygon;
+
+async function dissolvePolys(
+  geometries: PolyGeometry[],
+): Promise<PolyGeometry | null> {
+  if (!geometries.length) return null;
+  if (geometries.length === 1) return geometries[0]!;
+  const wasm = await ensureSpatialWasm();
+  const out = JSON.parse(
+    wasm.dissolve_polygons(JSON.stringify(geometries)),
+  ) as { geometry: PolyGeometry | null };
+  return out.geometry;
 }
+
+async function overlayPair(
+  a: PolyGeometry | null,
+  b: PolyGeometry | null,
+  mode: "union" | "intersection" | "difference",
+): Promise<{ geometry: PolyGeometry | null; areaM2: number }> {
+  const wasm = await ensureSpatialWasm();
+  return JSON.parse(
+    wasm.overlay_op(
+      JSON.stringify(a ? [a] : []),
+      JSON.stringify(b ? [b] : []),
+      mode,
+    ),
+  ) as { geometry: PolyGeometry | null; areaM2: number };
+}
+
 async function buffered(
   source: FeatureCollection,
   radius: number,
   tolerance: number,
   tick: (s: string) => Promise<void>,
-) {
-  const n = steps(radius, tolerance),
-    parts: Surface[] = [];
-  for (let i = 0; i < source.features.length; i++) {
-    await tick(
-      `Buffering ${i + 1}/${source.features.length} geometries at ${radius} m`,
+): Promise<PolyGeometry | null> {
+  if (!source.features.length) return null;
+  steps(radius, tolerance);
+  await tick(
+    `Buffering ${source.features.length} geometries at ${radius} m`,
+  );
+  const wasm = await ensureSpatialWasm();
+  const out = JSON.parse(
+    wasm.buffer_dissolve(
+      JSON.stringify(source.features.map((f) => f.geometry)),
+      radius,
+      tolerance,
+    ),
+  ) as { geometry: PolyGeometry | null; areaM2: number };
+  if (!out.geometry)
+    throw new Error(
+      `Could not buffer source geometries at ${radius} m; no partial result was saved`,
     );
-    const result = buffer(source.features[i]!, radius, {
-      units: "meters",
-      steps: n,
-    });
-    if (!result || !polygon(result))
-      throw new Error(
-        `Could not buffer source geometry ${i}; no partial result was saved`,
-      );
-    parts.push(result);
-  }
-  return dissolve(parts, tick);
+  return out.geometry;
 }
+
 const notes = [
-  "Approximate geographic buffers. toleranceMeters controls round-join tessellation, not source accuracy or total projection error.",
+  "Approximate geographic buffers. toleranceMeters controls round-join tessellation (capped at 64 steps per quarter-circle), not source accuracy or total projection error.",
   "Polygon distances start at mapped area boundaries; line distances start at centerlines. These are proximity zones, not modeled flood hazard or network travel areas.",
   "Prepare source data beyond the analysis bounds by at least the largest distance. Clipping applies after buffering; unqueried neighboring objects can otherwise be missed.",
 ];
@@ -144,6 +156,7 @@ export async function distanceBands(
 ): Promise<Output> {
   const tick = checkpoint(signal, progress);
   await tick("Preparing distance bands");
+  const wasm = await ensureSpatialWasm();
   validateCoordinates(source);
   const distances = input.distancesMeters,
     tolerance = input.toleranceMeters ?? 2;
@@ -166,34 +179,51 @@ export async function distanceBands(
       throw new Error("Exclusion mask must contain only polygons");
   }
   const mask = exclusion
-    ? await dissolve(exclusion.features as Surface[], tick)
+    ? await dissolvePolys(
+        exclusion.features.map((f) => f.geometry as PolyGeometry),
+      )
     : null;
   const surfaces = source.features.filter(polygon);
-  const original = await dissolve(surfaces, tick);
-  let previous = input.excludeSource === false ? null : original;
+  const original = await dissolvePolys(surfaces.map((f) => f.geometry));
+  const clipRect = input.bounds ? rect(input.bounds).geometry : null;
+  let previous: PolyGeometry | null =
+    input.excludeSource === false ? null : original;
   const features: Feature[] = [];
   for (let i = 0; i < distances.length; i++) {
     const outer = await buffered(source, distances[i]!, tolerance, tick);
     // Preserve nesting even if separate geographic buffer projections round differently.
-    const nested = outer && original ? union(fc([outer, original])) : outer;
-    const current = nested && previous ? union(fc([nested, previous])) : nested;
-    let band =
-      current && previous ? difference(fc([current, previous])) : current;
+    const nested =
+      outer && original
+        ? (await overlayPair(outer, original, "union")).geometry
+        : outer;
+    const current =
+      nested && previous
+        ? (await overlayPair(nested, previous, "union")).geometry
+        : nested;
+    let band: PolyGeometry | null =
+      current && previous
+        ? (await overlayPair(current, previous, "difference")).geometry
+        : current;
     previous = current;
-    if (band && mask) band = difference(fc([band, mask]));
-    if (band && input.bounds) band = intersect(fc([band, rect(input.bounds)]));
-    if (band)
+    if (band && mask)
+      band = (await overlayPair(band, mask, "difference")).geometry;
+    if (band && clipRect)
+      band = (await overlayPair(band, clipRect, "intersection")).geometry;
+    if (band) {
+      const areaM2 = wasm.spherical_area_json(JSON.stringify(band));
       features.push({
-        ...band,
+        type: "Feature",
+        geometry: band,
         properties: {
           bandIndex: i,
           fromMeters: i ? distances[i - 1]! : 0,
           toMeters: distances[i],
           label: `${i ? distances[i - 1] : 0}–${distances[i]} m`,
-          areaM2: area(band),
+          areaM2,
           toleranceMeters: tolerance,
         },
       });
+    }
     await tick(`Completed ${i + 1}/${distances.length} distance bands`);
   }
   signal.throwIfAborted();
@@ -225,52 +255,38 @@ export async function constructShape(
 ): Promise<Output> {
   const tick = checkpoint(signal, progress);
   await tick("Constructing shape");
+  const wasm = await ensureSpatialWasm();
   const tolerance = input.toleranceMeters ?? 2;
-  let shape: Surface | null;
+  let shapeGeom: PolyGeometry | null;
+  let shapeAreaM2 = 0;
+
   if (input.kind === "rectangle") {
     validBounds(input.bounds);
-    shape = rect(input.bounds);
+    shapeGeom = rect(input.bounds).geometry;
+    shapeAreaM2 = wasm.spherical_area_json(JSON.stringify(shapeGeom));
   } else if (input.kind === "polygon") {
     if (!input.rings?.length || input.rings.some((r) => r.length < 3))
       throw new Error(
         "Provide an outer ring and optional holes, each with at least three vertices",
       );
-    const rings = input.rings.map((r) => {
-      const copy = r.map((p) => [...p]);
-      if (copy[0]![0] !== copy.at(-1)![0] || copy[0]![1] !== copy.at(-1)![1])
-        copy.push([...copy[0]!]);
-      return copy;
-    });
-    shape = {
-      type: "Feature",
-      properties: {},
-      geometry: { type: "Polygon", coordinates: rings },
-    };
-    validateCoordinates(fc([shape]));
-    if (!valid(shape) || kinks(shape).features.length || area(shape) <= 0)
-      throw new Error("Polygon has a degenerate or self-intersecting ring");
-    const shell: Surface = {
-      ...shape,
-      geometry: { type: "Polygon", coordinates: [rings[0]!] },
-    };
-    for (let i = 1; i < rings.length; i++) {
-      if (!pointInPolygon(rings[i]![0]!, shell, { ignoreBoundary: true }))
-        throw new Error("Polygon holes must be strictly inside the outer ring");
-      const hole: Surface = {
-        ...shape,
-        geometry: { type: "Polygon", coordinates: [rings[i]!] },
-      };
-      for (let j = 1; j < i; j++)
+    for (const r of input.rings) {
+      for (const p of r) {
         if (
-          intersects(hole, {
-            ...shape,
-            geometry: { type: "Polygon", coordinates: [rings[j]!] },
-          })
+          p.length !== 2 ||
+          !p.every(Number.isFinite) ||
+          Math.abs(p[0]!) > 180 ||
+          Math.abs(p[1]!) > 85
         )
           throw new Error(
-            "Polygon holes must not overlap or contain one another",
+            "Use finite [longitude,latitude] coordinates within ±85° latitude",
           );
+      }
     }
+    const validated = JSON.parse(
+      wasm.validate_polygon_rings(JSON.stringify(input.rings)),
+    ) as { geometry: Polygon | null; areaM2: number };
+    shapeGeom = validated.geometry;
+    shapeAreaM2 = validated.areaM2;
   } else if (input.kind === "circle" || input.kind === "corridor") {
     positive(input.radiusMeters, "radiusMeters");
     const geometry =
@@ -290,17 +306,21 @@ export async function constructShape(
       geometry.features.some((f) => !/LineString$/.test(f.geometry.type))
     )
       throw new Error("Corridor accepts only lines; filter geometryType first");
-    shape = await buffered(geometry, input.radiusMeters, tolerance, tick);
+    shapeGeom = await buffered(geometry, input.radiusMeters, tolerance, tick);
+    if (shapeGeom)
+      shapeAreaM2 = wasm.spherical_area_json(JSON.stringify(shapeGeom));
   } else throw new Error("Unknown shape kind");
+
   signal.throwIfAborted();
   return output(
-    shape
+    shapeGeom
       ? [
           {
-            ...shape,
+            type: "Feature",
+            geometry: shapeGeom,
             properties: {
               kind: input.kind,
-              areaM2: area(shape),
+              areaM2: shapeAreaM2,
               radiusMeters: input.radiusMeters ?? null,
             },
           },

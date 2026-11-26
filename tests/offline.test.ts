@@ -18,7 +18,7 @@ import {
 } from "../packages/format/src/reader";
 import { encodePackage } from "../packages/format/src/writer";
 import { DiskWriter } from "../packages/cli/src/disk-writer";
-import type { Manifest } from "../packages/format/src/index";
+import { HEADER_SIZE, type Manifest } from "../packages/format/src/index";
 import { mkdtemp, rm } from "node:fs/promises";
 beforeAll(async () =>
   initSync({
@@ -151,7 +151,8 @@ test("compression verifies stored bytes and enforces the declared decoded length
   ]);
   const reader = await new AtlasReader(new FileSource(new Blob([pkg]))).open();
   expect(await reader.block("test")).toEqual(raw);
-  pkg[pkg.length - 1] ^= 1;
+  const block = reader.blockDescriptor("test")!;
+  pkg[HEADER_SIZE + block.offset + block.length - 1] ^= 1;
   const broken = await new AtlasReader(new FileSource(new Blob([pkg]))).open();
   await expect(broken.block("test")).rejects.toThrow("Integrity");
   expect(broken.cache.size).toBe(0);
@@ -172,7 +173,7 @@ test("disk writer produces readable compressed blocks and keeps old output if ov
       "hello".repeat(1000),
     );
     const old = await Bun.file(path).arrayBuffer(),
-      tooSmall = await new DiskWriter(path, 20).open();
+      tooSmall = await new DiskWriter(path, 100).open();
     await tooSmall.add({ key: "x", bytes: new Uint8Array([1]) });
     await expect(tooSmall.finish(manifest)).rejects.toThrow("budget");
     expect(await Bun.file(path).arrayBuffer()).toEqual(old);
@@ -180,34 +181,23 @@ test("disk writer produces readable compressed blocks and keeps old output if ov
     await rm(dir, { recursive: true, force: true });
   }
 });
-test("offline export carries zoom coverage, provenance, query clipping and compressed routing", async () => {
-  const g = graph();
+test("offline export carries zoom coverage, provenance, split tile layers and query clipping", async () => {
   const source = await encodePackage(
     {
       ...manifest,
-      capabilities: ["vector-rendering", "walking-routing", "peak-query"],
+      capabilities: ["vector-rendering", "peak-query"],
+      tileLayers: ["land"],
       peaks: 2,
-      routing: {
-        block: "routing/walking",
-        profile: "walking-v1",
-        nodes: 4,
-        segments: 3,
-        bytes: g.length,
-        skippedWays: 0,
-        snapLimitMeters: 150,
-        scope: "retained-source-extract",
-      },
     },
     [
       {
-        key: "tile/0/0/0",
+        key: "tile/land/0/0/0",
         z: 0,
         x: 0,
         y: 0,
         features: 1,
         bytes: new TextEncoder().encode("tile"),
       },
-      { key: "routing/walking", bytes: g },
       {
         key: "query/peaks",
         bytes: new TextEncoder().encode(
@@ -237,16 +227,17 @@ test("offline export carries zoom coverage, provenance, query clipping and compr
     polygon: square,
     minZoom: 0,
     maxZoom: 0,
-    routing: true,
+    routing: false,
     search: false,
     queries: true,
   });
   const child = await new AtlasReader(new FileSource(blob)).open();
+  expect(child.index.header.version).toBe(3);
   expect(child.index.manifest.selection?.parentSnapshot).toBe(
     parent.index.manifest.snapshot,
   );
   expect(child.index.manifest.featureCountKind).toBe("tile-records");
-  expect(child.index.manifest.routing?.segments).toBe(3);
+  expect(child.index.manifest.tileLayers).toEqual(["land"]);
   expect((await child.highestPeak()).peak?.name).toBe("Inside");
   expect(child.index.manifest.source).toEqual(parent.index.manifest.source);
   const mapSource = await new AtlasReader(
@@ -265,6 +256,6 @@ test("offline export carries zoom coverage, provenance, query clipping and compr
   const mapReader = await new AtlasReader(new FileSource(mapOnly)).open();
   expect(mapReader.index.manifest.capabilities).toEqual(["vector-rendering"]);
   expect(
-    (await mapReader.allBlocks()).every((b) => b.key.startsWith("tile/")),
+    (await mapReader.allBlocks()).every((b) => b.key.startsWith("tile/land/")),
   ).toBe(true);
 });

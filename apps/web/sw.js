@@ -25,6 +25,7 @@ const LAZY = /*__ATLAS_SW_LAZY__*/ [
   "/chat-data-worker.js",
   "/chat-code-worker.js",
   "/wasm/quickjs.wasm",
+  "/wasm/atlas_spatial_wasm_bg.wasm",
 ];
 
 self.addEventListener("message", (event) => {

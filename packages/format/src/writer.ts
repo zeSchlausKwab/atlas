@@ -1,16 +1,18 @@
 import { familyCatalog } from "./families";
 import {
+  HEADER_FLAG_GZIP_INDEX,
   HEADER_SIZE,
-  MAGIC,
-  MAX_METADATA,
   INDEX_PAGE_SIZE,
-  spatialAddress,
+  MAX_METADATA,
+  encodeHeader,
   pageKey,
-  type IndexPage,
   sha256,
-  type Manifest,
+  spatialAddress,
   type Block,
+  type IndexPage,
+  type Manifest,
 } from "./index";
+
 export interface InputBlock {
   key: string;
   bytes: Uint8Array;
@@ -22,6 +24,21 @@ export interface InputBlock {
   codec?: "gzip";
   rawLength?: number;
 }
+
+const encoder = new TextEncoder();
+
+export async function gzipBytes(
+  raw: Uint8Array,
+): Promise<Uint8Array<ArrayBuffer>> {
+  return new Uint8Array(
+    await new Response(
+      new Blob([raw as Uint8Array<ArrayBuffer>])
+        .stream()
+        .pipeThrough(new CompressionStream("gzip")),
+    ).arrayBuffer(),
+  );
+}
+
 export async function describeBlock(
   input: InputBlock,
   offset: number,
@@ -36,23 +53,33 @@ export async function describeBlock(
     ...(input.z === undefined ? {} : { z: input.z, x: input.x, y: input.y }),
   };
 }
-export async function encodePrefix(
+
+export interface EncodedFooter {
+  header: Uint8Array<ArrayBuffer>;
+  index: Uint8Array<ArrayBuffer>;
+  snapshot: string;
+  indexOffset: number;
+  fileLength: number;
+}
+
+/** Encode a v3 compressed root index footer and matching 32-byte file header. */
+export async function encodeFooter(
   manifest: Omit<Manifest, "snapshot">,
   blocks: Block[],
-  payloadLength: number,
-  pages?: IndexPage[],
-) {
+  pages: IndexPage[],
+  payloadAndPagesLength: number,
+  options: { compress?: boolean } = {},
+): Promise<EncodedFooter> {
   if (new Set(blocks.map((b) => b.key)).size !== blocks.length)
     throw new Error("Duplicate block");
   // Known descriptors follow the final manifest; optional extension descriptors survive.
   if (manifest.families)
     manifest = { ...manifest, families: familyCatalog(manifest) };
-  const encoder = new TextEncoder();
   const snapshot = await sha256(
     encoder.encode(
       JSON.stringify({
         manifest,
-        ...(pages ? { pages } : {}),
+        pages,
         blocks: blocks.map(({ key, hash, codec, rawLength }) => ({
           key,
           hash,
@@ -61,61 +88,30 @@ export async function encodePrefix(
       }),
     ),
   );
-  const metadata = encoder.encode(JSON.stringify({ ...manifest, snapshot }));
-  const directory = encoder.encode(
-    JSON.stringify(pages ? { blocks, pages } : blocks),
+  const rawIndex = encoder.encode(
+    JSON.stringify({ manifest: { ...manifest, snapshot }, blocks, pages }),
   );
-  if (metadata.length + directory.length > MAX_METADATA)
+  if (rawIndex.length > MAX_METADATA)
     throw new Error("Prototype metadata limit exceeded");
-  const prefix = new Uint8Array(
-    HEADER_SIZE + metadata.length + directory.length,
-  );
-  const view = new DataView(prefix.buffer);
-  prefix.set(encoder.encode(MAGIC));
-  view.setUint32(8, pages ? 2 : 1, true);
-  view.setUint32(12, metadata.length, true);
-  view.setUint32(16, directory.length, true);
-  view.setUint32(20, prefix.length, true);
-  view.setBigUint64(24, BigInt(prefix.length + payloadLength), true);
-  prefix.set(metadata, HEADER_SIZE);
-  prefix.set(directory, HEADER_SIZE + metadata.length);
-  return prefix;
-}
-export async function encodePackage(
-  manifest: Omit<Manifest, "snapshot">,
-  inputs: InputBlock[],
-  options: { paged?: boolean } = {},
-): Promise<Uint8Array<ArrayBuffer>> {
-  let offset = 0;
-  const blocks: Block[] = [];
-  for (const input of inputs) {
-    blocks.push(await describeBlock(input, offset));
-    offset += input.bytes.length;
-  }
-  const encoded = options.paged
-    ? await encodePagedIndex(manifest, blocks, offset)
-    : { prefix: await encodePrefix(manifest, blocks, offset), pages: [] };
-  const { prefix, pages } = encoded;
-  const output = new Uint8Array(
-    prefix.length + offset + pages.reduce((n, p) => n + p.length, 0),
-  );
-  output.set(prefix);
-  inputs.forEach((input, i) =>
-    output.set(input.bytes, prefix.length + blocks[i]!.offset),
-  );
-  let cursor = prefix.length + offset;
-  for (const page of pages) {
-    output.set(page, cursor);
-    cursor += page.length;
-  }
-  return output;
+  const compress = options.compress !== false;
+  const index = compress
+    ? await gzipBytes(rawIndex)
+    : (rawIndex as Uint8Array<ArrayBuffer>);
+  if (index.length > MAX_METADATA)
+    throw new Error("Prototype metadata limit exceeded");
+  const flags = compress ? HEADER_FLAG_GZIP_INDEX : 0;
+  const indexOffset = HEADER_SIZE + payloadAndPagesLength;
+  const fileLength = indexOffset + index.length;
+  const header = encodeHeader(indexOffset, fileLength, flags);
+  return { header, index, snapshot, indexOffset, fileLength };
 }
 
-/** Directory leaves follow the data payload; root pointers need no offset fixups. */
-export async function encodePagedIndex(
+/** Partition spatial blocks into gzipped directory leaves and encode the v3 footer + header. */
+export async function encodePagedFooter(
   manifest: Omit<Manifest, "snapshot">,
   blocks: Block[],
   payloadLength: number,
+  options: { compress?: boolean } = {},
 ) {
   if (new Set(blocks.map((b) => b.key)).size !== blocks.length)
     throw new Error("Duplicate block");
@@ -137,36 +133,68 @@ export async function encodePagedIndex(
     group.push(b);
     groups.set(key, group);
   }
-  const pages: Uint8Array<ArrayBuffer>[] = [],
-    descriptors: IndexPage[] = [];
+  const pages: Uint8Array<ArrayBuffer>[] = [];
+  const descriptors: IndexPage[] = [];
   let offset = payloadLength;
   for (const [key, entries] of groups) {
-    const raw = new TextEncoder().encode(JSON.stringify(entries));
-    const bytes = new Uint8Array(
-      await new Response(
-        new Blob([raw]).stream().pipeThrough(new CompressionStream("gzip")),
-      ).arrayBuffer(),
-    );
+    const raw = encoder.encode(JSON.stringify(entries));
+    const bytes = await gzipBytes(raw);
     const a = spatialAddress(entries[0]!.key)!;
-    const z = a.z,
-      x = Math.floor(a.x / INDEX_PAGE_SIZE),
-      y = Math.floor(a.y / INDEX_PAGE_SIZE);
+    const z = a.z;
+    const x = Math.floor(a.x / INDEX_PAGE_SIZE);
+    const y = Math.floor(a.y / INDEX_PAGE_SIZE);
     descriptors.push({
       ...(await describeBlock(
         { key, bytes, codec: "gzip", rawLength: raw.length },
         offset,
       )),
-      z: z!,
-      x: x!,
-      y: y!,
+      z,
+      x,
+      y,
       count: entries.length,
-      ...(a.prefix === "tile" ? {} : { prefix: a.prefix }),
+      prefix: a.prefix,
     });
     pages.push(bytes);
     offset += bytes.length;
   }
-  return {
-    prefix: await encodePrefix(manifest, root, offset, descriptors),
-    pages,
-  };
+  const footer = await encodeFooter(
+    manifest,
+    root,
+    descriptors,
+    offset,
+    options,
+  );
+  return { ...footer, pages, descriptors };
+}
+
+/** Encode a complete in-memory ATLAS v3 package (32-byte header, payload, directory pages, compressed root index). */
+export async function encodePackage(
+  manifest: Omit<Manifest, "snapshot">,
+  inputs: InputBlock[],
+  _options?: { paged?: boolean; compressIndex?: boolean },
+): Promise<Uint8Array<ArrayBuffer>> {
+  let offset = 0;
+  const blocks: Block[] = [];
+  for (const input of inputs) {
+    blocks.push(await describeBlock(input, offset));
+    offset += input.bytes.length;
+  }
+  const { header, pages, index, fileLength } = await encodePagedFooter(
+    manifest,
+    blocks,
+    offset,
+    { compress: _options?.compressIndex },
+  );
+  const output = new Uint8Array(fileLength);
+  output.set(header, 0);
+  inputs.forEach((input, i) =>
+    output.set(input.bytes, HEADER_SIZE + blocks[i]!.offset),
+  );
+  let cursor = HEADER_SIZE + offset;
+  for (const page of pages) {
+    output.set(page, cursor);
+    cursor += page.length;
+  }
+  output.set(index, cursor);
+  return output;
 }

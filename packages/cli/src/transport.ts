@@ -3,9 +3,9 @@ import { addPartitionedTransport } from "./transport-partitioned";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { AtlasReader, FileSource } from "../../format/src/reader";
 import {
+  HEADER_SIZE,
   isRoutingCell,
   sha256,
   TRANSPORT_MODES,
@@ -14,7 +14,7 @@ import {
 } from "../../format/src/index";
 import { DiskWriter } from "./disk-writer";
 import { addRoutingCellFile } from "./routing-cells";
-const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
+import { ensureNativeBinary } from "../../provisioning/src/native-binary";
 export async function addTransport(
   writer: DiskWriter,
   input: string,
@@ -24,19 +24,9 @@ export async function addTransport(
 ): Promise<TransportMetadata> {
   const temp = await mkdtemp(join(tmpdir(), "atlas-transport-"));
   try {
-    const build = Bun.spawn(
-      [
-        "cargo",
-        "build",
-        "--release",
-        "-p",
-        "atlas-osm-import",
-        "--bin",
-        federation ? "transport-partitioned" : "transport-import",
-      ],
-      { cwd: ROOT, stdout: "inherit", stderr: "inherit" },
+    const binary = await ensureNativeBinary(
+      federation ? "transport-partitioned" : "transport-import",
     );
-    if (await build.exited) throw new Error("Transport compiler build failed");
     if (federation)
       return await addPartitionedTransport(
         writer,
@@ -48,10 +38,10 @@ export async function addTransport(
         sourceHash,
         federation,
       );
-    const process = Bun.spawn(
-      [join(ROOT, "target/release/transport-import"), input, temp],
-      { stdout: "inherit", stderr: "inherit" },
-    );
+    const process = Bun.spawn([binary, input, temp], {
+      stdout: "inherit",
+      stderr: "inherit",
+    });
     if (await process.exited) throw new Error("Transport import failed");
     const stats = await Bun.file(join(temp, "metadata.json")).json();
     const profiles = {} as TransportMetadata["profiles"];
@@ -94,7 +84,7 @@ export async function upgradeTransport(
   let copied = 0;
   for (const b of await reader.allBlocks()) {
     if (isRoutingCell(b.key)) continue;
-    const offset = reader.index.header.payloadOffset + b.offset;
+    const offset = HEADER_SIZE + b.offset;
     const bytes = await reader.source.read(offset, offset + b.length);
     if ((await sha256(bytes)) !== b.hash)
       throw new Error(`Integrity check failed: ${b.key}`);
@@ -104,7 +94,6 @@ export async function upgradeTransport(
   }
   const transport = await addTransport(writer, pbf);
   const { snapshot, ...manifest } = reader.index.manifest;
-  if (manifest.routing) delete manifest.routing.cells;
   const bytes = await writer.finish({
     ...manifest,
     transport,

@@ -5,6 +5,7 @@ import {
 } from "../../format/src/geometry-precision";
 import booleanPointInPolygon from "@turf/boolean-point-in-polygon";
 import type { AtlasReader } from "../../format/src/reader";
+import { getSpatialWasmSync } from "../../spatial/src/wasm";
 import {
   geometryBounds,
   geometryIntersects,
@@ -14,6 +15,9 @@ import {
 } from "../../features/src/index";
 import { overlaps } from "../../features/src/pages";
 import { type Location } from "../../geocoding/src/model";
+
+const PAGE_CONCURRENCY = 6;
+
 export const BOUNDARY_ROOT = "boundaries/index";
 export interface BoundaryRecord {
   id: string;
@@ -70,6 +74,41 @@ const contains = (outer: Bounds, inner: Bounds) =>
   outer[1] <= inner[1] &&
   outer[2] >= inner[2] &&
   outer[3] >= inner[3];
+
+function boundsEqual(a: Bounds, b: Bounds): boolean {
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
+}
+
+function tagsEqual(
+  a: Record<string, string>,
+  b: Record<string, string>,
+): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i]!;
+    if (!Object.hasOwn(b, k) || a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
+function precisionEqual(
+  a: GeometryPrecision | undefined,
+  b: GeometryPrecision | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.schema === b.schema &&
+    a.method === b.method &&
+    a.projection === b.projection &&
+    a.areaTolerance === b.areaTolerance &&
+    a.maxZoom === b.maxZoom &&
+    a.coverageTopology === b.coverageTopology
+  );
+}
+
 export function validateBoundary(f: MapFeature) {
   geometryPrecision(f.properties.geometryPrecision);
   if (
@@ -125,6 +164,7 @@ export async function boundaryCatalog(
     throw new Error("Invalid boundary catalog");
   return v;
 }
+
 export async function* boundaryRecords(
   r: AtlasReader,
   bounds?: Bounds,
@@ -136,9 +176,14 @@ export async function* boundaryRecords(
   const pages = catalog.pages.filter(
     (p) => !bounds || overlaps(bounds, p.bbox),
   );
-  for (const page of pages) {
-    signal?.throwIfAborted();
+
+  const loadPage = async (
+    page: BoundaryPage,
+    sig?: AbortSignal,
+  ): Promise<BoundaryRecord[]> => {
+    sig?.throwIfAborted();
     const bytes = await r.block(page.key);
+    sig?.throwIfAborted();
     if (bytes.length > 1024 ** 2)
       throw new Error("Boundary metadata page exceeds 1 MiB");
     const data = JSON.parse(new TextDecoder().decode(bytes));
@@ -169,15 +214,43 @@ export async function* boundaryRecords(
         data.records.length
     )
       throw new Error("Invalid boundary metadata page");
+    const out: BoundaryRecord[] = [];
     for (const record of data.records as BoundaryRecord[]) {
       geometryPrecision(record.geometryPrecision);
-      if (!bounds || overlaps(bounds, record.bbox)) yield record;
+      if (!bounds || overlaps(bounds, record.bbox)) out.push(record);
     }
     progress(
       `Reading administrative areas · ${++done}/${pages.length} metadata pages`,
     );
+    return out;
+  };
+
+  for (let start = 0; start < pages.length; start += PAGE_CONCURRENCY) {
+    signal?.throwIfAborted();
+    const batch = pages.slice(start, start + PAGE_CONCURRENCY);
+    const localAbort = new AbortController();
+    const batchSignal = signal
+      ? AbortSignal.any([signal, localAbort.signal])
+      : localAbort.signal;
+    const settled = await Promise.allSettled(
+      batch.map((p) =>
+        loadPage(p, batchSignal).catch((err) => {
+          localAbort.abort(err);
+          throw err;
+        }),
+      ),
+    );
+    for (const outcome of settled) {
+      if (outcome.status === "rejected")
+        throw localAbort.signal.reason ?? outcome.reason;
+      for (const record of outcome.value) {
+        signal?.throwIfAborted();
+        yield record;
+      }
+    }
   }
 }
+
 export async function boundaryFeature(
   r: AtlasReader,
   record: BoundaryRecord,
@@ -192,20 +265,22 @@ export async function boundaryFeature(
     f.id !== record.id ||
     f.properties.kind !== "boundaries" ||
     !["Polygon", "MultiPolygon"].includes(f.geometry.type) ||
-    JSON.stringify(geometryBounds(f.geometry)) !== JSON.stringify(record.bbox)
+    !boundsEqual(geometryBounds(f.geometry), record.bbox)
   )
     throw new Error("Boundary geometry does not match its metadata");
   validateBoundary(f);
   if (
-    JSON.stringify(geometryPrecision(f.properties.geometryPrecision)) !==
-      JSON.stringify(geometryPrecision(record.geometryPrecision)) ||
+    !precisionEqual(
+      geometryPrecision(f.properties.geometryPrecision),
+      geometryPrecision(record.geometryPrecision),
+    ) ||
     f.properties.name !== record.name ||
-    JSON.stringify(Object.entries(f.properties.tags).sort()) !==
-      JSON.stringify(Object.entries(record.tags).sort())
+    !tagsEqual(f.properties.tags, record.tags)
   )
     throw new Error("Boundary attributes do not match metadata");
   return f;
 }
+
 export async function* readBoundaries(
   r: AtlasReader,
   bounds: Bounds,
@@ -214,8 +289,34 @@ export async function* readBoundaries(
   predicate: (f: Omit<MapFeature, "geometry">) => boolean = () => true,
   progress?: (s: string) => void,
 ) {
+  type PendingBoundary = {
+    row: BoundaryRecord;
+    feature: Omit<MapFeature, "geometry">;
+    needGeometry: boolean;
+  };
+
+  const flush = async (batch: PendingBoundary[]) => {
+    const settled = await Promise.allSettled(
+      batch.map(async (item) => {
+        signal?.throwIfAborted();
+        if (!item.needGeometry) return item.feature;
+        const full = await boundaryFeature(r, item.row);
+        signal?.throwIfAborted();
+        if (!geometryIntersects(full.geometry, bounds)) return null;
+        return { ...item.feature, ...(geometry ? { geometry: full.geometry } : {}) };
+      }),
+    );
+    const out: Array<Omit<MapFeature, "geometry"> & { geometry?: MapFeature["geometry"] }> = [];
+    for (const outcome of settled) {
+      if (outcome.status === "rejected") throw outcome.reason;
+      if (outcome.value) out.push(outcome.value);
+    }
+    return out;
+  };
+
+  let batch: PendingBoundary[] = [];
   for await (const row of boundaryRecords(r, bounds, signal, progress)) {
-    const f = {
+    const f: Omit<MapFeature, "geometry"> = {
       type: "Feature" as const,
       id: row.id,
       bbox: row.bbox,
@@ -235,13 +336,17 @@ export async function* readBoundaries(
       row.bbox[1] >= bounds[1] &&
       row.bbox[2] <= bounds[2] &&
       row.bbox[3] <= bounds[3];
-    const full =
-      geometry || !contained ? await boundaryFeature(r, row) : undefined;
-    signal?.throwIfAborted();
-    if (full && !geometryIntersects(full.geometry, bounds)) continue;
-    yield { ...f, ...(geometry ? { geometry: full!.geometry } : {}) };
+    batch.push({ row, feature: f, needGeometry: geometry || !contained });
+    if (batch.length >= PAGE_CONCURRENCY) {
+      for (const item of await flush(batch)) yield item;
+      batch = [];
+    }
+  }
+  if (batch.length) {
+    for (const item of await flush(batch)) yield item;
   }
 }
+
 export async function findBoundary(
   r: AtlasReader,
   id: string,
@@ -293,11 +398,25 @@ export async function containingBoundaries(
     Math.abs(point[1]) > 85
   )
     throw new Error("Invalid longitude/latitude");
-  const features: MapFeature[] = [];
+  const candidates: BoundaryRecord[] = [];
   for await (const row of boundaryRecords(r, [...point, ...point], signal)) {
-    const f = await boundaryFeature(r, row);
-    if (booleanPointInPolygon(point, f as Feature<Polygon | MultiPolygon>))
-      features.push(f);
+    candidates.push(row);
+  }
+  const features: MapFeature[] = [];
+  const wasm = getSpatialWasmSync();
+  for (let start = 0; start < candidates.length; start += PAGE_CONCURRENCY) {
+    signal?.throwIfAborted();
+    const batch = candidates.slice(start, start + PAGE_CONCURRENCY);
+    const loaded = await Promise.all(
+      batch.map((row) => boundaryFeature(r, row)),
+    );
+    signal?.throwIfAborted();
+    for (const f of loaded) {
+      const hit = wasm
+        ? wasm.point_in_polygon_json(point[0], point[1], JSON.stringify(f.geometry))
+        : booleanPointInPolygon(point, f as Feature<Polygon | MultiPolygon>);
+      if (hit) features.push(f);
+    }
   }
   return {
     type: "FeatureCollection" as const,

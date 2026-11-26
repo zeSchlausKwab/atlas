@@ -1,5 +1,5 @@
 import { AtlasReader, FileSource } from "../../format/src/reader";
-import { MAP_LAYERS, sha256 } from "../../format/src/index";
+import { HEADER_SIZE, MAP_LAYERS, sha256 } from "../../format/src/index";
 import { splitTile } from "../../format/src/tiles";
 import { DiskWriter } from "./disk-writer";
 /** Migrate existing geometry without repeating import or changing any tile records. */
@@ -35,7 +35,7 @@ export async function splitPackageLayers(
           `Split ${tiles.toLocaleString()} tiles into ${parts.toLocaleString()} layer blocks…`,
         );
     } else {
-      const start = reader.index.header.payloadOffset + b.offset,
+      const start = HEADER_SIZE + b.offset,
         bytes = await reader.source.read(start, start + b.length);
       if ((await sha256(bytes)) !== b.hash)
         throw new Error(`Integrity check failed: ${b.key}`);

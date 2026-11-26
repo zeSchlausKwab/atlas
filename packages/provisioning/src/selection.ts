@@ -375,6 +375,8 @@ export async function planPreparation(
     const p = m.transport!.profiles[mode]!;
     report(`Finding ${mode} graph cells…`);
     add(await spatial(p.prefix, p.zoom, s.paddingCells));
+    for (const z of p.zooms ?? [])
+      if (z !== p.zoom) add(await spatial(p.prefix, z, 0));
   }
   if (m.labelZoom !== undefined)
     for (const family of ["roads", "pois"] as const) {

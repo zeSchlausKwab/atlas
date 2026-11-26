@@ -5,7 +5,7 @@ import {
   memberKey,
   type ArchiveComposition,
 } from "../../format/src/composition";
-import { sha256, type Manifest } from "../../format/src/index";
+import { HEADER_SIZE, sha256, type Manifest } from "../../format/src/index";
 import { StreamWriter } from "../../cli/src/stream-writer";
 import type { PreparationProgress } from "./selection";
 /** Pack self-contained members without flattening IDs, search indexes or graph identities. */
@@ -60,7 +60,7 @@ export async function packComposition(
       // Validate every retained stored block, including optional custom data, before packaging.
       for await (const block of reader.iterateBlocks()) {
         signal.throwIfAborted();
-        const at = reader.index.header.payloadOffset + block.offset;
+        const at = HEADER_SIZE + block.offset;
         if (
           (await sha256(
             await reader.source.read(at, at + block.length, signal),

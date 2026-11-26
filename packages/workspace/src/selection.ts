@@ -16,7 +16,10 @@ export async function cityCandidateCells(
   where: Filter[],
 ) {
   const eq = (field: string, value: string) =>
-    where.some((f) => f.field === field && f.op === "eq" && f.value === value);
+    where.some(
+      (f) =>
+        "field" in f && f.field === field && f.op === "eq" && f.value === value,
+    );
   const m = reader.index.manifest;
   if (
     !eq("kind", "place") ||

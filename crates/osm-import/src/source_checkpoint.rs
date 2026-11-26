@@ -5,7 +5,9 @@ use std::{
     path::Path,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+
 type Error = Box<dyn std::error::Error>;
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
     pub identity: String,
@@ -30,18 +32,24 @@ pub struct State {
     pub assembled: u64,
     pub skipped: u64,
 }
+
 impl State {
-    pub fn open(db: &Connection, source: &str) -> Result<Self, Error> {
+    pub fn open(
+        db: &Connection,
+        source: &str,
+        objects_enabled: bool,
+        profile: Option<&crate::world::WorldProfile>,
+    ) -> Result<Self, Error> {
         let meta = std::fs::metadata(source)?;
         let identity = serde_json::to_string(&(
             4,
-            crate::objects::enabled(),
+            objects_enabled,
             std::fs::canonicalize(source)?,
             meta.len(),
             meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos(),
             std::env::var("ATLAS_SOURCE_HASH").unwrap_or_default(),
         ))?;
-        let identity = if let Some(profile) = crate::world::WorldProfile::env()? {
+        let identity = if let Some(profile) = profile {
             serde_json::to_string(&(identity, profile))?
         } else {
             identity
@@ -65,15 +73,15 @@ impl State {
             })
         }
     }
+
     pub fn commit(&self, db: &Connection) -> Result<(), Error> {
-        db.execute(
-            "INSERT OR REPLACE INTO source_checkpoint VALUES(1,?)",
-            [serde_json::to_string(self)?],
-        )?;
+        db.prepare_cached("INSERT OR REPLACE INTO source_checkpoint VALUES(1,?)")?
+            .execute([serde_json::to_string(self)?])?;
         db.execute_batch("COMMIT; BEGIN IMMEDIATE;")?;
         Ok(())
     }
 }
+
 /// Only old, unreceipted outputs lack this cursor. The caller owns the workspace exclusively.
 pub fn discard_legacy(output: &str) -> Result<(), Error> {
     if !Path::new(output).exists() {
@@ -89,33 +97,49 @@ pub fn discard_legacy(output: &str) -> Result<(), Error> {
     if !checkpoint {
         eprintln!("Rebuilding legacy source geometry without a recovery cursor; completed archives are retained");
         std::fs::remove_file(output)?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let side = format!("{output}{suffix}");
+            if Path::new(&side).exists() {
+                let _ = std::fs::remove_file(&side);
+            }
+        }
     }
     Ok(())
 }
+
 pub struct Progress {
     start: Instant,
     saved: Instant,
     blocks: usize,
     initial: u64,
+    limit: usize,
 }
+
 impl Progress {
     pub fn new(initial: u64) -> Self {
-        Self {
-            start: Instant::now(),
-            saved: Instant::now(),
-            blocks: 0,
-            initial,
-        }
-    }
-    pub fn due(&mut self) -> bool {
-        self.blocks += 1;
         let limit = std::env::var("ATLAS_SOURCE_CHECKPOINT_BLOBS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(128)
             .max(1);
-        self.blocks >= limit || self.saved.elapsed().as_secs() >= 5
+        Self {
+            start: Instant::now(),
+            saved: Instant::now(),
+            blocks: 0,
+            initial,
+            limit,
+        }
     }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn due(&mut self) -> bool {
+        self.blocks += 1;
+        self.blocks >= self.limit || self.saved.elapsed().as_secs() >= 5
+    }
+
     pub fn report(&mut self, stage: &str, message: &str, completed: u64, total: u64, unit: &str) {
         self.saved = Instant::now();
         self.blocks = 0;
@@ -128,7 +152,17 @@ impl Progress {
         };
         eprintln!(
             "ATLAS_PROGRESS {}",
-            serde_json::json!({"stage":stage,"message":message,"completed":completed,"total":total,"unit":unit,"elapsedSeconds":elapsed,"etaSeconds":eta,"rate":rate,"checkpointAt":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()})
+            serde_json::json!({
+                "stage": stage,
+                "message": message,
+                "completed": completed,
+                "total": total,
+                "unit": unit,
+                "elapsedSeconds": elapsed,
+                "etaSeconds": eta,
+                "rate": rate,
+                "checkpointAt": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+            })
         );
     }
 }

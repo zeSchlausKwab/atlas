@@ -7,7 +7,7 @@ import {
   FileSource,
   HttpSource,
 } from "../packages/format/src/reader";
-import { project } from "../packages/format/src/index";
+import { HEADER_SIZE, project } from "../packages/format/src/index";
 import { coversWater } from "./lib/water-probe";
 const path = process.argv[2];
 if (!path)
@@ -81,7 +81,7 @@ if (process.argv[3]) {
   // every paged payload. Streaming hashes detect even unsampled copy damage.
   const length =
     old.index.pages[0]?.offset ??
-    old.index.header.fileLength - old.index.header.payloadOffset;
+    old.index.header.indexOffset - HEADER_SIZE;
   async function digest(file: string, offset: number) {
     const hash = new Bun.CryptoHasher("sha256");
     const source = Bun.file(file);
@@ -96,8 +96,8 @@ if (process.argv[3]) {
     return hash.digest("hex");
   }
   assert.equal(
-    await digest(path, reader.index.header.payloadOffset),
-    await digest(process.argv[3], old.index.header.payloadOffset),
+    await digest(path, HEADER_SIZE),
+    await digest(process.argv[3], HEADER_SIZE),
     "All original data payload bytes unchanged",
   );
   old.dispose();

@@ -96,7 +96,12 @@ export const DEFAULT_DECODED_BUDGETS = {
 };
 export type CacheDomain = keyof typeof DEFAULT_DECODED_BUDGETS;
 function domain(key: string): CacheDomain {
-  if (key.startsWith("tile/")) return "map";
+  if (
+    key.startsWith("tile/") ||
+    key.startsWith("raster/") ||
+    key.startsWith("boundary-display/")
+  )
+    return "map";
   if (key.startsWith("labels/")) return "labels";
   if (key.startsWith("routing/")) return "routing";
   if (key.startsWith("index/")) return "directory";

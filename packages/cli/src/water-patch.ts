@@ -2,8 +2,8 @@ import { Database } from "bun:sqlite";
 import { open, rm, rename, mkdtemp, type FileHandle } from "node:fs/promises";
 import { AtlasReader } from "../../format/src/reader";
 import {
+  FORMAT_VERSION,
   HEADER_SIZE,
-  MAX_METADATA,
   INDEX_PAGE_SIZE,
   spatialAddress,
   pageKey,
@@ -15,11 +15,10 @@ import {
 } from "../../format/src/index";
 import {
   describeBlock,
-  encodePrefix,
+  encodeFooter,
   type InputBlock,
 } from "../../format/src/writer";
 import { tileRecords } from "../../format/src/tiles";
-const RESERVE = HEADER_SIZE + MAX_METADATA;
 const decoder = new TextDecoder(),
   encoder = new TextEncoder();
 async function write(file: FileHandle, bytes: Uint8Array, at: number) {
@@ -50,7 +49,7 @@ export class WaterPatchWriter {
     readonly progress: (s: string) => void = () => {},
   ) {}
   private async stored(block: Block) {
-    const start = this.reader.index.header.payloadOffset + block.offset;
+    const start = HEADER_SIZE + block.offset;
     const bytes = await this.reader.source.read(
       start,
       start + block.length,
@@ -88,7 +87,7 @@ export class WaterPatchWriter {
   }
   async open() {
     const { header, manifest, pages } = this.reader.index;
-    if (header.version !== 2 || !manifest.tileLayers?.includes("water"))
+    if (header.version !== FORMAT_VERSION || !manifest.tileLayers?.includes("water"))
       throw Error(
         "Ocean patch needs a paged archive with an independent water layer",
       );
@@ -108,21 +107,22 @@ export class WaterPatchWriter {
         put.run(block.key, JSON.stringify(block));
     }
     this.db.run("COMMIT; BEGIN");
-    // All spatial and root data are before the first leaf page. Offsets in the
-    // copied data stay relative to the new payload, regardless of prefix size.
+    // All spatial and root data are before the first leaf page. In v3, payload
+    // starts at HEADER_SIZE (32) with no front reserve or rewrite on finish().
     const dataEnd =
-      pages[0]?.offset ?? header.fileLength - header.payloadOffset;
-    if (dataEnd + RESERVE > this.maxBytes)
+      pages[0]?.offset ?? header.indexOffset - HEADER_SIZE;
+    const minFooter = header.fileLength - header.indexOffset;
+    if (HEADER_SIZE + dataEnd + minFooter > this.maxBytes)
       throw Error("Water patch exceeds output budget");
     for (let at = 0; at < dataEnd; ) {
       this.signal.throwIfAborted();
       const end = Math.min(at + 8 * 1024 ** 2, dataEnd);
       const bytes = await this.reader.source.read(
-        header.payloadOffset + at,
-        header.payloadOffset + end,
+        HEADER_SIZE + at,
+        HEADER_SIZE + end,
         this.signal,
       );
-      await write(this.file, bytes, RESERVE + at);
+      await write(this.file, bytes, HEADER_SIZE + at);
       at = end;
       if (at % (256 * 1024 ** 2) === 0 || at === dataEnd)
         this.progress(`Copying unchanged map data: ${at}/${dataEnd} bytes`);
@@ -145,7 +145,7 @@ export class WaterPatchWriter {
           }
         : input;
     const b = await describeBlock(stored, this.length);
-    if (RESERVE + this.length + stored.bytes.length > this.maxBytes)
+    if (HEADER_SIZE + this.length + stored.bytes.length > this.maxBytes)
       throw Error("Ocean semantic data exceeds output budget");
     const a = spatialAddress(b.key);
     if (a)
@@ -166,7 +166,7 @@ export class WaterPatchWriter {
       this.objectRoots.push(b);
       this.replacesObjects = true;
     }
-    await write(this.file, stored.bytes, RESERVE + this.length);
+    await write(this.file, stored.bytes, HEADER_SIZE + this.length);
     this.length += stored.bytes.length;
   }
   async add(input: InputBlock) {
@@ -231,7 +231,7 @@ export class WaterPatchWriter {
       { ...stored, z: a.z, x: a.x, y: a.y },
       this.length,
     );
-    if (RESERVE + this.length + stored.bytes.length > this.maxBytes)
+    if (HEADER_SIZE + this.length + stored.bytes.length > this.maxBytes)
       throw Error("Water patch exceeds output budget");
     this.db
       .query("INSERT INTO changed VALUES(?,?,?)")
@@ -245,7 +245,7 @@ export class WaterPatchWriter {
         ),
         JSON.stringify(block),
       );
-    await write(this.file, stored.bytes, RESERVE + this.length);
+    await write(this.file, stored.bytes, HEADER_SIZE + this.length);
     this.length += stored.bytes.length;
     this.addedFeatures += features - (original?.features ?? 0);
   }
@@ -258,10 +258,10 @@ export class WaterPatchWriter {
     );
     const append = async (page: IndexPage, bytes: Uint8Array) => {
       this.signal.throwIfAborted();
-      if (RESERVE + this.length + bytes.length > this.maxBytes)
+      if (HEADER_SIZE + this.length + bytes.length > this.maxBytes)
         throw Error("Water patch exceeds output budget");
       pages.push({ ...page, offset: this.length });
-      await write(this.file, bytes, RESERVE + this.length);
+      await write(this.file, bytes, HEADER_SIZE + this.length);
       this.length += bytes.length;
     };
     const leaf = async (key: string, blocks: Block[]) => {
@@ -315,7 +315,7 @@ export class WaterPatchWriter {
           page,
           changes.all(page).map((r) => JSON.parse(r.json)),
         );
-    const prefix = await encodePrefix(
+    const footer = await encodeFooter(
       { ...manifest, features: manifest.features + this.addedFeatures },
       [
         ...this.reader.index.blocks.filter(
@@ -323,35 +323,21 @@ export class WaterPatchWriter {
         ),
         ...this.objectRoots,
       ],
-      this.length,
       pages,
+      this.length,
     );
-    const size = prefix.length + this.length;
-    if (size > this.maxBytes) throw Error("Water patch exceeds output budget");
-    const buffer = new Uint8Array(8 * 1024 ** 2);
-    for (let at = 0; at < this.length; ) {
-      this.signal.throwIfAborted();
-      const { bytesRead } = await this.file.read(
-        buffer,
-        0,
-        Math.min(buffer.length, this.length - at),
-        RESERVE + at,
-      );
-      if (!bytesRead) throw Error("Truncated water patch");
-      await write(this.file, buffer.subarray(0, bytesRead), prefix.length + at);
-      at += bytesRead;
-      if (at % (256 * 1024 ** 2) === 0 || at === this.length)
-        this.progress(`Finalizing archive: ${at}/${this.length} bytes`);
-    }
-    await write(this.file, prefix, 0);
-    await this.file.truncate(size);
+    if (footer.fileLength > this.maxBytes)
+      throw Error("Water patch exceeds output budget");
+    await write(this.file, footer.index, footer.indexOffset);
+    await write(this.file, footer.header, 0);
+    await this.file.truncate(footer.fileLength);
     await this.file.sync();
     await this.file.close();
     this.db.close();
     await rm(this.scratch, { recursive: true, force: true });
     await rename(this.output + ".part", this.output);
     this.ownsPart = false;
-    return size;
+    return footer.fileLength;
   }
   async abort() {
     await this.file?.close().catch(() => {});

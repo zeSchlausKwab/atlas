@@ -116,6 +116,44 @@ test("member descriptor and range validation reject malformed requests", async (
   await expect(s.read(-1, 5)).rejects.toThrow("range");
   await expect(s.read(0, 11)).rejects.toThrow("range");
 });
+test("MemberSource.read() fetches overlapping 1 MiB member chunks concurrently", async () => {
+  const { MEMBER_CHUNK_BYTES } = await import(
+    "../packages/format/src/composition-schema"
+  );
+  const totalBytes = MEMBER_CHUNK_BYTES * 3 + 128;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const mockParent = {
+    block: async (key: string) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await Bun.sleep(15);
+      inFlight--;
+      const chunkIdx = Number(key.split("/")[3]);
+      const size = Math.min(
+        MEMBER_CHUNK_BYTES,
+        totalBytes - chunkIdx * MEMBER_CHUNK_BYTES,
+      );
+      const out = new Uint8Array(size);
+      out.fill(chunkIdx + 1);
+      return out;
+    },
+  } as unknown as AtlasReader;
+  const source = new MemberSource(mockParent, {
+    id: "m0",
+    snapshot: "0".repeat(64),
+    bytes: totalBytes,
+  });
+  const start = MEMBER_CHUNK_BYTES - 16;
+  const end = MEMBER_CHUNK_BYTES * 3 + 16;
+  const result = await source.read(start, end);
+  expect(maxInFlight).toBeGreaterThanOrEqual(4);
+  expect(result.length).toBe(end - start);
+  expect(result[0]).toBe(1);
+  expect(result[16]).toBe(2);
+  expect(result[16 + MEMBER_CHUNK_BYTES]).toBe(3);
+  expect(result[result.length - 1]).toBe(4);
+});
 test("queued composition protects inputs and serves member-specific tools", async () => {
   const f = await transportFixture(),
     dir = await mkdtemp("/tmp/atlas-composition-host-");

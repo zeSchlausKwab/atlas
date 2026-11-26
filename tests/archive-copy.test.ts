@@ -3,7 +3,7 @@ import { mkdtemp, rm, open } from "node:fs/promises";
 import { copyArchiveBlocks } from "../packages/cli/src/archive-copy";
 import { StreamWriter } from "../packages/cli/src/stream-writer";
 import { AtlasReader, FileSource } from "../packages/format/src/reader";
-import type { Manifest } from "../packages/format/src/index";
+import { HEADER_SIZE, type Manifest } from "../packages/format/src/index";
 const manifest: Omit<Manifest, "snapshot"> = {
   format: "atlas",
   version: 1,
@@ -86,7 +86,7 @@ test("assembly rejects corrupt data and cancellation without publishing a replac
     const r = await new AtlasReader(
       new FileSource(Bun.file(dir + "/source.atlas")),
     ).open();
-    const at = r.index.header.payloadOffset + r.index.blocks[0]!.offset;
+    const at = HEADER_SIZE + r.index.blocks[0]!.offset;
     r.dispose();
     const f = await open(dir + "/source.atlas", "r+");
     await f.write(new Uint8Array([0]), 0, 1, at);

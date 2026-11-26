@@ -443,3 +443,42 @@ test("boundary writer filters numbered levels without silently classifying missi
   await unrestricted.add(unknown);
   expect(unrestricted.count).toBe(1);
 });
+
+test("readBoundaries fetches multiple boundary geometry blocks concurrently with bounded parallelism", async () => {
+  const features = Array.from({ length: 18 }, (_, i) => {
+    const f = structuredClone(district);
+    f.id = `relation/${2000 + i}`;
+    f.properties!.id = f.id;
+    return f;
+  });
+  const base = await fixture(features);
+  let active = 0,
+    peak = 0;
+  const delayed = base.fork(
+    {},
+    {
+      read: async (start, end, sig) => {
+        active++;
+        peak = Math.max(peak, active);
+        try {
+          await new Promise((r) => setTimeout(r, 3));
+          return await base.source.read(start, end, sig);
+        } finally {
+          active--;
+        }
+      },
+    },
+  );
+  try {
+    const out = [];
+    for await (const b of readBoundaries(delayed, [16, 48, 16.2, 48.2], true, signal())) {
+      out.push(b);
+    }
+    expect(out).toHaveLength(18);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(6);
+  } finally {
+    delayed.dispose();
+    base.dispose();
+  }
+});

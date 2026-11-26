@@ -2,6 +2,7 @@ import { open, rename, rm, mkdir, stat } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname } from "node:path";
+
 export async function fileHash(
   path: string,
   progress?: (done: number, total: number) => void,
@@ -27,27 +28,42 @@ export async function fileHash(
   progress?.(done, total);
   return hash.digest("hex");
 }
+
+export interface FetchedSource {
+  url: string;
+  bytes: number;
+  sha256: string;
+  fetchedAt?: string;
+  cached?: boolean;
+}
+
 /** Stream source bytes and hash them without an ArrayBuffer the size of the input. */
 export async function fetchSource(
   url: string,
   out: string,
-  maxBytes = 2_000_000_000,
-) {
+  maxBytes = Number.MAX_SAFE_INTEGER,
+  expectedSha256?: string,
+): Promise<FetchedSource> {
   await mkdir(dirname(out), { recursive: true });
   if (await Bun.file(out).exists()) {
     const sidecar = Bun.file(`${out}.source.json`);
     if (!(await sidecar.exists()))
       throw new Error(`Source sidecar missing: ${out}`);
-    const metadata = await sidecar.json();
-    if (metadata.url !== url || metadata.sha256 !== (await fileHash(out)))
+    const metadata = (await sidecar.json()) as FetchedSource;
+    const hash = await fileHash(out);
+    if (metadata.url !== url || metadata.sha256 !== hash)
       throw new Error(`Existing source does not match recipe: ${out}`);
+    if (expectedSha256 && expectedSha256 !== hash)
+      throw new Error("Existing input checksum mismatch");
+    const size = metadata.bytes ?? (await stat(out)).size;
     console.log(`Verified cached source: ${out}`);
-    return metadata;
+    return { ...metadata, bytes: size, sha256: hash, cached: true };
   }
   const response = await fetch(url);
   if (!response.ok || !response.body)
     throw new Error(`Download failed: ${url} (HTTP ${response.status})`);
-  if (Number(response.headers.get("content-length")) > maxBytes)
+  const declaredLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes)
     throw new Error("Source exceeds download budget");
   const part = `${out}.part`,
     file = await open(part, "w"),
@@ -73,11 +89,19 @@ export async function fetchSource(
       }
     }
     await file.close();
+    const digest = hash.digest("hex");
+    if (expectedSha256 && digest !== expectedSha256)
+      throw new Error("Downloaded source checksum mismatch");
     await rename(part, out);
-    const metadata = { url, bytes, sha256: hash.digest("hex") };
+    const metadata: FetchedSource = {
+      url,
+      bytes,
+      sha256: digest,
+      fetchedAt: new Date().toISOString(),
+    };
     await Bun.write(`${out}.source.json`, JSON.stringify(metadata, null, 2));
     console.log(`Downloaded ${out}: ${(bytes / 1e6).toFixed(1)} MB`);
-    return metadata;
+    return { ...metadata, cached: false };
   } catch (e) {
     await file.close().catch(() => {});
     await rm(part, { force: true });

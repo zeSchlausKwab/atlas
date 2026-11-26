@@ -8,8 +8,11 @@ import {
 } from "@fips/core";
 import { WebSocketTransport } from "@fips/transport-websocket";
 import { fromHex, toHex } from "@hashtree/core";
-import { TcpBlobTransport } from "./vendor/tcpBlobTransport";
-import { FipsRpcEndpoint, type FipsRpcHandler } from "./rpc";
+import {
+  TCP_BLOB_SERVICE_PORT,
+  TcpBlobTransport,
+} from "./vendor/tcpBlobTransport";
+import { FIPS_RPC_PORT, FipsRpcEndpoint, type FipsRpcHandler } from "./rpc";
 
 export const DEFAULT_FIPS_SEEDS = [
   "wss://fips1.iris.to/fips",
@@ -26,6 +29,10 @@ export interface FipsServerOptions {
   seedUrls: string[];
   getBlob: (hash: string) => Promise<Uint8Array | null>;
   rpc?: FipsRpcHandler;
+  /** Optional custom blob service port. Defaults to 39018. */
+  servicePort?: number;
+  /** Optional custom RPC service port. Defaults to 39019. */
+  rpcPort?: number;
   /** Injectable authenticated carrier for offline integration tests. */
   transports?: Transport[];
 }
@@ -68,6 +75,8 @@ export async function startFipsServer(options: FipsServerOptions) {
   const blobs = new TcpBlobTransport({
     endpoint: node,
     localStore: discardStore,
+    servicePort: options.servicePort ?? TCP_BLOB_SERVICE_PORT,
+    verifyServedBlobs: false,
     timeoutMs: 30000,
     serveBlob: async (hash, _peer, signal) => {
       signal.throwIfAborted();
@@ -81,10 +90,14 @@ export async function startFipsServer(options: FipsServerOptions) {
     },
   });
   const rpc = options.rpc
-    ? new FipsRpcEndpoint(node, async (...args) => {
-        rpcRequests++;
-        return options.rpc!(...args);
-      })
+    ? new FipsRpcEndpoint(
+        node,
+        async (...args) => {
+          rpcRequests++;
+          return options.rpc!(...args);
+        },
+        options.rpcPort ?? FIPS_RPC_PORT,
+      )
     : undefined;
   let closed = false;
   const stop = async () => {
@@ -108,6 +121,8 @@ export async function startFipsServer(options: FipsServerOptions) {
       requests,
       bytesServed,
       rpcRequests,
+      blobStreams: blobs.stats(),
+      rpcStreams: rpc?.stats(),
       websocket: websocket?.stats(),
     }),
     stop,

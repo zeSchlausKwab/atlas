@@ -13,7 +13,10 @@ import {
 import {
   constructShape,
   distanceBands,
+  steps,
+  MAX_QUADRANT_STEPS,
 } from "../packages/spatial/src/construction";
+import { checkPolygons } from "../packages/spatial/src/checks";
 const signal = () => new AbortController().signal;
 const point = (x = 16.38, y = 48.22): Feature<Point> => ({
   type: "Feature",
@@ -226,4 +229,28 @@ test("invalid parameters and cancellation fail without partial geometry", async 
       c.abort(),
     ),
   ).rejects.toThrow();
+});
+
+test("buffer corner tessellation steps are capped and polygon checks run via WASM", async () => {
+  expect(steps(100_000, 0.00001)).toBe(MAX_QUADRANT_STEPS);
+  expect(steps(500, 100)).toBe(8);
+  const hugeTolCircle = await constructShape(
+    { kind: "circle", center: [16.38, 48.22], radiusMeters: 5000, toleranceMeters: 0.0001 },
+    undefined,
+    signal(),
+  );
+  const poly = hugeTolCircle.collection.features[0]!.geometry as Polygon;
+  expect(poly.coordinates[0]!.length).toBeLessThanOrEqual(MAX_QUADRANT_STEPS * 4 + 1);
+
+  const report = await checkPolygons(
+    fc([rect([0, 0, 0.012, 0.01]), rect([0.008, 0, 0.02, 0.01])]),
+    { disjoint: true, bounds: [0, 0, 0.015, 0.01], toleranceM2: 0.1 },
+    fc([rect([0, 0, 0.002, 0.002])]),
+    signal(),
+  );
+  expect(report.passed).toBe(false);
+  expect(report.invalid).toBe(0);
+  expect(report.overlapsM2!).toBeGreaterThan(100_000);
+  expect(report.outsideBoundsM2!).toBeGreaterThan(100_000);
+  expect(report.excludedOverlapM2!).toBeGreaterThan(10_000);
 });

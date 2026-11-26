@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import {
   AtlasWorkspace,
   WorkspaceError,
+  parseNumeric,
+  INTERACTIVE_MAX_MEMORY_BYTES,
 } from "../packages/workspace/src/index";
 import { AtlasEngine } from "../packages/operations/src/index";
 import { createApiHandler } from "../apps/server/api";
@@ -294,4 +296,264 @@ test("returned metadata cannot mutate pinned coverage, and inherited tag names a
   expect(q.count).toBe(0);
   tasks.clear();
   reader.dispose();
+});
+
+test("numeric OSM tag coercion, expanded filter AST (OR/NOT/in/ne/gt/lt/regex), sort, top-K, and per-group aggregations", async () => {
+  expect(parseNumeric("12345")).toBe(12345);
+  expect(parseNumeric("12,345")).toBe(12345);
+  expect(parseNumeric("18.5 m")).toBe(18.5);
+  expect(parseNumeric("50 km/h")).toBe(50);
+  expect(parseNumeric("~4")).toBe(4);
+  expect(parseNumeric("yes")).toBeNull();
+  expect(parseNumeric("12-14")).toBeNull();
+
+  const { reader } = await workspaceFixture();
+  const w = new AtlasWorkspace([reader]);
+  try {
+    const p = await w.prepare({
+      bounds: taskBounds,
+      families: ["buildings", "locations"],
+      geometry: true,
+    });
+
+    // Numeric comparison on string OSM tag tags.height ("18") across both building & location anchor
+    const numericTag = w.query({
+      workspace: p.workspace,
+      where: [{ field: "tags.height", op: "gt", value: 10 }],
+    });
+    expect(numericTag.count).toBe(2);
+    expect(w.result(numericTag.result).rows.every((r) => r.id === "way/10")).toBe(true);
+
+    // analyze("stats") coerces numeric string OSM tags while tracking unknowns
+    const all = w.query({ workspace: p.workspace });
+    const heightTagStats = w.analyze({
+      result: all.result,
+      operation: "stats",
+      field: "tags.height",
+    }) as any;
+    expect(heightTagStats).toMatchObject({ known: 2, unknown: 2, min: 18, max: 18, mean: 18 });
+
+    // Expanded AST: OR + NOT + in + ne + regex
+    const astQuery = w.query({
+      workspace: p.workspace,
+      where: [
+        {
+          op: "or",
+          filters: [
+            { field: "id", op: "in", value: ["node/1", "way/10"] },
+            { field: "name", op: "regex", value: "^Coffee Two$", flags: "i" },
+          ],
+        },
+        {
+          op: "not",
+          filter: { field: "family", op: "eq", value: "buildings" },
+        },
+      ],
+      sort: { field: "name", direction: "desc" },
+      limit: 2,
+      offset: 0,
+    });
+    expect(astQuery.totalMatched).toBe(3); // way/10 location anchor + node/1 + node/2
+    expect(astQuery.count).toBe(2);
+    const pageRows = w.result(astQuery.result, 0, 10, ["id", "name"]).rows;
+    expect(String(pageRows[0]!.name) >= String(pageRows[1]!.name)).toBe(true);
+
+    const neQuery = w.query({
+      workspace: p.workspace,
+      where: [{ field: "family", op: "ne", value: "buildings" }],
+    });
+    expect(neQuery.count).toBe(3);
+
+    // Invalid regex rejected cleanly
+    expect(() =>
+      w.query({
+        workspace: p.workspace,
+        where: [{ field: "name", op: "regex", value: "[unclosed" }],
+      }),
+    ).toThrow(WorkspaceError);
+
+    // Per-group aggregations (sum, mean, min, max)
+    const grouped = w.analyze({
+      result: all.result,
+      operation: "group",
+      field: "family",
+      aggregateField: "heightMeters",
+    }) as any;
+    const bGroup = grouped.groups.find((g: any) => g.value === "buildings");
+    expect(bGroup).toMatchObject({
+      value: "buildings",
+      count: 1,
+      known: 1,
+      unknown: 0,
+      sum: 18,
+      mean: 18,
+      min: 18,
+      max: 18,
+    });
+
+    // analyze("within") preserves source sort order even when source spans entire workspace
+    const sortedAll = w.query({
+      workspace: p.workspace,
+      sort: { field: "name", direction: "desc" },
+    });
+    const fullRegion = {
+      type: "Feature" as const,
+      properties: {},
+      geometry: {
+        type: "Polygon" as const,
+        coordinates: [
+          [
+            [16, 48],
+            [16.02, 48],
+            [16.02, 48.02],
+            [16, 48.02],
+            [16, 48],
+          ],
+        ],
+      },
+    };
+    const withinSorted = w.analyze({
+      result: sortedAll.result,
+      operation: "within",
+      region: fullRegion,
+    }) as any;
+    const withinNames = w
+      .result(withinSorted.result, 0, 10, ["name"])
+      .rows.map((r) => String(r.name));
+    const expectedNames = w
+      .result(sortedAll.result, 0, 10, ["name"])
+      .rows.map((r) => String(r.name));
+    expect(withinNames).toEqual(expectedNames);
+
+    // analyze("within") supports AbortSignal cancellation
+    const abort = new AbortController();
+    abort.abort(new Error("cancelled-within"));
+    expect(() =>
+      w.analyze({
+        result: all.result,
+        operation: "within",
+        region: fullRegion,
+        signal: abort.signal,
+      }),
+    ).toThrow("cancelled-within");
+  } finally {
+    w.clear();
+    reader.dispose();
+  }
+});
+
+test("mixed numeric/non-numeric tag sort + top-K obeys strict weak ordering", async () => {
+  const { encodePackage } = await import("../packages/format/src/writer");
+  const { AtlasReader, FileSource } = await import("../packages/format/src/reader");
+  const values = ["100", "20", "1a", "5", "2b", "10", "abc", null, "3", "99", "0a", "50"];
+  const records = values.map((val, i) => ({
+    id: `node/${i + 1}`,
+    name: `Item ${i + 1}`,
+    kind: "poi",
+    category: "shop",
+    aliases: [],
+    coordinates: [16.005 + i * 0.0005, 48.005],
+    tags: val === null ? { shop: "yes" } : { shop: "yes", code: val },
+  }));
+  const bytes = await encodePackage(
+    {
+      format: "atlas",
+      version: 1,
+      name: "Mixed sort fixture",
+      source: { url: "fixture", sha256: "a".repeat(64), attribution: "test" },
+      bounds: taskBounds,
+      minZoom: 0,
+      maxZoom: 16,
+      features: 0,
+      places: [],
+      peaks: 0,
+      capabilities: ["location-search", "semantic-locations"],
+      limitations: [],
+    },
+    [
+      {
+        key: "search/locations",
+        bytes: new TextEncoder().encode(
+          JSON.stringify({ schema: "locations-v1", records }),
+        ),
+      },
+    ],
+    { paged: true },
+  );
+  const reader = await new AtlasReader(new FileSource(new Blob([bytes]))).open();
+  const w = new AtlasWorkspace([reader]);
+  try {
+    const p = await w.prepare({ bounds: taskBounds, families: ["locations"] });
+    // Full ascending sort: numeric bucket [3, 5, 10, 20, 50, 99, 100], then non-numeric ["0a", "1a", "2b", "abc"], then null
+    const fullAsc = w.query({
+      workspace: p.workspace,
+      sort: { field: "tags.code", direction: "asc" },
+    });
+    const fullCodes = w
+      .result(fullAsc.result, 0, 20, ["tags.code"])
+      .rows.map((r) => r["tags.code"]);
+    expect(fullCodes).toEqual([
+      "3",
+      "5",
+      "10",
+      "20",
+      "50",
+      "99",
+      "100",
+      "0a",
+      "1a",
+      "2b",
+      "abc",
+      null,
+    ]);
+    // Top-K (limit: 2 < 12 / 4 triggers selectTopK heap!) must agree identically with prefix of full sort
+    const topK = w.query({
+      workspace: p.workspace,
+      sort: { field: "tags.code", direction: "asc" },
+      limit: 2,
+    });
+    expect(
+      w.result(topK.result, 0, 10, ["tags.code"]).rows.map((r) => r["tags.code"]),
+    ).toEqual(["3", "5"]);
+    const topKDesc = w.query({
+      workspace: p.workspace,
+      sort: { field: "tags.code", direction: "desc" },
+      limit: 2,
+    });
+    expect(
+      w
+        .result(topKDesc.result, 0, 10, ["tags.code"])
+        .rows.map((r) => r["tags.code"]),
+    ).toEqual(["abc", "2b"]);
+  } finally {
+    w.clear();
+    reader.dispose();
+  }
+});
+
+test("interactive policy enforces safe memory caps (256 MiB) instead of Infinity", async () => {
+  const { reader } = await workspaceFixture();
+  const w = new AtlasWorkspace([reader], "interactive");
+  try {
+    expect(w.catalog()[0]!.workspace.maxMemoryBytes).toBe(
+      INTERACTIVE_MAX_MEMORY_BYTES,
+    );
+    await expect(
+      w.prepare({
+        bounds: taskBounds,
+        families: ["locations"],
+        maxMemoryBytes: INTERACTIVE_MAX_MEMORY_BYTES + 1,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_request" });
+    await expect(
+      w.prepare({
+        bounds: taskBounds,
+        families: ["locations"],
+        maxMemoryBytes: Infinity,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_request" });
+  } finally {
+    w.clear();
+    reader.dispose();
+  }
 });

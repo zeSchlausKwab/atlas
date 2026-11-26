@@ -364,10 +364,7 @@ export class Preparations {
       )
     )
       throw new Error("Choose supported, distinct capabilities");
-    if (
-      m.routing ||
-      (m.capabilities.includes("vector-rendering") && !m.tileLayers)
-    )
+    if (m.capabilities.includes("vector-rendering") && !m.tileLayers)
       throw new Error("Migrate this legacy map before composing capabilities");
     const installed = installedCapabilities(m),
       additions = value.capabilities.filter((c) => !installed.includes(c)),

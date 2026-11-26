@@ -12,6 +12,9 @@ packages/renderer/pkg/*
 packages/routing/pkg/*
 !packages/routing/pkg/.gitkeep
 
+packages/spatial/pkg/*
+!packages/spatial/pkg/.gitkeep
+
 # Machine-specific endpoints and credentials
 .env
 .env.*

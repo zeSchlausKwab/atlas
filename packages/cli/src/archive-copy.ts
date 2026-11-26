@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import type { Block } from "../../format/src/index";
+import { HEADER_SIZE, type Block } from "../../format/src/index";
 import { open, rm, type FileHandle } from "node:fs/promises";
 import { AtlasReader, type ByteSource } from "../../format/src/reader";
 import type { StreamWriter } from "./stream-writer";
@@ -93,7 +93,7 @@ export async function copyArchiveBlocks(
       .iterate()) {
       const block = JSON.parse(row.metadata) as Block;
       signal.throwIfAborted();
-      const start = reader.index.header.payloadOffset + block.offset;
+      const start = HEADER_SIZE + block.offset;
       const stored = await payload.read(start, start + block.length, signal);
       await writer.add(
         { ...block, bytes: stored },

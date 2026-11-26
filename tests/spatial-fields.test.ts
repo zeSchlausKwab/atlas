@@ -181,3 +181,35 @@ test("field creation is cancellable; thresholds and geographic metric limits val
     ),
   ).rejects.toThrow("local planar");
 });
+
+test("splatted Gaussian density handles many weighted points accurately and extracts smooth contour bands", async () => {
+  const pts: Feature[] = Array.from({ length: 200 }, (_, i) => ({
+    type: "Feature",
+    id: `p-${i}`,
+    properties: { w: (i % 5) + 1 },
+    geometry: {
+      type: "Point",
+      coordinates: [-0.004 + (i % 20) * 0.0004, -0.004 + Math.floor(i / 20) * 0.0008],
+    },
+  }));
+  const f = await createField(
+    { kind: "density", bounds, cellMeters: 25, bandwidthMeters: 120, weightField: "w" },
+    fc(pts),
+    signal(),
+  );
+  expect(f.description.acceptedPoints).toBe(200);
+  expect(f.description.unknownWeights).toBe(0);
+  const totalWeight = pts.reduce((s, p) => s + (p.properties!.w as number), 0);
+  const mass =
+    (f.values.reduce((a, b) => a + b, 0) *
+      f.description.spacingMeters[0] *
+      f.description.spacingMeters[1]) /
+    1e6;
+  expect(Math.abs(mass / totalWeight - 1)).toBeLessThan(0.01);
+  const bands = await fieldContours(
+    f,
+    { thresholds: [100, 500, 1500] },
+    signal(),
+  );
+  expect(bands.collection.features.length).toBeGreaterThan(0);
+});

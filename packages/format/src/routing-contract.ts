@@ -1,5 +1,9 @@
 import {
+  ROUTING_CELL_ZOOMS,
+  ROUTING_CODECS,
   TRANSPORT_MODES,
+  type RoutingCellZoom,
+  type RoutingCodec,
   type TransportMode,
   type TransportMetadata,
 } from "./index";
@@ -43,9 +47,15 @@ export function validateRoutingFederation(value: RoutingFederation) {
 export function federationIdentity(f: RoutingFederation) {
   return `${f.namespace}:${f.sourceRevision}:${f.contract}:${f.segmentIdentity}`;
 }
-export function ownsRoutingCell(f: RoutingFederation, x: number, y: number) {
-  const n = 16384;
+export function ownsRoutingCell(
+  f: RoutingFederation,
+  x: number,
+  y: number,
+  zoom: RoutingCellZoom = 14,
+) {
+  const n = 2 ** zoom;
   if (
+    !ROUTING_CELL_ZOOMS.includes(zoom) ||
     !Number.isInteger(x) ||
     !Number.isInteger(y) ||
     x < 0 ||
@@ -98,11 +108,26 @@ export function validateTransportMetadata(
     for (const mode of TRANSPORT_MODES) {
       const p = transport.profiles[mode];
       if (!p) continue;
+      const federationValid =
+        p.codec === "rcl2"
+          ? !transport.federation
+          : p.codec === "rcl3"
+            ? !!transport.federation
+            : true;
+      const zoomsValid =
+        p.zooms === undefined ||
+        (Array.isArray(p.zooms) &&
+          p.zooms.length > 0 &&
+          new Set(p.zooms).size === p.zooms.length &&
+          p.zooms.every((z) => ROUTING_CELL_ZOOMS.includes(z)) &&
+          p.zooms.includes(p.zoom));
       if (
         p.prefix !== `routing/${mode}/cells` ||
-        p.zoom !== 14 ||
-        !["rcl2", "rcl3"].includes(p.codec) ||
-        !!transport.federation !== (p.codec === "rcl3") ||
+        !ROUTING_CELL_ZOOMS.includes(p.zoom) ||
+        !zoomsValid ||
+        !ROUTING_CODECS.includes(p.codec as RoutingCodec) ||
+        (p.overlayCodec !== undefined && p.overlayCodec !== "mld1") ||
+        !federationValid ||
         ![
           p.count,
           p.nodes,

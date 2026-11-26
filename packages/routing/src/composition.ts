@@ -10,12 +10,21 @@ import {
 } from "../../format/src/index";
 import { selectedCell } from "../../offline/src/geometry";
 import { profilePrefix, validateTransport } from "./index";
-import { checkRoutingCodec, readRoutingCell, type CellRead } from "./paged";
+import {
+  checkRoutingCodec,
+  ownsRoutingMacroCell,
+  parseRoutingCellKey,
+  readerHasOverlay,
+  readRoutingCell,
+  type CellRead,
+} from "./paged";
+
 export interface RoutingCellProvider {
   snapshot: string;
   prefix(mode: TransportMode): string;
   read(key: string): Promise<CellRead>;
 }
+
 export function singleRoutingSource(reader: AtlasReader): RoutingCellProvider {
   return {
     snapshot: reader.index.manifest.snapshot,
@@ -23,6 +32,7 @@ export function singleRoutingSource(reader: AtlasReader): RoutingCellProvider {
     read: (key) => readRoutingCell(reader, key),
   };
 }
+
 export function graphIdentity(manifest: Manifest) {
   return (
     (manifest.transport?.federation
@@ -32,6 +42,7 @@ export function graphIdentity(manifest: Manifest) {
     (!manifest.selection && manifest.transport ? manifest.snapshot : undefined)
   );
 }
+
 export function routingCompatibility(manifests: Manifest[]) {
   const maps = manifests.filter((m) => m.transport);
   const identity = maps[0] ? graphIdentity(maps[0]) : undefined;
@@ -49,7 +60,7 @@ export function routingCompatibility(manifests: Manifest[]) {
   const message = !maps.length
     ? "No selected map supplies routing."
     : !compatible
-      ? "Routing sources are not compatible: use independent RCL3 extracts of the same OSM source revision and routing contract, or legacy excerpts from one shared compiled graph."
+      ? "Routing sources are not compatible: use independent RCL3/RCL4 extracts of the same OSM source revision and routing contract, or legacy excerpts from one shared compiled graph."
       : `${maps.length} routing map${maps.length === 1 ? "" : "s"} · ${kind === "osm-source" ? "independent builds from one OSM revision" : "shared compiled graph"}. Cells and overlaps are checked as routes load.${partialProfiles.length ? ` ${partialProfiles.join(", ")} is unavailable in some maps; routes may need more coverage.` : ""}`;
   return {
     compatible,
@@ -60,7 +71,29 @@ export function routingCompatibility(manifests: Manifest[]) {
     message,
   };
 }
-/** RCL3: independently compiled extracts of one OSM authority revision and contract.
+
+function coversMacroSelection(
+  polygon: [number, number][],
+  z: number,
+  x: number,
+  y: number,
+  paddingCells: number,
+) {
+  if (z === 14) return selectedCell(polygon, 14, x, y, paddingCells);
+  const shift = 14 - z;
+  const x0 = x << shift;
+  const x1 = ((x + 1) << shift) - 1;
+  const y0 = y << shift;
+  const y1 = ((y + 1) << shift) - 1;
+  return (
+    selectedCell(polygon, 14, x0, y0, paddingCells) &&
+    selectedCell(polygon, 14, x1, y0, paddingCells) &&
+    selectedCell(polygon, 14, x0, y1, paddingCells) &&
+    selectedCell(polygon, 14, x1, y1, paddingCells)
+  );
+}
+
+/** RCL3/RCL4: independently compiled extracts of one OSM authority revision and contract.
  * RCL2: immutable excerpts of one compiled graph. Overlap is checked before
  * choosing an owner; display priority never decides routing ownership. */
 export class RoutingComposition implements RoutingCellProvider {
@@ -68,6 +101,7 @@ export class RoutingComposition implements RoutingCellProvider {
   readonly compatibility: "osm-source" | "shared-graph";
   readonly sourceSnapshots: string[];
   readonly served = new Map<string, { source: string; bytes: number }>();
+
   constructor(readonly sources: { id: string; reader: AtlasReader }[]) {
     if (!sources.length)
       throw new Error("Select at least one map with transport data.");
@@ -81,6 +115,7 @@ export class RoutingComposition implements RoutingCellProvider {
     ].sort();
     this.snapshot = compatibility.identity!;
   }
+
   prefix(mode: TransportMode) {
     validateTransport(mode);
     const available = this.sources.filter(
@@ -90,14 +125,25 @@ export class RoutingComposition implements RoutingCellProvider {
       throw new Error(`No selected map supplies ${mode} routing.`);
     return profilePrefix(available[0]!.reader, mode);
   }
+
   async read(key: string): Promise<CellRead> {
-    const match =
-      /^routing\/(walking|cycling|driving)\/cells\/14\/(\d+)\/(\d+)$/.exec(key);
-    if (!match || +match[2]! >= 16384 || +match[3]! >= 16384)
+    const parsed = parseRoutingCellKey(key);
+    const modeMatch = /^routing\/(walking|cycling|driving)\/cells$/.exec(
+      parsed?.prefix ?? "",
+    );
+    if (!parsed || !modeMatch)
       throw new Error("Invalid composition routing cell");
-    const mode = match[1] as TransportMode,
-      x = +match[2]!,
-      y = +match[3]!;
+    const mode = modeMatch[1] as TransportMode;
+    const { prefix, z, x, y } = parsed;
+    const isOverlay = z === 11 || z === 8;
+
+    if (
+      isOverlay &&
+      !this.sources.some(({ reader }) => readerHasOverlay(reader, prefix, z))
+    ) {
+      return { empty: true, noOverlay: true, fetchedBytes: 0 };
+    }
+
     const sources = this.sources.filter(({ reader }) => {
       if (
         reader.options.purposes &&
@@ -106,53 +152,62 @@ export class RoutingComposition implements RoutingCellProvider {
         throw new Error("Routing is disabled");
       const m = reader.index.manifest;
       if (!m.transport?.profiles[mode]) return false;
-      if (
-        m.transport.federation &&
-        !ownsRoutingCell(m.transport.federation, x, y)
-      )
-        return false;
+      if (isOverlay && !readerHasOverlay(reader, prefix, z)) return false;
+      if (m.transport.federation) {
+        const owns = isOverlay
+          ? ownsRoutingMacroCell(m.transport.federation, z, x, y)
+          : ownsRoutingCell(m.transport.federation, x, y);
+        if (!owns) return false;
+      }
       const [w, s, e, n] = m.bounds;
-      return selectedCell(
-        m.selection?.polygon ?? [
-          [w, s],
-          [e, s],
-          [e, n],
-          [w, n],
-        ],
-        14,
+      const poly: [number, number][] = m.selection?.polygon ?? [
+        [w, s],
+        [e, s],
+        [e, n],
+        [w, n],
+      ];
+      return coversMacroSelection(
+        poly,
+        z,
         x,
         y,
         m.selection?.routingPaddingCells ?? 0,
       );
     });
-    if (!sources.length)
+
+    if (!sources.length) {
+      if (isOverlay) return { empty: true, fetchedBytes: 0 };
       return {
         missing: true,
         reason:
           "The route needs complete routing cells outside the selected composition. Add a covering map with a compatible OSM source revision and routing contract (or the same legacy graph).",
         fetchedBytes: 0,
       };
-    const candidates = [];
-    let unavailable = false;
-    for (const source of sources) {
-      try {
-        const blocks = await source.reader.spatial(
-          `routing/${mode}/cells`,
-          14,
-          x,
-          x,
-          y,
-          y,
-        );
-        candidates.push({
-          ...source,
-          block: blocks.find((b) => b.key === key),
-        });
-      } catch (e) {
-        if (!transportFailure(source.reader, e)) throw e;
-        unavailable = true;
-      }
     }
+
+    // Query all covering sources concurrently to verify overlap hashes in parallel.
+    let unavailable = false;
+    const spatialResults = await Promise.all(
+      sources.map(async (source) => {
+        try {
+          const blocks = await source.reader.spatial(prefix, z, x, x, y, y);
+          return {
+            ok: true as const,
+            source,
+            block: blocks.find((b) => b.key === key),
+          };
+        } catch (e) {
+          if (!transportFailure(source.reader, e)) throw e;
+          unavailable = true;
+          return { ok: false as const, source, block: undefined };
+        }
+      }),
+    );
+
+    const candidates = spatialResults
+      .filter((r) => r.ok)
+      .map((r) => ({ ...r.source, block: r.block }));
+
     const hashes = new Set(candidates.map((c) => c.block?.hash ?? "empty"));
     if (hashes.size > 1)
       throw new Error(
@@ -177,6 +232,9 @@ export class RoutingComposition implements RoutingCellProvider {
         unavailable = true;
       }
     }
+    if (isOverlay && this.sources.every((s) => s.reader.offline)) {
+      return { empty: true, fetchedBytes: 0 };
+    }
     return {
       missing: true,
       reason: unavailable
@@ -186,6 +244,7 @@ export class RoutingComposition implements RoutingCellProvider {
     };
   }
 }
+
 function transportFailure(reader: AtlasReader, error: unknown) {
   return (
     (reader.offline &&

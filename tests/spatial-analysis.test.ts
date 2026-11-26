@@ -486,3 +486,127 @@ test("workspace geometry-type filters expose shapes and location anchors without
     reader.dispose();
   }
 });
+
+test("arbitrary polygon/isochrone clip cuts lines, polygons and excludes holes", async () => {
+  const mask = hole();
+  const crossing = line(
+    [
+      [-0.01, 0.01],
+      [0.03, 0.01],
+    ],
+    "cross",
+  );
+  const clipped = await run(
+    { operation: "clip" },
+    [crossing, point(0.01, 0.01, "in-hole"), point(0.002, 0.002, "in-ring"), rect([0, 0, 0.01, 0.01])],
+    [mask],
+  );
+  expect(clipped.collection.features.map((f) => f.id)).toEqual(["cross", "in-ring", undefined]);
+  // Line crossing across hole splits into 2 segments
+  const crossFeat = clipped.collection.features[0]!;
+  expect(crossFeat.geometry.type).toBe("MultiLineString");
+  if (crossFeat.geometry.type === "MultiLineString") {
+    expect(crossFeat.geometry.coordinates).toHaveLength(2);
+  }
+});
+
+test("attribute-preserving overlay preserves source and target attributes", async () => {
+  const s1: Feature = { ...rect([0, 0, 0.02, 0.02]), id: "parcel-1", properties: { owner: "A" } };
+  const s2: Feature = { ...rect([0.05, 0.05, 0.07, 0.07]), id: "parcel-2", properties: { owner: "B" } };
+  const t1: Feature = { ...rect([0.01, 0.01, 0.03, 0.03]), id: "zone-1", properties: { zone: "flood" } };
+  const inter = await run(
+    { operation: "overlay", mode: "intersection", preserveAttributes: true },
+    [s1, s2],
+    [t1],
+  );
+  expect(inter.collection.features).toHaveLength(1);
+  expect(inter.collection.features[0]!.properties).toMatchObject({
+    owner: "A",
+    sourceId: "parcel-1",
+    targetId: "zone-1",
+    targetProperties: { zone: "flood" },
+  });
+  const diff = await run(
+    { operation: "overlay", mode: "difference", preserveAttributes: true },
+    [s1, s2],
+    [t1],
+  );
+  expect(diff.collection.features).toHaveLength(2);
+  expect(diff.collection.features.map((f) => f.properties!.owner)).toEqual(["A", "B"]);
+  expect(diff.collection.features[0]!.properties!.areaM2).toBeLessThan(
+    diff.collection.features[1]!.properties!.areaM2,
+  );
+});
+
+test("R-tree predicates support contains, within, touches, dwithin and best-first k-NN (k > 1)", async () => {
+  const a: Feature = { ...rect([0, 0, 0.01, 0.01]), id: "a", properties: { name: "A" } };
+  const touch: Feature = { ...rect([0.01, 0, 0.02, 0.01]), id: "touch", properties: { name: "Touch" } };
+  const inner: Feature = { ...rect([0.002, 0.002, 0.008, 0.008]), id: "inner", properties: { name: "Inner" } };
+  const far = point(0.025, 0.005, "far");
+
+  const tJoin = await run({ operation: "join", mode: "touches", excludeSameId: true }, [a], [a, touch, inner]);
+  expect(tJoin.collection.features[0]!.properties!.matchIds).toEqual(["touch"]);
+
+  const cJoin = await run({ operation: "join", mode: "contains", excludeSameId: true }, [a], [a, touch, inner]);
+  expect(cJoin.collection.features[0]!.properties!.matchIds).toEqual(["inner"]);
+
+  const wFilter = await run({ operation: "filter", mode: "within", excludeSameId: true }, [a, inner], [a]);
+  expect(wFilter.collection.features.map((f) => f.id)).toEqual(["inner"]);
+
+  const dFilter = await run(
+    { operation: "filter", mode: "dwithin", distanceMeters: 700, excludeSameId: true },
+    [far, point(0.1, 0.1, "very-far")],
+    [touch],
+  );
+  expect(dFilter.collection.features.map((f) => f.id)).toEqual(["far"]);
+
+  // High-latitude DWithin envelope check: (9.92, 60) is ~4448 m from NW corner (10, 60) of rect([10,40,12,60])
+  const hiLat = await run(
+    { operation: "filter", mode: "dwithin", distanceMeters: 5000 },
+    [{ ...rect([10, 40, 12, 60]), id: "north-box" }],
+    [point(9.92, 60, "nw-near")],
+  );
+  expect(hiLat.collection.features.map((f) => f.id)).toEqual(["north-box"]);
+
+  // True best-first k-NN with k = 3
+  const knn = await run(
+    { operation: "nearest", maxDistanceMeters: 5000, k: 3 },
+    [point(0.005, 0.005, "q")],
+    [point(0.006, 0.005, "p1"), point(0.008, 0.005, "p2"), point(0.012, 0.005, "p3"), point(0.03, 0.005, "p4")],
+  );
+  const props = knn.collection.features[0]!.properties!;
+  expect(props.matchCount).toBe(3);
+  expect(props.nearestMatches.map((m: any) => m.id)).toEqual(["p1", "p2", "p3"]);
+  expect(props.nearestMatches[0].distanceM).toBeLessThan(props.nearestMatches[1].distanceM);
+  expect(props.nearestMatches[1].distanceM).toBeLessThan(props.nearestMatches[2].distanceM);
+
+  const connectors = await run(
+    { operation: "nearest", maxDistanceMeters: 5000, k: 2, mode: "connectors" },
+    [point(0.005, 0.005, "q")],
+    [point(0.006, 0.005, "p1"), point(0.008, 0.005, "p2"), point(0.012, 0.005, "p3")],
+  );
+  expect(connectors.collection.features).toHaveLength(2);
+  expect(connectors.collection.features.map((f) => f.properties!.nearestId)).toEqual(["p1", "p2"]);
+});
+
+test("sparse rectangular and hexagonal grids omit empty cells and aggregate attributes", async () => {
+  const p1 = point(0.001, 0.001, "a", { v: 10 });
+  const p2 = point(0.009, 0.009, "b", { v: 20 });
+  const sparseRect = await run(
+    { operation: "grid", bounds: [0, 0, 0.01, 0.01], cellMeters: 500, sparse: true, field: "v" },
+    [p1, p2],
+  );
+  expect(sparseRect.collection.features).toHaveLength(2);
+  expect(sparseRect.summary).toMatchObject({ assigned: 2, sparse: true, shape: "rect" });
+
+  const sparseHex = await run(
+    { operation: "grid", bounds: [0, 0, 0.01, 0.01], cellMeters: 500, mode: "hex", field: "v" },
+    [p1, p2],
+  );
+  expect(sparseHex.collection.features).toHaveLength(2);
+  expect(sparseHex.summary).toMatchObject({ assigned: 2, sparse: true, shape: "hex" });
+  expect(sparseHex.collection.features[0]!.geometry.type).toBe("Polygon");
+  if (sparseHex.collection.features[0]!.geometry.type === "Polygon") {
+    expect(sparseHex.collection.features[0]!.geometry.coordinates[0]!).toHaveLength(7); // closed hexagon
+  }
+});

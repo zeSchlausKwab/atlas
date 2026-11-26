@@ -9,10 +9,13 @@ import {
 } from "./composition-schema";
 import { validateFamilies, type DataFamily } from "./families";
 import { validateRasters, type RasterLayer } from "./raster";
-import { pagedZoom } from "../../geocoding/src/paging";
-/** ATLAS v0.1: immutable single-file package with independently addressed blocks. */
+
+/** ATLAS v3: single-pass compressed footer package with independently addressed blocks. */
 export const MAGIC = "ATLAS001";
+export const FORMAT_VERSION = 3 as const;
 export const HEADER_SIZE = 32;
+/** Header flag bit 0: root index footer is gzip-compressed. */
+export const HEADER_FLAG_GZIP_INDEX = 1;
 export const TILE_EXTENT = 65535;
 export const MAP_LAYERS = [
   "land",
@@ -52,7 +55,10 @@ export function tileLayer(key: string): MapLayer | undefined {
     : undefined;
 }
 export function isTilePrefix(prefix: string) {
-  return prefix === "tile" || prefix.startsWith("tile/");
+  return (
+    prefix.startsWith("tile/") &&
+    MAP_LAYERS.includes(prefix.slice(5) as MapLayer)
+  );
 }
 export const MAX_METADATA = 64 * 1024 * 1024;
 export interface Peak {
@@ -67,11 +73,19 @@ export interface Place {
 }
 export const TRANSPORT_MODES = ["walking", "cycling", "driving"] as const;
 export type TransportMode = (typeof TRANSPORT_MODES)[number];
+export const ROUTING_CELL_ZOOMS = [14, 11, 8] as const;
+export type RoutingCellZoom = (typeof ROUTING_CELL_ZOOMS)[number];
+export const ROUTING_CODECS = ["rcl2", "rcl3", "rcl4", "mld1"] as const;
+export type RoutingCodec = (typeof ROUTING_CODECS)[number];
 export interface TransportProfile {
   prefix: string;
-  zoom: 14;
+  zoom: RoutingCellZoom;
+  /** Optional explicit zoom levels stored under `prefix` (subset of {14, 11, 8}). */
+  zooms?: RoutingCellZoom[];
   count: number;
-  codec: "rcl2" | "rcl3";
+  codec: RoutingCodec;
+  /** Optional macro overlay codec (e.g. "mld1") when z14 base cells use "rcl4". */
+  overlayCodec?: "mld1";
   nodes: number;
   segments: number;
   turns: number;
@@ -88,25 +102,26 @@ export interface TransportMetadata {
   statistics?: "cell-records";
 }
 export function isRoutingCell(key: string) {
-  return /^routing\/(?:walking\/|cycling\/|driving\/)?cells\//.test(key);
+  return /^routing\/(?:walking|cycling|driving)\/cells\//.test(key);
 }
-function routingZoom(manifest: Manifest, prefix: string) {
-  return prefix === "routing/cells"
-    ? manifest.routing?.cells?.zoom
-    : Object.values(manifest.transport?.profiles ?? {}).find(
-        (p) => p.prefix === prefix,
-      )?.zoom;
-}
-export interface RoutingMetadata {
-  cells?: { zoom: 14; count: number; codec: "rcl1" };
-  profile: "walking-v1";
-  block: "routing/walking";
-  nodes: number;
-  segments: number;
-  bytes: number;
-  skippedWays: number;
-  snapLimitMeters: 150;
-  scope: "retained-source-extract";
+export function routingZoomValid(
+  manifest: Manifest,
+  prefix: string,
+  z: number,
+): boolean {
+  const profile = Object.values(manifest.transport?.profiles ?? {}).find(
+    (p) => p?.prefix === prefix,
+  );
+  if (!profile) return false;
+  if (!ROUTING_CELL_ZOOMS.includes(z as RoutingCellZoom)) return false;
+  if (profile.zooms) return profile.zooms.includes(z as RoutingCellZoom);
+  if (
+    profile.codec === "rcl4" ||
+    profile.codec === "mld1" ||
+    profile.overlayCodec === "mld1"
+  )
+    return true;
+  return z === profile.zoom;
 }
 export interface Manifest {
   format: "atlas";
@@ -128,7 +143,6 @@ export interface Manifest {
   capabilities: string[];
   limitations: string[];
   snapshot: string;
-  routing?: RoutingMetadata;
   transport?: TransportMetadata;
   labelZoom?: number;
   featureZoom?: number;
@@ -190,6 +204,40 @@ export interface Block {
   y?: number;
 }
 export const INDEX_PAGE_SIZE = 32;
+
+/** Structured zoom lookup table for fixed-zoom spatial block families (breaks upward imports from format). */
+export const SPATIAL_PREFIX_ZOOMS: Readonly<Record<string, number>> = {
+  "features/attributes": 16,
+  "features/geometry": 16,
+  "search/records": 16,
+  "search/postings": 16,
+  "search/location-pages": 16,
+  "search/street-pages": 16,
+  "search/terms": 8,
+  "search/streets-data": 14,
+  "search/locations-data": 14,
+  "labels/settlements": 8,
+  "query/peaks-data": 8,
+  "boundary-display": 16,
+  "boundaries/records": 16,
+  "boundaries/geometry": 16,
+  "objects/geometry": 26,
+  "objects/topology": 26,
+  "objects/records": 26,
+  "objects/spatial": 26,
+  "objects/ids": 26,
+  "objects/lookup": 26,
+  "objects/tag-values": 26,
+  "objects/tag-index": 26,
+  "objects/tag-pages": 26,
+};
+
+export function fixedPrefixZoom(prefix: string): number | undefined {
+  return Object.hasOwn(SPATIAL_PREFIX_ZOOMS, prefix)
+    ? SPATIAL_PREFIX_ZOOMS[prefix]
+    : undefined;
+}
+
 export function spatialAddress(key: string) {
   const label =
     /^labels\/(\d+)\/(\d+)\/(\d+)\/(roads|pois)\/(13|14|15|16|17)$/.exec(key);
@@ -201,7 +249,7 @@ export function spatialAddress(key: string) {
       y: Number(label[3]),
     };
   const m =
-    /^(tile(?:\/(?:land|water|buildings|roads|railways|peaks))?|members\/m[0-9]{1,3}|raster\/[a-z][a-z0-9_-]{0,63}|features\/(?:buildings|water|railways|roads|land|attributes|geometry)|boundary-display|boundaries\/(?:records|geometry)|objects\/(?:geometry|topology|records|spatial|ids|lookup|tag-values|tag-index|tag-pages)|search\/(?:records|postings|terms|streets-data|locations-data|location-pages|street-pages)|labels\/settlements|query\/peaks-data|routing\/(?:(?:walking|cycling|driving)\/)?cells)\/(\d+)\/(\d+)\/(\d+)$/.exec(
+    /^(tile\/(?:land|water|buildings|roads|railways|peaks)|members\/m[0-9]{1,3}|raster\/[a-z][a-z0-9_-]{0,63}|features\/(?:buildings|water|railways|roads|land|attributes|geometry)|boundary-display|boundaries\/(?:records|geometry)|objects\/(?:geometry|topology|records|spatial|ids|lookup|tag-values|tag-index|tag-pages)|search\/(?:records|postings|terms|streets-data|locations-data|location-pages|street-pages)|labels\/settlements|query\/peaks-data|routing\/(?:walking|cycling|driving)\/cells)\/(\d+)\/(\d+)\/(\d+)$/.exec(
       key,
     );
   return m
@@ -209,26 +257,25 @@ export function spatialAddress(key: string) {
     : null;
 }
 export function pageKey(prefix: string, z: number, x: number, y: number) {
-  return `index/${prefix === "tile" ? "tiles" : prefix}/${z}/${x}/${y}`;
+  return `index/${prefix}/${z}/${x}/${y}`;
 }
 export interface IndexPage extends Block {
-  prefix?: string;
+  prefix: string;
   z: number;
   x: number;
   y: number;
   count: number;
 }
 export interface Header {
-  version: 1 | 2;
-  manifestLength: number;
-  directoryLength: number;
-  payloadOffset: number;
+  version: typeof FORMAT_VERSION;
+  flags: number;
+  indexOffset: number;
   fileLength: number;
 }
 export interface PackageIndex {
   header: Header;
   manifest: Manifest;
-  /** Root entries only in v2. Use reader.tiles() or reader.allBlocks(). */
+  /** Root non-spatial block descriptors. Use reader.tiles() or reader.allBlocks() for spatial blocks. */
   blocks: Block[];
   pages: IndexPage[];
   /** Display blocks; a spatial tile can have multiple independently stored layers. */
@@ -236,6 +283,32 @@ export interface PackageIndex {
   blockCount: number;
 }
 const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+
+export function encodeHeader(
+  indexOffset: number,
+  fileLength: number,
+  flags = HEADER_FLAG_GZIP_INDEX,
+): Uint8Array<ArrayBuffer> {
+  if (
+    !Number.isSafeInteger(indexOffset) ||
+    !Number.isSafeInteger(fileLength) ||
+    indexOffset < HEADER_SIZE ||
+    fileLength <= indexOffset ||
+    fileLength - indexOffset > MAX_METADATA ||
+    (flags & ~HEADER_FLAG_GZIP_INDEX) !== 0
+  )
+    throw new Error("Invalid ATLAS header bounds");
+  const header = new Uint8Array(HEADER_SIZE);
+  const view = new DataView(header.buffer);
+  header.set(encoder.encode(MAGIC), 0);
+  view.setUint32(8, FORMAT_VERSION, true);
+  view.setUint32(12, flags, true);
+  view.setBigUint64(16, BigInt(indexOffset), true);
+  view.setBigUint64(24, BigInt(fileLength), true);
+  return header;
+}
+
 export function parseHeader(bytes: Uint8Array): Header {
   if (
     bytes.byteLength !== HEADER_SIZE ||
@@ -243,38 +316,90 @@ export function parseHeader(bytes: Uint8Array): Header {
   )
     throw new Error("Not an ATLAS package");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (![1, 2].includes(view.getUint32(8, true)))
-    throw new Error("Unsupported ATLAS version");
-  const header: Header = {
-    version: view.getUint32(8, true) as 1 | 2,
-    manifestLength: view.getUint32(12, true),
-    directoryLength: view.getUint32(16, true),
-    payloadOffset: view.getUint32(20, true),
-    fileLength: Number(view.getBigUint64(24, true)),
-  };
+  const version = view.getUint32(8, true);
+  if (version !== FORMAT_VERSION) throw new Error("Unsupported ATLAS version");
+  const flags = view.getUint32(12, true);
+  if ((flags & ~HEADER_FLAG_GZIP_INDEX) !== 0)
+    throw new Error("Unsupported ATLAS header flags");
+  const indexOffset = Number(view.getBigUint64(16, true));
+  const fileLength = Number(view.getBigUint64(24, true));
   if (
-    header.manifestLength + header.directoryLength > MAX_METADATA ||
-    header.payloadOffset !==
-      HEADER_SIZE + header.manifestLength + header.directoryLength ||
-    !Number.isSafeInteger(header.fileLength) ||
-    header.fileLength < header.payloadOffset
+    !Number.isSafeInteger(indexOffset) ||
+    !Number.isSafeInteger(fileLength) ||
+    indexOffset < HEADER_SIZE ||
+    fileLength <= indexOffset ||
+    fileLength - indexOffset > MAX_METADATA
   )
     throw new Error("Invalid ATLAS header bounds");
-  return header;
+  return {
+    version: FORMAT_VERSION,
+    flags,
+    indexOffset,
+    fileLength,
+  };
 }
-export function parseIndex(header: Header, bytes: Uint8Array): PackageIndex {
-  if (bytes.length !== header.payloadOffset - HEADER_SIZE)
+
+/** Decompress a v3 root index footer when HEADER_FLAG_GZIP_INDEX is set, enforcing MAX_METADATA. */
+export async function decodeIndex(
+  header: Header,
+  bytes: Uint8Array,
+): Promise<PackageIndex> {
+  if (bytes.byteLength !== header.fileLength - header.indexOffset)
     throw new Error("Truncated ATLAS index");
-  const manifest = JSON.parse(
-    decoder.decode(bytes.subarray(0, header.manifestLength)),
-  ) as Manifest;
-  const directory = JSON.parse(
-    decoder.decode(bytes.subarray(header.manifestLength)),
-  );
-  const blocks: Block[] = header.version === 1 ? directory : directory.blocks;
-  const pages: IndexPage[] = header.version === 1 ? [] : directory.pages;
+  if ((header.flags & HEADER_FLAG_GZIP_INDEX) === 0)
+    return parseIndex(header, bytes);
+  const stream = new Blob([bytes as Uint8Array<ArrayBuffer>])
+    .stream()
+    .pipeThrough(new DecompressionStream("gzip"))
+    .getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await stream.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_METADATA)
+        throw new Error("ATLAS root index exceeds metadata limit");
+      chunks.push(value);
+    }
+  } catch (error) {
+    await stream.cancel().catch(() => {});
+    throw error;
+  }
+  const raw = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    raw.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return parseIndex(header, raw);
+}
+
+/** Parse uncompressed root index JSON bytes ({ manifest, blocks, pages }). */
+export function parseIndex(header: Header, bytes: Uint8Array): PackageIndex {
+  if (header.version !== FORMAT_VERSION)
+    throw new Error("Unsupported ATLAS version");
+  if (
+    (header.flags & HEADER_FLAG_GZIP_INDEX) === 0 &&
+    bytes.byteLength !== header.fileLength - header.indexOffset
+  )
+    throw new Error("Truncated ATLAS index");
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_METADATA)
+    throw new Error("Invalid ATLAS index bounds");
+  const root = JSON.parse(decoder.decode(bytes)) as {
+    manifest?: Manifest;
+    blocks?: Block[];
+    pages?: IndexPage[];
+  };
+  if (!root || typeof root !== "object")
+    throw new Error("Invalid ATLAS root index");
+  const manifest = root.manifest as Manifest;
+  const blocks = root.blocks as Block[];
+  const pages = root.pages as IndexPage[];
   if (!Array.isArray(pages)) throw new Error("Invalid ATLAS directory pages");
   if (
+    !manifest ||
     manifest.format !== "atlas" ||
     manifest.version !== 1 ||
     typeof manifest.name !== "string" ||
@@ -315,6 +440,12 @@ export function parseIndex(header: Header, bytes: Uint8Array): PackageIndex {
     manifest.bounds[3] > 90
   )
     throw new Error("Invalid ATLAS metadata");
+  if (
+    (manifest as { routing?: unknown }).routing !== undefined ||
+    manifest.capabilities.includes("walking-routing") ||
+    manifest.capabilities.includes("paged-walking-routing")
+  )
+    throw new Error("Legacy walking routing is not supported in ATLAS v3");
   if (
     manifest.tileLayers !== undefined &&
     (!Array.isArray(manifest.tileLayers) ||
@@ -422,35 +553,6 @@ export function parseIndex(header: Header, bytes: Uint8Array): PackageIndex {
   )
     throw new Error("Invalid routing selection padding");
   validateTransportMetadata(manifest.transport, manifest.capabilities);
-  if (manifest.routing) {
-    const r = manifest.routing;
-    if (
-      r.cells &&
-      (r.cells.zoom !== 14 ||
-        r.cells.codec !== "rcl1" ||
-        !Number.isSafeInteger(r.cells.count) ||
-        r.cells.count < 1)
-    )
-      throw new Error("Invalid routing cell metadata");
-    if (
-      r.profile !== "walking-v1" ||
-      r.block !== "routing/walking" ||
-      r.scope !== "retained-source-extract" ||
-      r.snapLimitMeters !== 150 ||
-      ![r.nodes, r.segments, r.bytes, r.skippedWays].every(
-        (n) => Number.isSafeInteger(n) && n >= 0,
-      ) ||
-      r.nodes > 8_000_000 ||
-      r.segments > 12_000_000 ||
-      r.bytes !== 12 + r.nodes * 24 + r.segments * 20 ||
-      !blocks.some(
-        (b) => b.key === r.block && (b.rawLength ?? b.length) === r.bytes,
-      )
-    )
-      throw new Error("Invalid routing metadata");
-  }
-  if (manifest.capabilities.includes("walking-routing") && !manifest.routing)
-    throw new Error("Missing routing metadata");
   for (const [capability, key] of [
     ["location-search", "search/locations"],
     ["administrative-boundaries", "boundaries/index"],
@@ -466,104 +568,74 @@ export function parseIndex(header: Header, bytes: Uint8Array): PackageIndex {
       throw new Error(`Missing geocoding block: ${key}`);
   }
   validateBlocks(header, manifest, blocks);
-  if (header.version === 2) {
-    validateBlocks(header, manifest, pages);
-    const pageKeys = new Set<string>();
-    for (const p of pages) {
-      if (
-        ![p.z, p.x, p.y, p.count].every(Number.isInteger) ||
-        (isTilePrefix(p.prefix ?? "tile")
-          ? p.z < manifest.minZoom ||
-            p.z > manifest.maxZoom ||
-            (p.prefix
-              ? !manifest.tileLayers?.includes(p.prefix.slice(5) as MapLayer)
-              : !!manifest.tileLayers)
-          : p.prefix?.startsWith("raster/")
-            ? !manifest.rasters?.some(
-                (r) =>
-                  p.prefix === `raster/${r.id}` &&
-                  p.z >= r.minZoom &&
-                  p.z <= r.maxZoom,
+  validateBlocks(header, manifest, pages);
+  const pageKeys = new Set<string>();
+  for (const p of pages) {
+    const validPrefixZoom =
+      typeof p.prefix === "string" &&
+      (isTilePrefix(p.prefix)
+        ? p.z >= manifest.minZoom &&
+          p.z <= manifest.maxZoom &&
+          !!manifest.tileLayers?.includes(p.prefix.slice(5) as MapLayer)
+        : p.prefix.startsWith("raster/")
+          ? !!manifest.rasters?.some(
+              (r) =>
+                p.prefix === `raster/${r.id}` &&
+                p.z >= r.minZoom &&
+                p.z <= r.maxZoom,
+            )
+          : p.prefix.startsWith("members/")
+            ? p.z === 26 &&
+              !!manifest.composition?.members.some(
+                (m) => p.prefix === `members/${m.id}`,
               )
-            : p.prefix?.startsWith("members/")
-              ? p.z !== 26 ||
-                !manifest.composition?.members.some(
-                  (m) => p.prefix === `members/${m.id}`,
-                )
-              : isRoutingCell(`${p.prefix}/`)
-                ? p.z !== routingZoom(manifest, p.prefix!)
-                : p.prefix === "labels/settlements" ||
-                    p.prefix === "query/peaks-data"
-                  ? p.z !== 8
-                  : /^labels\/(roads|pois)\/(13|14|15|16|17)$/.test(p.prefix!)
-                    ? p.z !== manifest.labelZoom
-                    : /^objects\/(geometry|topology|records|spatial|ids|lookup|tag-values|tag-index|tag-pages)$/.test(
-                          p.prefix!,
-                        )
-                      ? p.z !== 26
-                      : /^(boundary-display|boundaries\/(records|geometry))$/.test(
-                            p.prefix!,
-                          )
-                        ? p.z !== 16
-                        : pagedZoom(p.prefix!) !== undefined
-                          ? p.z !== pagedZoom(p.prefix!)
-                          : !/^features\/(buildings|water|railways|roads|land)$/.test(
-                              p.prefix!,
-                            ) || p.z !== manifest.featureZoom) ||
-        p.x < 0 ||
-        p.y < 0 ||
-        p.x >= Math.ceil(2 ** p.z / INDEX_PAGE_SIZE) ||
-        p.y >= Math.ceil(2 ** p.z / INDEX_PAGE_SIZE) ||
-        p.count < 1 ||
-        p.count > INDEX_PAGE_SIZE ** 2 ||
-        p.rawLength! > MAX_METADATA ||
-        p.codec !== "gzip" ||
-        p.key !== pageKey(p.prefix ?? "tile", p.z, p.x, p.y) ||
-        pageKeys.has(p.key)
-      )
-        throw new Error("Invalid ATLAS directory page");
-      pageKeys.add(p.key);
-    }
+            : isRoutingCell(`${p.prefix}/`)
+              ? routingZoomValid(manifest, p.prefix, p.z)
+              : /^labels\/(roads|pois)\/(13|14|15|16|17)$/.test(p.prefix)
+                ? p.z === manifest.labelZoom
+                : fixedPrefixZoom(p.prefix) !== undefined
+                  ? p.z === fixedPrefixZoom(p.prefix)
+                  : /^features\/(buildings|water|railways|roads|land)$/.test(
+                      p.prefix,
+                    ) && p.z === manifest.featureZoom);
     if (
-      blocks.some(
-        (b) =>
-          (spatialAddress(b.key) !== null && !/^labels\/\d+\//.test(b.key)) ||
-          b.key.startsWith("index/") ||
-          b.offset + b.length >
-            (pages[0]?.offset ?? header.fileLength - header.payloadOffset),
-      )
+      ![p.z, p.x, p.y, p.count].every(Number.isInteger) ||
+      !validPrefixZoom ||
+      p.x < 0 ||
+      p.y < 0 ||
+      p.x >= Math.ceil(2 ** p.z / INDEX_PAGE_SIZE) ||
+      p.y >= Math.ceil(2 ** p.z / INDEX_PAGE_SIZE) ||
+      p.count < 1 ||
+      p.count > INDEX_PAGE_SIZE ** 2 ||
+      p.rawLength! > MAX_METADATA ||
+      p.codec !== "gzip" ||
+      p.key !== pageKey(p.prefix, p.z, p.x, p.y) ||
+      pageKeys.has(p.key)
     )
-      throw new Error("Invalid ATLAS root directory");
+      throw new Error("Invalid ATLAS directory page");
+    pageKeys.add(p.key);
   }
-  const routingCells =
-    header.version === 1
-      ? blocks.filter((b) => b.key.startsWith("routing/cells/")).length
-      : pages
-          .filter((p) => p.prefix === "routing/cells")
-          .reduce((n, p) => n + p.count, 0);
+  const payloadBound = pages[0]?.offset ?? header.indexOffset - HEADER_SIZE;
   if (
-    routingCells !== (manifest.routing?.cells?.count ?? 0) ||
-    manifest.capabilities.includes("paged-walking-routing") !==
-      !!manifest.routing?.cells
+    blocks.some(
+      (b) =>
+        (spatialAddress(b.key) !== null && !/^labels\/\d+\//.test(b.key)) ||
+        b.key.startsWith("index/") ||
+        b.offset + b.length > payloadBound,
+    )
   )
-    throw new Error("Routing cell directory does not match metadata");
+    throw new Error("Invalid ATLAS root directory");
   for (const mode of TRANSPORT_MODES) {
     const prefix = `routing/${mode}/cells`;
-    const count =
-      header.version === 1
-        ? blocks.filter((b) => b.key.startsWith(`${prefix}/`)).length
-        : pages
-            .filter((p) => p.prefix === prefix)
-            .reduce((n, p) => n + p.count, 0);
+    const count = pages
+      .filter((p) => p.prefix === prefix)
+      .reduce((n, p) => n + p.count, 0);
     if (count !== (manifest.transport?.profiles[mode]?.count ?? 0))
       throw new Error("Transport cell directory mismatch");
   }
-  const tileCount =
-    header.version === 1
-      ? blocks.filter((b) => b.key.startsWith("tile/")).length
-      : pages
-          .filter((p) => isTilePrefix(p.prefix ?? "tile"))
-          .reduce((n, p) => n + p.count, 0);
+  const tileCount = pages
+    .filter((p) => isTilePrefix(p.prefix))
+    .reduce((n, p) => n + p.count, 0);
   return {
     header,
     manifest,
@@ -573,12 +645,14 @@ export function parseIndex(header: Header, bytes: Uint8Array): PackageIndex {
     blockCount: blocks.length + pages.reduce((n, p) => n + p.count, 0),
   };
 }
+
 export function validateBlocks(
   header: Header,
   manifest: Manifest,
   blocks: Block[],
 ) {
   if (!Array.isArray(blocks)) throw new Error("Invalid ATLAS block directory");
+  const maxOffset = header.indexOffset - HEADER_SIZE;
   const keys = new Set<string>();
   let end = 0;
   for (const block of blocks) {
@@ -595,7 +669,7 @@ export function validateBlocks(
       !Number.isSafeInteger(block.length) ||
       block.offset < end ||
       block.length < 0 ||
-      block.offset + block.length > header.fileLength - header.payloadOffset ||
+      block.offset + block.length > maxOffset ||
       !/^[a-f0-9]{64}$/.test(block.hash)
     )
       throw new Error("Invalid ATLAS block directory");
@@ -623,7 +697,7 @@ export function validateBlocks(
       const a = spatialAddress(block.key);
       if (
         !a ||
-        a.z !== 8 ||
+        a.z !== fixedPrefixZoom(a.prefix) ||
         a.x >= 256 ||
         a.y >= 256 ||
         (block.rawLength ?? block.length) > 4 * 1024 * 1024
@@ -637,7 +711,7 @@ export function validateBlocks(
       const a = spatialAddress(block.key);
       if (
         !a ||
-        a.z !== 16 ||
+        a.z !== fixedPrefixZoom(a.prefix) ||
         a.x >= 65536 ||
         a.y >= 65536 ||
         block.key !== `${a.prefix}/16/${a.x}/${a.y}` ||
@@ -653,7 +727,7 @@ export function validateBlocks(
       const a = spatialAddress(block.key);
       if (
         !a ||
-        a.z !== 16 ||
+        a.z !== fixedPrefixZoom(a.prefix) ||
         a.x >= 65536 ||
         a.y >= 65536 ||
         (block.rawLength ?? block.length) > 1024 ** 2
@@ -682,7 +756,7 @@ export function validateBlocks(
       const a = spatialAddress(block.key);
       if (
         !a ||
-        a.z !== 26 ||
+        a.z !== fixedPrefixZoom(a.prefix) ||
         a.x >= 2 ** 26 ||
         a.y >= 2 ** 26 ||
         (block.rawLength ?? block.length) > 4 * 1024 ** 2
@@ -693,7 +767,7 @@ export function validateBlocks(
       const a = spatialAddress(block.key);
       if (
         !a ||
-        a.z !== (pagedZoom(a.prefix) ?? manifest.featureZoom) ||
+        a.z !== (fixedPrefixZoom(a.prefix) ?? manifest.featureZoom) ||
         ((a.prefix === "features/attributes" ||
           a.prefix === "features/geometry") &&
           (manifest.featureSchema !== 2 ||
@@ -712,7 +786,7 @@ export function validateBlocks(
       const a = spatialAddress(block.key);
       if (
         !a ||
-        a.z !== pagedZoom(a.prefix) ||
+        a.z !== fixedPrefixZoom(a.prefix) ||
         a.x >= 2 ** a.z ||
         a.y >= 2 ** a.z ||
         block.key !== `${a.prefix}/${a.z}/${a.x}/${a.y}` ||
@@ -722,20 +796,16 @@ export function validateBlocks(
     }
     if (isRoutingCell(block.key)) {
       const a = spatialAddress(block.key);
+      const mode = block.key.split("/")[1] as TransportMode;
+      const codec = manifest.transport?.profiles[mode]?.codec;
       if (
         !a ||
-        a.z !== routingZoom(manifest, a.prefix) ||
+        !routingZoomValid(manifest, a.prefix, a.z) ||
         a.x >= 2 ** a.z ||
         a.y >= 2 ** a.z ||
         block.key !== `${a.prefix}/${a.z}/${a.x}/${a.y}` ||
         (block.rawLength ?? block.length) >
-          (manifest.transport?.profiles[
-            block.key.split("/")[1] as TransportMode
-          ]?.codec === "rcl3"
-            ? 20
-            : 16) *
-            1024 *
-            1024
+          (codec === "rcl2" ? 16 : 20) * 1024 * 1024
       )
         throw new Error("Invalid routing cell address or size");
     }
@@ -755,6 +825,7 @@ export function validateBlocks(
         throw new Error("Invalid raster tile address or size");
     }
     if (block.key.startsWith("tile/")) {
+      const layer = tileLayer(block.key);
       if (
         ![block.z, block.x, block.y].every(Number.isInteger) ||
         block.z! < manifest.minZoom ||
@@ -763,12 +834,9 @@ export function validateBlocks(
         block.y! < 0 ||
         block.x! >= 2 ** block.z! ||
         block.y! >= 2 ** block.z! ||
-        (manifest.tileLayers
-          ? !tileLayer(block.key) ||
-            !manifest.tileLayers.includes(tileLayer(block.key)!) ||
-            block.key !==
-              `tile/${tileLayer(block.key)}/${block.z}/${block.x}/${block.y}`
-          : block.key !== `tile/${block.z}/${block.x}/${block.y}`)
+        !layer ||
+        !manifest.tileLayers?.includes(layer) ||
+        block.key !== `tile/${layer}/${block.z}/${block.x}/${block.y}`
       )
         throw new Error("Invalid tile address");
     }
@@ -776,6 +844,7 @@ export function validateBlocks(
     end = block.offset + block.length;
   }
 }
+
 export async function sha256(bytes: Uint8Array): Promise<string> {
   const digest = await crypto.subtle.digest(
     "SHA-256",

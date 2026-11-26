@@ -30,8 +30,12 @@ import type { Feature, Polygon as GeoPolygon } from "geojson";
 import booleanIntersects from "@turf/boolean-intersects";
 import { StreamWriter, type BlockWriter } from "./stream-writer";
 import { BlockSpool } from "./block-spool";
-import { partitionTiles } from "./partitioned-tiles";
+import {
+  partitionTiles,
+  streamNativeDisplayTiles,
+} from "./partitioned-tiles";
 import { addPartitionedTransport } from "./transport-partitioned";
+import { ensureNativeBinary } from "../../provisioning/src/native-binary";
 import { fileHash } from "./source";
 import { AtlasReader, FileSource } from "../../format/src/reader";
 import {
@@ -41,7 +45,6 @@ import {
   type Place,
   type TransportMode,
 } from "../../format/src/index";
-import { buildingHeight } from "../../format/src/heights";
 import { SEMANTIC_RETENTION } from "../../geocoding/src/model";
 import { SourceGeocoding } from "../../geocoding/src/source-build";
 import { PagedSearchBuilder } from "../../geocoding/src/paged-build";
@@ -358,6 +361,7 @@ export async function compilePartitioned(o: PartitionedOptions) {
       for (const name of [
         "routing-v3-needed.bits",
         "routing-v3-coordinates.bin",
+        "routing-v3-coordinates.bin.fences",
         "routing-v3.sqlite",
         "routing-v3.sqlite-wal",
         "routing-v3.sqlite-shm",
@@ -366,6 +370,7 @@ export async function compilePartitioned(o: PartitionedOptions) {
         "routing-v2.sqlite-shm",
         "routing-needed.bits",
         "routing-coordinates.bin",
+        "routing-coordinates.bin.fences",
       ])
         await rm(join(o.work, name), { force: true });
     }
@@ -387,11 +392,16 @@ export async function compilePartitioned(o: PartitionedOptions) {
       (needsSem && !state.completed["semantics.atlas"]) ||
       (s.layers.length && !state.completed["display.atlas"]);
     let source: Database | undefined;
+    let sourcePath: string | undefined;
     let sharedSource: PreparedLease | undefined;
     if (needsSource) {
+      const sourceStoreBin = await ensureNativeBinary("source-store", {
+        signal,
+        progress,
+      });
       const buildSource = async (path: string) => {
         await runCompiler(
-          [join(ROOT, "target/release/source-store"), o.input, path],
+          [sourceStoreBin, o.input, path],
           ROOT,
           signal,
           progress,
@@ -418,7 +428,7 @@ export async function compilePartitioned(o: PartitionedOptions) {
               input: o.input,
               inputHash,
               sourceHash: o.source?.sha256 ?? inputHash,
-              executable: join(ROOT, "target/release/source-store"),
+              executable: sourceStoreBin,
               objects: s.featureKinds.includes("objects"),
               worldProfile: compact,
               scope: o.inputScope,
@@ -426,6 +436,7 @@ export async function compilePartitioned(o: PartitionedOptions) {
               progress,
             })).path
           : await stage("source-v4.sqlite", buildSource);
+      sourcePath = path;
       try {
         source = new Database(path, { readonly: true });
         source.run(
@@ -809,109 +820,83 @@ export async function compilePartitioned(o: PartitionedOptions) {
         artifacts.push(
           await stage("display.atlas", (path) =>
             archive(path, async (writer) => {
-              const spoolPath = join(o.work, "display-fragments.sqlite"),
-                spool = new BlockSpool(spoolPath, identity);
-              try {
-                await partitionTiles(
-                  source!,
-                  spool,
-                  s,
+              const spoolPath = join(o.work, "display-fragments.sqlite");
+              const needsSpool = Boolean(
+                (o.ocean && s.layers.includes("water")) ||
+                  (await Bun.file(spoolPath).exists()),
+              );
+              let heights = {
+                tagged: 0,
+                estimated: 0,
+                missing: 0,
+                maxMeters: 0,
+              };
+              if (!needsSpool && sourcePath) {
+                const meta = await streamNativeDisplayTiles({
+                  sourcePath,
+                  selection: s,
+                  writer,
+                  workDir: o.work,
                   signal,
                   progress,
                   workers,
-                );
-                if (o.ocean && s.layers.includes("water"))
-                  await appendOcean(spool, o.ocean, base, signal, progress);
-                const packing = measuredProgress(
-                  progress,
-                  "display-packing",
-                  "Packing display tiles",
-                  spool.blockCount,
-                  "blocks",
-                );
-                await spool.write(
-                  writer,
-                  signal,
-                  (_key, done) => packing(done),
-                  progress,
-                );
-                const heights = {
-                  tagged: 0,
-                  estimated: 0,
-                  missing: 0,
-                  maxMeters: 0,
-                };
-                if (s.layers.includes("buildings")) {
-                  const heightsProgress = measuredProgress(
+                });
+                heights = meta.buildingHeights;
+              } else {
+                const spool = new BlockSpool(spoolPath, identity);
+                try {
+                  const meta = await partitionTiles(
+                    source!,
+                    spool,
+                    s,
+                    signal,
                     progress,
-                    "building-heights",
-                    "Collecting building height statistics",
-                    source!
-                      .query<
-                        { n: number },
-                        []
-                      >("SELECT count(*) AS n FROM features WHERE class=2")
-                      .get()!.n,
+                    workers,
                   );
-                  let heightCount = 0;
-                  for (const { data } of source!
-                    .query<
-                      { data: Uint8Array },
-                      []
-                    >("SELECT data FROM features WHERE class=2")
-                    .iterate()) {
-                    const f = JSON.parse(
-                        new TextDecoder().decode(
-                          Bun.gunzipSync(data as Uint8Array<ArrayBuffer>),
-                        ),
-                      ),
-                      h = buildingHeight(f.properties.tags);
-                    heights[
-                      (h.source & 3) === 1
-                        ? "tagged"
-                        : (h.source & 3) === 2
-                          ? "estimated"
-                          : "missing"
-                    ]++;
-                    heights.maxMeters = Math.max(
-                      heights.maxMeters,
-                      h.height,
-                      h.minHeight,
-                    );
-                    if (++heightCount % 10000 === 0) {
-                      heightsProgress(heightCount);
-                      await new Promise((r) => setTimeout(r, 0));
-                    }
-                  }
-                  heightsProgress(heightCount);
+                  heights = meta.buildingHeights;
+                  if (o.ocean && s.layers.includes("water"))
+                    await appendOcean(spool, o.ocean, base, signal, progress);
+                  const packing = measuredProgress(
+                    progress,
+                    "display-packing",
+                    "Packing display tiles",
+                    spool.blockCount,
+                    "blocks",
+                  );
+                  await spool.write(
+                    writer,
+                    signal,
+                    (_key, done) => packing(done),
+                    progress,
+                  );
+                } finally {
+                  spool.close();
                 }
-                return {
-                  ...base,
-                  tileLayers: s.layers,
-                  limitations: [
-                    ...base.limitations,
-                    ...(compact
-                      ? [
-                          "Display tiles are derived from the compact world profile; analytical boundary geometry is also generalized, as recorded on each feature.",
-                        ]
-                      : [
-                          "Coarse display tiles (below z13) use zoom-aware simplification, including the highest requested zoom. Crowded legacy tiles use quarter-pixel (512-pixel tile) per-feature topology-preserving simplification; shared feature boundaries are not jointly simplified. Analysis geometry is unchanged.",
-                          "Display geometries larger than 32 MiB are simplified with per-feature topology preservation at a quarter pixel of the maximum zoom (256-pixel Web Mercator tiles). Analysis geometry is not generalized.",
-                        ]),
-                  ],
-                  buildingHeights: s.layers.includes("buildings")
-                    ? heights
-                    : undefined,
-                  capabilities: [
-                    "vector-rendering",
-                    ...(s.layers.includes("buildings")
-                      ? ["building-heights"]
-                      : []),
-                  ],
-                };
-              } finally {
-                spool.close();
               }
+              return {
+                ...base,
+                tileLayers: s.layers,
+                limitations: [
+                  ...base.limitations,
+                  ...(compact
+                    ? [
+                        "Display tiles are derived from the compact world profile; analytical boundary geometry is also generalized, as recorded on each feature.",
+                      ]
+                    : [
+                        "Coarse display tiles (below z13) use zoom-aware simplification, including the highest requested zoom. Crowded legacy tiles use quarter-pixel (512-pixel tile) per-feature topology-preserving simplification; shared feature boundaries are not jointly simplified. Analysis geometry is unchanged.",
+                        "Display geometries larger than 32 MiB are simplified with per-feature topology preservation at a quarter pixel of the maximum zoom (256-pixel Web Mercator tiles). Analysis geometry is not generalized.",
+                      ]),
+                ],
+                buildingHeights: s.layers.includes("buildings")
+                  ? heights
+                  : undefined,
+                capabilities: [
+                  "vector-rendering",
+                  ...(s.layers.includes("buildings")
+                    ? ["building-heights"]
+                    : []),
+                ],
+              };
             }),
           ),
         );

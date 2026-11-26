@@ -1,5 +1,5 @@
 import { AtlasReader } from "../../format/src/reader";
-import { sha256 } from "../../format/src/index";
+import { HEADER_SIZE, sha256 } from "../../format/src/index";
 import { StreamWriter } from "../../cli/src/stream-writer";
 import { ObjectWriter } from "./build";
 import {
@@ -60,7 +60,7 @@ export async function upgradeObjects(
     for await (const b of reader.iterateBlocks()) {
       signal.throwIfAborted();
       if (b.key.startsWith("objects/")) continue;
-      const offset = reader.index.header.payloadOffset + b.offset,
+      const offset = HEADER_SIZE + b.offset,
         bytes = await reader.source.read(offset, offset + b.length, signal);
       if ((await sha256(bytes)) !== b.hash)
         throw new Error(`Source block checksum mismatch: ${b.key}`);

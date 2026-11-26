@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import type { FeatureCollection, Polygon } from "geojson";
-import { parseHeader } from "../packages/format/src/index";
+import { HEADER_SIZE } from "../packages/format/src/index";
 import { encodePackage, type InputBlock } from "../packages/format/src/writer";
 import { AtlasReader, FileSource } from "../packages/format/src/reader";
 import { buildFeatures } from "../packages/features/src/compile";
@@ -90,7 +90,7 @@ async function fixture(fc = dense, legacy = false) {
     { paged: true },
   );
   const readKeys: string[] = [];
-  let at = parseHeader(bytes.subarray(0, 32)).payloadOffset;
+  let at = HEADER_SIZE;
   const ranges = blocks.map((b) => {
     const r = { start: at, end: at + b.bytes.length, key: b.key };
     at = r.end;
@@ -409,4 +409,66 @@ test("prepare filters attributes before requesting footprint pages and preserves
     { field: "heightMeters", op: "gte", value: 100 },
   ]);
   f.reader.dispose();
+});
+
+test("filtered scan accounts for retained working set instead of cumulatively charging discarded blocks", async () => {
+  const f = await fixture(),
+    w = new AtlasWorkspace([f.reader]);
+  // Dense fixture has >2 MiB of geometry pages when all 800 buildings are retained,
+  // but filtering down to 1 building by id keeps the retained working set tiny!
+  const p = await w.prepare({
+    bounds: query,
+    families: ["buildings"],
+    geometry: true,
+    where: [{ field: "id", op: "eq", value: "way/1" }],
+    maxMemoryBytes: 2 * 1024 ** 2,
+  });
+  expect(p.records).toBe(1);
+  expect(p.memoryEstimateBytes).toBeLessThan(100 * 1024);
+  f.reader.dispose();
+});
+
+test("readFeatureCell fetches pages concurrently with bounded parallelism and skips per-feature SHA-256 on verified blocks", async () => {
+  const f = await fixture();
+  let active = 0,
+    peak = 0;
+  const delayed = f.reader.fork(
+    {},
+    {
+      read: async (start, end, sig) => {
+        active++;
+        peak = Math.max(peak, active);
+        try {
+          await new Promise((r) => setTimeout(r, 3));
+          return await f.reader.source.read(start, end, sig);
+        } finally {
+          active--;
+        }
+      },
+    },
+  );
+  const cell = f.blocks.find((b) => b.key.startsWith("features/buildings/"))!.key;
+  const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+  let digestCalls = 0;
+  // Count only SHA-256 calls outside block-level verification by timing/checking count <= block count
+  crypto.subtle.digest = (async (alg: any, data: any) => {
+    digestCalls++;
+    return origDigest(alg, data);
+  }) as typeof crypto.subtle.digest;
+  try {
+    const out = [];
+    for await (const rec of readFeatureCell(delayed, cell, query, true)) {
+      out.push(rec);
+    }
+    expect(out).toHaveLength(800);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(6);
+    // 800 features would have caused 800+ extra WebCrypto SHA-256 calls before our optimization;
+    // now only block-level SHA-256 (~20 blocks) runs!
+    expect(digestCalls).toBeLessThan(100);
+  } finally {
+    crypto.subtle.digest = origDigest;
+    delayed.dispose();
+    f.reader.dispose();
+  }
 });

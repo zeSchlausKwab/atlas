@@ -1,35 +1,36 @@
 import { familyCatalog } from "./families";
-import { TRANSPORT_MODES, type Manifest, type TransportMode } from "./index";
-export type RoutingCapability =
-  | {
-      storage: "cells";
-      prefix: string;
-      codec: "rcl1" | "rcl2" | "rcl3";
-      zoom: number;
-    }
-  | { storage: "graph"; block: string; codec: "rte1" };
-/** One compatibility boundary for transport cells and legacy walking archives. */
+import {
+  TRANSPORT_MODES,
+  type Manifest,
+  type RoutingCellZoom,
+  type RoutingCodec,
+  type TransportMode,
+} from "./index";
+
+export type RoutingCapability = {
+  storage: "cells";
+  prefix: string;
+  codec: RoutingCodec;
+  zoom: RoutingCellZoom;
+  zooms?: RoutingCellZoom[];
+  overlayCodec?: "mld1";
+};
+
+/** Transport routing capability boundary for cell-based (including MLD) routing profiles. */
 export function routingCapability(
   m: Manifest,
   profile: TransportMode,
 ): RoutingCapability | undefined {
   const p = m.transport?.profiles[profile];
-  if (p)
-    return { storage: "cells", prefix: p.prefix, codec: p.codec, zoom: p.zoom };
-  if (
-    profile !== "walking" ||
-    !m.capabilities.includes("walking-routing") ||
-    !m.routing
-  )
-    return;
-  if (m.routing.cells)
-    return {
-      storage: "cells",
-      prefix: "routing/cells",
-      codec: m.routing.cells.codec,
-      zoom: m.routing.cells.zoom,
-    };
-  return { storage: "graph", block: m.routing.block, codec: "rte1" };
+  if (!p) return;
+  return {
+    storage: "cells",
+    prefix: p.prefix,
+    codec: p.codec,
+    zoom: p.zoom,
+    ...(p.zooms ? { zooms: p.zooms } : {}),
+    ...(p.overlayCodec ? { overlayCodec: p.overlayCodec } : {}),
+  };
 }
 export interface Dependency {
   family: string;
@@ -54,15 +55,12 @@ export interface CapabilityDescription {
  * Coverage describes the source extract, not a promise of route completeness. */
 export function operationCatalog(m: Manifest) {
   const routeProfiles = TRANSPORT_MODES.filter((p) => routingCapability(m, p));
-  const cellProfiles = routeProfiles.filter(
-    (p) => routingCapability(m, p)?.storage === "cells",
-  );
   const routing = (profiles: TransportMode[]) =>
     profiles.map((profile) => {
       const p = routingCapability(m, profile)!;
       return {
         profile,
-        family: p.storage === "cells" ? p.prefix : p.block,
+        family: p.prefix,
         schema: p.codec.replace(/\d+$/, ""),
         versions: [Number(p.codec.at(-1))],
       };
@@ -75,9 +73,9 @@ export function operationCatalog(m: Manifest) {
       parameters: { profiles: routeProfiles },
     },
     isochrone: {
-      available: cellProfiles.length > 0,
-      dependencies: routing(cellProfiles),
-      parameters: { profiles: cellProfiles, maxBands: 4, maxSeconds: 1800 },
+      available: routeProfiles.length > 0,
+      dependencies: routing(routeProfiles),
+      parameters: { profiles: routeProfiles, maxBands: 4, maxSeconds: 1800 },
     },
     search: {
       available: has("location-search"),
@@ -118,12 +116,6 @@ export function operationCatalog(m: Manifest) {
           versions: [1, 2],
         },
         {
-          family: "routing/walking",
-          schema: "rte",
-          versions: [1],
-          optional: true,
-        },
-        {
           family: "search/{locations,streets}",
           schema: "json",
           versions: [1],
@@ -137,7 +129,7 @@ export function operationCatalog(m: Manifest) {
           optional: true,
         },
       ],
-      parameters: { profiles: m.routing ? ["walking" as const] : [] },
+      parameters: { profiles: [] },
     },
   } satisfies Record<string, CapabilityDescription>;
   return {

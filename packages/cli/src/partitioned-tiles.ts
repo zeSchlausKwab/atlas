@@ -1,21 +1,200 @@
-import { compilerWorkers } from "../../compiler/src/settings";
+import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
-import { dirname } from "node:path";
-import {
-  DISPLAY_GEOMETRY_BYTES,
-  inflateDisplaySource,
-  generalizeDisplaySource,
-} from "./display-source";
-import { parallelMap } from "../../compiler/src/process-pool";
-import { renderTileBatch } from "./tile-batch";
-import type { TileTask } from "./tile-batch-worker";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Database } from "bun:sqlite";
-import type { Feature } from "geojson";
-import { layerForClass } from "../../format/src/index";
+import { compilerWorkers } from "../../compiler/src/settings";
+import { measuredProgress } from "../../provisioning/src/compiler-progress";
+import { ensureNativeBinary } from "../../provisioning/src/native-binary";
 import type { PackageSelection } from "../../provisioning/src/selection";
 import { BlockSpool } from "./block-spool";
-import { measuredProgress } from "../../provisioning/src/compiler-progress";
-/** Reuse the existing geometry codec and simplifier, with a bounded source batch and depth-first tile walk. */
+import { nativeDiagnostics } from "./native-diagnostics";
+import type { BlockWriter } from "./stream-writer";
+
+const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
+const MAX_TILE_FRAME_BYTES = 64 * 1024 * 1024;
+
+export interface BuildingHeightStats {
+  tagged: number;
+  estimated: number;
+  missing: number;
+  maxMeters: number;
+}
+
+export interface NativeTileMetadata {
+  buildingHeights: BuildingHeightStats;
+  scanned: number;
+  cursor: number;
+  tiles: number;
+  features: number;
+}
+
+async function runNativeDisplayTiler(options: {
+  sourcePath: string;
+  selection: PackageSelection;
+  workDir: string;
+  mode: "stream" | "batches";
+  startCursor: number;
+  workers: number;
+  countBuildingHeights: boolean;
+  signal: AbortSignal;
+  progress: (message: string) => void;
+  onTile: (key: string, bytes: Uint8Array, features: number) => Promise<void> | void;
+  onBatch?: (batch: { cursor: number; scanned: number }) => Promise<void> | void;
+}): Promise<NativeTileMetadata> {
+  options.signal.throwIfAborted();
+  const binary = await ensureNativeBinary("display-tiles", {
+    signal: options.signal,
+    progress: options.progress,
+  });
+  const tmpDir = await mkdtemp(join(options.workDir, "display-tiles-"));
+  const configPath = join(tmpDir, "config.json");
+  await Bun.write(
+    configPath,
+    JSON.stringify({
+      polygon: options.selection.polygon,
+      minZoom: options.selection.minZoom,
+      maxZoom: options.selection.maxZoom,
+      layers: options.selection.layers,
+      workers: options.workers,
+      startCursor: options.startCursor,
+      mode: options.mode,
+      scratchDir: tmpDir,
+      countBuildingHeights: options.countBuildingHeights,
+    }),
+  );
+
+  const child = spawn(binary, [options.sourcePath, configPath], {
+    cwd: ROOT,
+    env: { ...process.env, TMPDIR: tmpDir },
+    detached: process.platform !== "win32",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  const kill = () => {
+    try {
+      if (child.pid && process.platform !== "win32")
+        process.kill(-child.pid, "SIGKILL");
+      else child.kill("SIGKILL");
+    } catch {}
+  };
+  options.signal.addEventListener("abort", kill, { once: true });
+  if (options.signal.aborted) kill();
+
+  const diagnostics = nativeDiagnostics(child, options.progress);
+  const { exited, stderr } = diagnostics;
+  const decoder = new TextDecoder();
+
+  try {
+    const iterator = child.stdout![Symbol.asyncIterator]();
+    let buffer: Uint8Array = new Uint8Array(0);
+    let offset = 0;
+
+    async function take(n: number, eof = false): Promise<Uint8Array | null> {
+      const out = new Uint8Array(n);
+      let at = 0;
+      while (at < n) {
+        options.signal.throwIfAborted();
+        if (offset === buffer.length) {
+          const next = await iterator.next();
+          if (next.done) {
+            if (eof && at === 0) return null;
+            const exit = await exited;
+            options.signal.throwIfAborted();
+            if (exit.code !== 0)
+              throw await diagnostics.failure("Native display tiler");
+            throw new Error("Truncated native display tile stream");
+          }
+          buffer = next.value;
+          offset = 0;
+        }
+        const len = Math.min(n - at, buffer.length - offset);
+        out.set(buffer.subarray(offset, offset + len), at);
+        offset += len;
+        at += len;
+      }
+      return out;
+    }
+
+    let metadata: NativeTileMetadata | undefined;
+    while (true) {
+      const header = await take(8, true);
+      if (!header) break;
+      const view = new DataView(header.buffer);
+      const kl = view.getUint32(0, true);
+      const len = view.getUint32(4, true);
+      if (!kl || kl > 256 || len > MAX_TILE_FRAME_BYTES)
+        throw new Error(
+          `Invalid display tile frame: key ${kl} bytes, payload ${len} bytes`,
+        );
+      const key = decoder.decode((await take(kl))!);
+      const body = (await take(len))!;
+      if (key === "batch") {
+        const batch = JSON.parse(decoder.decode(body)) as {
+          cursor: number;
+          scanned: number;
+        };
+        await options.onBatch?.(batch);
+        options.signal.throwIfAborted();
+        continue;
+      }
+      if (key === "metadata") {
+        metadata = JSON.parse(decoder.decode(body)) as NativeTileMetadata;
+        continue;
+      }
+      if (!key.startsWith("tile/") || body.length < 8)
+        throw new Error(`Invalid native display tile frame: ${key}`);
+      const features = new DataView(
+        body.buffer,
+        body.byteOffset,
+        body.byteLength,
+      ).getUint32(4, true);
+      await options.onTile(key, body, features);
+    }
+
+    const [{ code }] = await Promise.all([exited, stderr]);
+    options.signal.throwIfAborted();
+    if (code !== 0 || !metadata)
+      throw await diagnostics.failure("Native display tiler");
+    return metadata;
+  } finally {
+    options.signal.removeEventListener("abort", kill);
+    kill();
+    await stderr.catch(() => {});
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/** Stream complete TIL2 display tiles directly from the native Rust tiler into
+ * StreamWriter without BlockSpool, temp JSON, or double-gzipping. */
+export async function streamNativeDisplayTiles(options: {
+  sourcePath: string;
+  selection: PackageSelection;
+  writer: BlockWriter;
+  workDir: string;
+  signal: AbortSignal;
+  progress: (message: string) => void;
+  workers?: number;
+}): Promise<NativeTileMetadata> {
+  const workers = compilerWorkers(options.workers ?? 1);
+  return runNativeDisplayTiler({
+    sourcePath: options.sourcePath,
+    selection: options.selection,
+    workDir: options.workDir,
+    mode: "stream",
+    startCursor: 0,
+    workers,
+    countBuildingHeights: options.selection.layers.includes("buildings"),
+    signal: options.signal,
+    progress: options.progress,
+    onTile: async (key, bytes, features) => {
+      if (features > 0) await options.writer.add({ key, bytes, features });
+    },
+  });
+}
+
+/** Resumable batch-fragment tiling backed by the native Rust display tiler.
+ * Supports both disk-backed and in-memory SQLite sources with durable (cell, rowid) cursors. */
 export async function partitionTiles(
   source: Database,
   spool: BlockSpool,
@@ -23,14 +202,14 @@ export async function partitionTiles(
   signal: AbortSignal,
   progress: (message: string) => void,
   workers = 1,
-) {
-  compilerWorkers(workers);
+): Promise<NativeTileMetadata> {
+  const resolvedWorkers = compilerWorkers(workers);
   const startCursor = spool.cursor,
     stride = 2 ** 32;
   const total = source
     .query<{ n: number }, []>("SELECT count(*) AS n FROM features")
     .get()!.n;
-  let scanned = startCursor
+  const scannedStart = startCursor
     ? source
         .query<
           { n: number },
@@ -45,153 +224,67 @@ export async function partitionTiles(
   const report = measuredProgress(
     progress,
     "display-geometry",
-    `Generating display tiles (${workers} workers; source objects)`,
+    `Generating display tiles (${resolvedWorkers} workers; source objects)`,
     total,
     "objects",
-    scanned,
+    scannedStart,
   );
-  // Keep every row in the cursor/count, but do not fetch or decode unselected blobs.
-  // This preserves existing (cell,rowid) checkpoints and source-count progress.
-  const classes = Array.from({ length: 8 }, (_, cls) => cls).filter((cls) =>
-    selection.layers.includes(layerForClass(cls)),
-  );
-  const payload = classes.length
-    ? `CASE WHEN class IN (${classes.join(",")}) THEN data END`
-    : "NULL";
-  const query = `SELECT rowid,id,cell,${payload} AS data FROM features WHERE cell>? OR (cell=? AND rowid>?) ORDER BY cell,rowid`;
-  type Row = {
-    rowid: number;
-    id: string;
-    cell: number;
-    data: Uint8Array | null;
-  };
-  const decode = async (row: Row) => {
-    if (row.data === null) return;
-    const bytes = inflateDisplaySource(row.data, row.id);
-    const feature: Feature =
-      bytes.length > DISPLAY_GEOMETRY_BYTES
-        ? await generalizeDisplaySource(
-            bytes,
-            row.id,
-            selection.maxZoom,
-            dirname(spool.path),
-            signal,
-            progress,
-          )
-        : JSON.parse(new TextDecoder().decode(bytes));
-    return {
-      feature,
-      bytes:
-        bytes.length > DISPLAY_GEOMETRY_BYTES
-          ? new TextEncoder().encode(JSON.stringify(feature)).length
-          : bytes.length,
-    };
-  };
-  if (workers > 1) {
-    const work = await mkdtemp(spool.path + ".parallel-");
-    let batchIndex = 0;
-    async function* tasks(): AsyncGenerator<TileTask> {
-      let features: Feature[] = [],
-        size = 0,
-        last = startCursor,
-        saved = startCursor;
-      const cell = Math.floor(startCursor / stride),
-        rowid = startCursor % stride;
-      const rows = source.prepare<Row, [number, number, number]>(query);
-      async function save() {
-        const input = `${work}/${batchIndex}.json`,
-          output = `${work}/${batchIndex++}.sqlite`;
-        await Bun.write(input, JSON.stringify(features));
-        features = [];
-        size = 0;
-        saved = last;
-        return { input, output, selection, cursor: last, scanned };
-      }
-      try {
-        for (const row of rows.iterate(cell, cell, rowid)) {
-          signal.throwIfAborted();
-          if (row.rowid >= stride)
-            throw new Error("Source object identity limit exceeded");
-          last = row.cell * stride + row.rowid;
-          scanned++;
-          const decoded = await decode(row);
-          if (decoded) {
-            features.push(decoded.feature);
-            size += decoded.bytes;
-          }
-          if (size >= 4 * 1024 * 1024 || features.length >= 5000)
-            yield await save();
-          if (last > saved && !features.length && scanned % 5000 === 0) {
-            yield await save();
-          }
-        }
-        if (last > saved) yield await save();
-      } finally {
-        rows.finalize();
-      }
-    }
-    try {
-      for await (const { input } of parallelMap<TileTask, null>(
-        new URL("./tile-batch-worker.ts", import.meta.url),
-        tasks(),
-        workers,
-        signal,
-        undefined,
-        work,
-      )) {
-        signal.throwIfAborted();
-        spool.begin();
-        spool.appendFrom(input.output);
-        spool.checkpoint(input.cursor);
-        report(input.scanned, true);
-        await rm(input.input, { force: true });
-        await rm(input.output, { force: true });
-      }
-    } finally {
-      await rm(work, { recursive: true, force: true });
-    }
-    return;
-  }
-  let batch: Feature[] = [],
-    size = 0,
-    last = spool.cursor;
-  async function flush() {
-    if (!batch.length && last <= spool.cursor) return;
-    spool.begin();
-    renderTileBatch(batch, selection, signal, (key, bytes) =>
-      spool.add(key, bytes),
+
+  const workDir = dirname(spool.path);
+  let tempSource: string | undefined;
+  let sourcePath = source.filename;
+  if (!sourcePath || sourcePath === ":memory:") {
+    tempSource = join(
+      workDir,
+      `memory-source-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.sqlite`,
     );
-    spool.checkpoint(last);
-    batch = [];
-    size = 0;
-    report(scanned, true);
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Bun.write(tempSource, source.serialize());
+    sourcePath = tempSource;
   }
-  // The cell index already orders by (cell,rowid); keyset resume avoids sorting
-  // continent-sized geometry blobs into another temporary table.
-  const start = spool.cursor,
-    cell = Math.floor(start / stride),
-    rowid = start % stride;
-  const rows = source.prepare<Row, [number, number, number]>(query);
-  try {
-    for (const row of rows.iterate(cell, cell, rowid)) {
-      signal.throwIfAborted();
-      if (row.rowid >= stride)
-        throw new Error("Source object identity limit exceeded");
-      last = row.cell * stride + row.rowid;
-      scanned++;
-      const decoded = await decode(row);
-      if (!decoded) {
-        if (!batch.length && scanned % 5000 === 0) await flush();
-        continue;
-      }
-      batch.push(decoded.feature);
-      size += decoded.bytes;
-      if (size >= 4 * 1024 * 1024 || batch.length >= 5000) await flush();
+
+  let inTx = false;
+  const ensureTx = () => {
+    if (!inTx) {
+      spool.begin();
+      inTx = true;
     }
-    await flush();
-    report(scanned);
+  };
+  try {
+    const metadata = await runNativeDisplayTiler({
+      sourcePath,
+      selection,
+      workDir,
+      mode: "batches",
+      startCursor,
+      workers: resolvedWorkers,
+      countBuildingHeights: selection.layers.includes("buildings"),
+      signal,
+      progress,
+      onTile: (key, bytes) => {
+        ensureTx();
+        spool.add(key, bytes);
+      },
+      onBatch: (batch) => {
+        ensureTx();
+        spool.checkpoint(batch.cursor);
+        inTx = false;
+        report(batch.scanned, true);
+      },
+    });
+    if (inTx) {
+      spool.checkpoint(metadata.cursor);
+      inTx = false;
+    }
+    report(metadata.scanned);
+    return metadata;
+  } catch (error) {
+    if (inTx) {
+      try {
+        spool.db.run("ROLLBACK");
+      } catch {}
+    }
+    throw error;
   } finally {
-    rows.finalize();
+    if (tempSource) await rm(tempSource, { force: true });
   }
 }

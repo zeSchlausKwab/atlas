@@ -1,15 +1,19 @@
-//! Durable blob-boundary cursors. Data is flushed before the matching SQLite commit.
-use memmap2::MmapMut;
+//! Durable blob-boundary cursors and parallel PBF blob decoding.
+//! Data is flushed before the matching SQLite commit.
 use osmpbfreader::{osmformat::PrimitiveBlock, primitive_block_from_blob, OsmPbfReader};
+use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{File, OpenOptions},
-    io::{Seek, SeekFrom},
-    path::Path,
+    cell::Cell,
+    fs::File,
+    io::{BufReader, Read, Seek, SeekFrom},
+    rc::Rc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+
 pub type Error = Box<dyn std::error::Error>;
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
     pub identity: String,
@@ -26,14 +30,15 @@ pub struct State {
     pub ways: u64,
     pub counts: [[u64; 4]; 3],
 }
+
 impl State {
     pub fn open(db: &Connection, source: &str) -> Result<Self, Error> {
         let meta = std::fs::metadata(source)?;
         let identity = serde_json::to_string(&(
             if std::env::var("ATLAS_ROUTING_IDS").as_deref() == Ok("osm-way-segment-v1") {
-                3
+                5
             } else {
-                2
+                4
             },
             std::fs::canonicalize(source)?,
             meta.len(),
@@ -57,94 +62,133 @@ impl State {
         }
     }
     pub fn commit(&self, db: &Connection) -> Result<(), Error> {
-        db.execute(
-            "INSERT OR REPLACE INTO checkpoint VALUES(1,?)",
-            [serde_json::to_string(self)?],
-        )?;
+        db.prepare_cached("INSERT OR REPLACE INTO checkpoint VALUES(1,?)")?
+            .execute([serde_json::to_string(self)?])?;
         db.execute_batch("COMMIT; BEGIN IMMEDIATE;")?;
         Ok(())
     }
 }
-pub fn next_block(file: &mut File) -> Result<Option<PrimitiveBlock>, Error> {
-    let blob = OsmPbfReader::new(file).blobs().next().transpose()?;
-    blob.map(|b| primitive_block_from_blob(&b).map_err(Into::into))
-        .transpose()
+
+struct CountingReader<R> {
+    inner: R,
+    pos: Rc<Cell<u64>>,
 }
-pub fn seek(source: &str, offset: u64) -> Result<File, Error> {
-    let mut file = File::open(source)?;
-    file.seek(SeekFrom::Start(offset))?;
-    Ok(file)
-}
-/// A bit per source ID, file-backed rather than a multi-billion-entry hash set.
-/// References to absent nodes stay absent, matching the regional compiler.
-pub struct Needed {
-    map: MmapMut,
-    file: File,
-}
-impl Needed {
-    pub fn open(path: &Path, max_id: i64, existing: bool) -> Result<Self, Error> {
-        let size = (max_id.max(0) as u64 / 8 + 1).max(1);
-        if size > 4 * 1024u64.pow(3) {
-            return Err("Routing node membership exceeds 4 GiB budget".into());
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(!existing)
-            .truncate(false)
-            .open(path)?;
-        if existing && file.metadata()?.len() != size {
-            return Err("Routing membership checkpoint size mismatch".into());
-        }
-        file.set_len(size)?;
-        // SAFETY: exclusive compiler workspace; mapping is dropped before file removal.
-        let map = unsafe { MmapMut::map_mut(&file)? };
-        Ok(Self { map, file })
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.pos.set(self.pos.get() + n as u64);
+        Ok(n)
     }
-    pub fn insert(&mut self, id: i64) {
-        if id >= 0 {
-            if let Some(byte) = self.map.get_mut(id as usize / 8) {
-                *byte |= 1 << (id as usize % 8);
+}
+
+/// Reads compressed PBF blob frames sequentially while decompressing and decoding
+/// PrimitiveBlocks across CPU cores with rayon, yielding blocks in exact file order
+/// with exact `[start, end)` byte offsets for durable checkpoints.
+pub struct ParallelBlockReader {
+    reader: OsmPbfReader<CountingReader<BufReader<File>>>,
+    pos: Rc<Cell<u64>>,
+    stop_at: Option<u64>,
+    batch_size: usize,
+}
+
+impl ParallelBlockReader {
+    pub fn open(source: &str, offset: u64, batch_size: usize) -> Result<Self, Error> {
+        Self::open_bounded(source, offset, None, batch_size)
+    }
+
+    pub fn open_bounded(
+        source: &str,
+        offset: u64,
+        stop_at: Option<u64>,
+        batch_size: usize,
+    ) -> Result<Self, Error> {
+        let mut file = File::open(source)?;
+        file.seek(SeekFrom::Start(offset))?;
+        let pos = Rc::new(Cell::new(offset));
+        let counting = CountingReader {
+            inner: BufReader::with_capacity(256 * 1024, file),
+            pos: Rc::clone(&pos),
+        };
+        Ok(Self {
+            reader: OsmPbfReader::new(counting),
+            pos,
+            stop_at,
+            batch_size: batch_size.max(1),
+        })
+    }
+
+    pub fn default_batch_size(max_limit: usize) -> usize {
+        (rayon::current_num_threads() * 4)
+            .clamp(8, 64)
+            .min(max_limit.max(1))
+    }
+
+    pub fn next_batch(&mut self) -> Result<Vec<(u64, u64, PrimitiveBlock)>, Error> {
+        let mut raw = Vec::with_capacity(self.batch_size);
+        while raw.len() < self.batch_size {
+            let start = self.pos.get();
+            if self.stop_at.is_some_and(|end| start >= end) {
+                break;
             }
+            let Some(blob) = self.reader.blobs().next().transpose()? else {
+                break;
+            };
+            let end = self.pos.get();
+            raw.push((start, end, blob));
         }
-    }
-    pub fn contains(&self, id: i64) -> bool {
-        id >= 0
-            && self
-                .map
-                .get(id as usize / 8)
-                .is_some_and(|byte| byte & (1 << (id as usize % 8)) != 0)
-    }
-    pub fn flush(&self) -> Result<(), Error> {
-        self.map.flush()?;
-        self.file.sync_all()?;
-        Ok(())
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        if raw.len() == 1 {
+            let (start, end, blob) = raw.pop().unwrap();
+            let block = primitive_block_from_blob(&blob)?;
+            return Ok(vec![(start, end, block)]);
+        }
+        raw.into_par_iter()
+            .map(|(start, end, blob)| {
+                primitive_block_from_blob(&blob)
+                    .map(|block| (start, end, block))
+                    .map_err(|e| e.to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| -> Error { e.into() })
     }
 }
+
 pub struct Progress {
     start: Instant,
     saved: Instant,
     blocks: usize,
     initial: u64,
+    limit: usize,
 }
+
 impl Progress {
     pub fn new(initial: u64) -> Self {
-        Self {
-            start: Instant::now(),
-            saved: Instant::now(),
-            blocks: 0,
-            initial,
-        }
-    }
-    pub fn due(&mut self) -> bool {
-        self.blocks += 1;
         let limit = std::env::var("ATLAS_GRAPH_CHECKPOINT_BLOBS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(128)
             .max(1);
-        self.blocks >= limit || self.saved.elapsed().as_secs() >= 5
+        Self {
+            start: Instant::now(),
+            saved: Instant::now(),
+            blocks: 0,
+            initial,
+            limit,
+        }
     }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn due(&mut self) -> bool {
+        self.blocks += 1;
+        self.blocks >= self.limit || self.saved.elapsed().as_secs() >= 5
+    }
+
     pub fn report(
         &mut self,
         stage: &str,
@@ -165,7 +209,19 @@ impl Progress {
         };
         eprintln!(
             "ATLAS_PROGRESS {}",
-            serde_json::json!({"stage":stage,"message":message,"completed":completed,"total":total,"unit":unit,"stageIndex":stage_index,"stageCount":8,"elapsedSeconds":elapsed,"etaSeconds":eta,"rate":rate,"checkpointAt":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()})
+            serde_json::json!({
+                "stage": stage,
+                "message": message,
+                "completed": completed,
+                "total": total,
+                "unit": unit,
+                "stageIndex": stage_index,
+                "stageCount": 4,
+                "elapsedSeconds": elapsed,
+                "etaSeconds": eta,
+                "rate": rate,
+                "checkpointAt": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+            })
         );
     }
 }

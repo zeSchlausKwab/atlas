@@ -2,16 +2,67 @@ import type { Plugin } from "../../operations/src/registry";
 import { objectSchema } from "../../operations/src/registry";
 import { AtlasWorkspace } from "./index";
 import { FAMILIES } from "./catalog";
+
 const ref = { type: "string", minLength: 1, maxLength: 100 };
 const number = { type: "number" };
+const primitive = { type: ["string", "number", "boolean"], maxLength: 1000 };
+const filterLeafSchema = objectSchema(
+  {
+    field: { type: "string", maxLength: 270 },
+    op: {
+      enum: [
+        "eq",
+        "ne",
+        "exists",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+        "contains",
+        "in",
+        "regex",
+      ],
+    },
+    value: {
+      oneOf: [
+        primitive,
+        { type: "array", items: primitive, maxItems: 500 },
+      ],
+    },
+    flags: { type: "string", maxLength: 8 },
+  },
+  ["field", "op"],
+);
+const filterNodeSchema: Record<string, unknown> = {
+  oneOf: [
+    filterLeafSchema,
+    objectSchema(
+      {
+        op: { enum: ["and", "or"] },
+        filters: { type: "array", minItems: 1 },
+      },
+      ["op", "filters"],
+    ),
+    objectSchema(
+      {
+        op: { const: "not" },
+        filter: { type: "object" },
+      },
+      ["op", "filter"],
+    ),
+  ],
+};
 const whereSchema = {
   type: "array",
-  items: objectSchema({
-    field: { type: "string", maxLength: 270 },
-    op: { enum: ["eq", "exists", "gte", "lte", "contains"] },
-    value: { type: ["string", "number", "boolean"], maxLength: 1000 },
-  }),
+  items: filterNodeSchema,
 };
+const sortItemSchema = objectSchema(
+  {
+    field: { type: "string", maxLength: 270 },
+    direction: { enum: ["asc", "desc"] },
+  },
+  ["field"],
+);
 const coverage = objectSchema({
   status: { enum: ["complete", "partial"] },
   selection: whereSchema,
@@ -90,7 +141,7 @@ const definitions = [
   [
     "workspace_query",
     "Query cached data",
-    "Filter a prepared workspace without network reads. Supports exact OSM IDs, text, and typed fields including family, tags.*, address.*, heightMeters and geometryType. geometryType is Point for locations, the retained shape type when geometry was prepared, otherwise unknown. Missing values are unknown; exists:false selects them. Optional from refines a previous result. Returns a bounded preview and reusable result reference.",
+    "Filter, sort, and slice a prepared workspace without network reads. Supports exact OSM IDs, text, boolean filter AST (OR, NOT, AND, eq, ne, in, gt, gte, lt, lte with numeric OSM tag coercion, contains, regex, exists), sort (ORDER BY), and limit/offset top-K. Optional from refines a previous result. Returns a bounded preview and reusable result reference.",
     objectSchema(
       {
         workspace: ref,
@@ -100,12 +151,16 @@ const definitions = [
         where: {
           type: "array",
           maxItems: 20,
-          items: objectSchema({
-            field: { type: "string", maxLength: 270 },
-            op: { enum: ["eq", "exists", "gte", "lte", "contains"] },
-            value: { type: ["string", "number", "boolean"], maxLength: 1000 },
-          }),
+          items: filterNodeSchema,
         },
+        sort: {
+          oneOf: [
+            sortItemSchema,
+            { type: "array", items: sortItemSchema, minItems: 1, maxItems: 8 },
+          ],
+        },
+        limit: { type: "integer", minimum: 1 },
+        offset: { type: "integer", minimum: 0 },
       },
       ["workspace"],
     ),
@@ -113,6 +168,7 @@ const definitions = [
       result: ref,
       workspace: ref,
       count: number,
+      totalMatched: number,
       ...provenance,
       computeMs: number,
       sourceBytes: { const: 0 },
@@ -153,6 +209,7 @@ const definitions = [
     objectSchema({ released: { type: "boolean" } }),
   ],
 ] as const;
+
 /** HTTP, MCP/ContextVM and the local engine all use these same contracts. */
 export function workspaceTools(w: AtlasWorkspace): Plugin[] {
   return definitions.map(
@@ -206,7 +263,7 @@ export function workspaceTools(w: AtlasWorkspace): Plugin[] {
   );
 }
 
-/** Browser-owned sessions have no implicit workload budgets. Host endpoints retain their policy. */
+/** Browser-owned sessions enforce safe memory caps internally while exposing uncluttered schemas. */
 function interactiveSchema(input: unknown): any {
   const schema = structuredClone(input) as any;
   const props = schema.properties;

@@ -6,10 +6,13 @@ import {
   type Location,
   type Street,
 } from "../packages/geocoding/src/index";
+import { selectedSearch } from "../packages/geocoding/src/selection";
 import { StreamWriter } from "../packages/cli/src/stream-writer";
 import { AtlasReader, FileSource } from "../packages/format/src/reader";
 import { encodePackage } from "../packages/format/src/writer";
-import type { Manifest } from "../packages/format/src/index";
+import type { Block, Manifest } from "../packages/format/src/index";
+import type { BlockStore, SavedIndex } from "../packages/format/src/store";
+
 const m: Omit<Manifest, "snapshot"> = {
   format: "atlas",
   version: 1,
@@ -25,7 +28,32 @@ const m: Omit<Manifest, "snapshot"> = {
   limitations: [],
 };
 const encode = (v: unknown) => new TextEncoder().encode(JSON.stringify(v));
-test("paged search preserves ranking, aliases, substrings, context and nearest streets with selective reads", async () => {
+
+class MemoryBlockStore implements BlockStore {
+  available = true;
+  private indexes = new Map<string, SavedIndex>();
+  private blocks = new Map<string, Uint8Array>();
+  async getIndex(id: string) {
+    return this.indexes.get(id);
+  }
+  async putIndex(id: string, value: SavedIndex) {
+    this.indexes.set(id, value);
+  }
+  async get(snapshot: string, block: Block) {
+    return this.blocks.get(`${snapshot}:${block.key}`);
+  }
+  async put(snapshot: string, block: Block, bytes: Uint8Array) {
+    this.blocks.set(`${snapshot}:${block.key}`, bytes);
+  }
+  async keys(snapshot: string) {
+    const prefix = `${snapshot}:`;
+    return [...this.blocks.keys()]
+      .filter((k) => k.startsWith(prefix))
+      .map((k) => k.slice(prefix.length));
+  }
+}
+
+test("paged search preserves ranking, aliases, substrings, context, fuzzy typos, house ranges, and nearest streets with selective reads", async () => {
   const dir = await mkdtemp("/tmp/atlas-search-");
   const builder = new PagedSearchBuilder(dir + "/search.sqlite");
   const writer = await new StreamWriter(
@@ -61,7 +89,21 @@ test("paged search preserves ranking, aliases, substrings, context and nearest s
         aliases: ["Vienna"],
         kind: "place",
         category: "city",
+        tags: { population: "1980000" },
         coordinates: [16.03, 48],
+      },
+      {
+        id: "node/5002",
+        name: "Ringstrasse 12-16",
+        aliases: [],
+        kind: "address",
+        category: "address",
+        address: {
+          houseNumber: "12-16",
+          street: "Ringstrasse",
+          source: "osm-explicit",
+        },
+        coordinates: [16.025, 48],
       },
     );
     const streets: Street[] = [
@@ -124,6 +166,7 @@ test("paged search preserves ranking, aliases, substrings, context and nearest s
       "vienna",
       "museum 12",
       "m 123",
+      "ringstrasse 14",
       "xxxxx",
     ]) {
       const a = await paged.search(q),
@@ -131,6 +174,16 @@ test("paged search preserves ranking, aliases, substrings, context and nearest s
       expect(a.matches).toEqual(b.matches);
       expect(a.total).toBe(b.total);
     }
+    // Paged fuzzy typo fallback matches "Vienna" from "Viena"
+    const fuzzyRes = await paged.search("Viena");
+    expect(fuzzyRes.fuzzy).toBe(true);
+    expect(fuzzyRes.matches[0]?.name).toBe("Wien");
+
+    // Paged house-number range matches intermediate number 14
+    expect((await paged.search("Ringstrasse 14")).matches[0]?.id).toBe(
+      "node/5002",
+    );
+
     const filteredPaged = await paged.search("museum", 1, {
       tag: { key: "leisure", value: "park" },
     });
@@ -145,9 +198,9 @@ test("paged search preserves ranking, aliases, substrings, context and nearest s
       false,
     );
     reads.length = 0;
-    expect((await paged.reverse([16.005, 48.0001])).match).toEqual(
-      (await legacy.reverse([16.005, 48.0001])).match,
-    );
+    const revPaged = await paged.reverse([16.005, 48.0001]);
+    const revLegacy = await legacy.reverse([16.005, 48.0001]);
+    expect(revPaged.match).toEqual(revLegacy.match);
     expect(
       reads.filter((k) => k.startsWith("search/streets-data")).length,
     ).toBeLessThan(3);
@@ -161,6 +214,29 @@ test("paged search preserves ranking, aliases, substrings, context and nearest s
     expect((await paged.search("strasse wien")).matches).toEqual(
       (await legacy.search("strasse wien")).matches,
     );
+
+    // Offline paged search succeeds via persistent BlockStore even with empty in-memory cache
+    const store = new MemoryBlockStore();
+    const warmReader = await new AtlasReader(
+      new FileSource(Bun.file(dir + "/map.atlas")),
+      undefined,
+      { store, sourceId: "paged-offline" },
+    ).open();
+    await new AtlasGeocoder(warmReader).search("strasse wien");
+    warmReader.dispose();
+    const coldOffline = await new AtlasReader(
+      new FileSource(Bun.file(dir + "/map.atlas")),
+      undefined,
+      { store, sourceId: "paged-offline" },
+    ).open();
+    coldOffline.offline = true;
+    expect(coldOffline.cache.size).toBe(0);
+    expect(
+      (await new AtlasGeocoder(coldOffline).search("strasse wien")).matches[0]
+        ?.name,
+    ).toBe("Äußere Straße");
+    coldOffline.dispose();
+
     reader.dispose();
     ref.dispose();
   } finally {
@@ -170,10 +246,14 @@ test("paged search preserves ranking, aliases, substrings, context and nearest s
   }
 }, 30000);
 
-test("broad name/context postings intersect without loading all candidates", async () => {
-  const { termKey, termBucket, ordinalKey, POSTINGS_PER_PAGE } = await import(
-    "../packages/geocoding/src/paging"
-  );
+test("PST3 posting skip headers let cursor.seek() skip intermediate pages without fetching them", async () => {
+  const {
+    encodePostingPage,
+    termKey,
+    termBucket,
+    ordinalKey,
+    POSTINGS_PER_PAGE,
+  } = await import("../packages/geocoding/src/paging");
   const blocks: { key: string; bytes: Uint8Array }[] = [],
     groups = new Map<number, any[]>();
   let page = 0;
@@ -183,28 +263,29 @@ test("broad name/context postings intersect without loading all candidates", asy
   ] as [string[], number][]) {
     const begin = page,
       count = 50001;
-    for (let i = 0; i < count; i += POSTINGS_PER_PAGE)
+    const maxIds: number[] = [];
+    for (let i = 0; i < count; i += POSTINGS_PER_PAGE) {
+      const ids = Array.from(
+        { length: Math.min(POSTINGS_PER_PAGE, count - i) },
+        (_, j) => start + i + j,
+      );
       blocks.push({
         key: ordinalKey("postings", page++),
-        bytes: encode({
-          schema: "postings-v1",
-          ids: Array.from(
-            { length: Math.min(POSTINGS_PER_PAGE, count - i) },
-            (_, j) => start + i + j,
-          ),
-        }),
+        bytes: encodePostingPage(ids),
       });
+      maxIds.push(ids[ids.length - 1]!);
+    }
     for (const term of terms) {
       const bucket = termBucket(term),
         values = groups.get(bucket) ?? [];
-      values.push({ term, count, start: begin, pages: page - begin });
+      values.push({ term, count, start: begin, pages: page - begin, maxIds });
       groups.set(bucket, values);
     }
   }
   for (const [bucket, terms] of groups)
     blocks.push({
       key: termKey(bucket),
-      bytes: encode({ schema: "terms-v1", terms }),
+      bytes: encode({ schema: "terms-v3", terms }),
     });
   const recordPage = Math.floor(49999 / 256),
     records: Location[] = Array.from({ length: 256 }, (_, i) => ({
@@ -226,52 +307,61 @@ test("broad name/context postings intersect without loading all candidates", asy
       key: "search/locations",
       bytes: encode({
         schema: "locations-paged-v1",
+        format: "v3",
         records: 100001,
         pages: Math.ceil(100001 / 256),
       }),
     },
   );
+  const fetchedPostings = new Set<string>();
   const reader = await new AtlasReader(
     new FileSource(
       new Blob([
         await encodePackage(
           { ...m, capabilities: ["location-search"] },
           blocks,
-          { paged: true },
         ),
       ]),
     ),
+    (e) => {
+      if (!e.cached && e.key.startsWith("search/postings/"))
+        fetchedPostings.add(e.key);
+    },
   ).open();
   const geocoder = new AtlasGeocoder(reader);
   expect((await geocoder.search("alpha omega")).total).toBe(2);
+  // Out of 26 posting pages (13 for alpha + 13 for omega), skip headers avoid pages 1..11 of alpha!
+  expect(fetchedPostings.size).toBeLessThanOrEqual(4);
   await expect(geocoder.search("alpha")).rejects.toThrow("too broad");
   reader.dispose();
 });
 
 test("single-word search intersects grams even below the candidate-count ceiling", async () => {
-  const { termKey, termBucket, ordinalKey } = await import(
+  const { encodePostingPage, termKey, termBucket, ordinalKey } = await import(
     "../packages/geocoding/src/paging"
   );
   const blocks: { key: string; bytes: Uint8Array }[] = [];
   // Each individual gram has false positives on different record pages. Only
   // record zero contains the complete name. Unrelated pages need not be read.
   for (const [i, term] of ["n:lon", "n:ond", "n:ndo", "n:don"].entries()) {
+    const ids = [0, (i + 1) * 256];
     blocks.push({
       key: termKey(termBucket(term)),
       bytes: encode({
-        schema: "terms-v1",
-        terms: [{ term, count: 2, start: i, pages: 1 }],
+        schema: "terms-v3",
+        terms: [{ term, count: 2, start: i, pages: 1, maxIds: [ids[1]!] }],
       }),
     });
     blocks.push({
       key: ordinalKey("postings", i),
-      bytes: encode({ schema: "postings-v1", ids: [0, (i + 1) * 256] }),
+      bytes: encodePostingPage(ids),
     });
   }
   blocks.push({
     key: "search/locations",
     bytes: encode({
       schema: "locations-paged-v1",
+      format: "v3",
       names: true,
       records: 1280,
       pages: 5,
@@ -294,11 +384,7 @@ test("single-word search intersects grams even below the candidate-count ceiling
   const reader = await new AtlasReader(
     new FileSource(
       new Blob([
-        await encodePackage(
-          { ...m, capabilities: ["location-search"] },
-          blocks,
-          { paged: true },
-        ),
+        await encodePackage({ ...m, capabilities: ["location-search"] }, blocks),
       ]),
     ),
   ).open();
@@ -310,3 +396,58 @@ test("single-word search intersects grams even below the candidate-count ceiling
     reader.dispose();
   }
 });
+
+test("selectedSearch handles dense paged search cells via readSearchCell", async () => {
+  const dir = await mkdtemp("/tmp/atlas-selected-search-");
+  const builder = new PagedSearchBuilder(dir + "/search.sqlite");
+  const writer = await new StreamWriter(
+    dir + "/map.atlas",
+    32 * 1024 ** 2,
+  ).open();
+  try {
+    for (let i = 0; i < 300; i++) {
+      builder.addLocation({
+        id: `node/${i + 1}`,
+        name: `Dense ${i + 1}`,
+        aliases: [],
+        kind: "address",
+        category: "address",
+        coordinates: [16.38, 48.208],
+        tags: { note: "x".repeat(2500) },
+      });
+      builder.addStreet({
+        id: `way/${i + 1}`,
+        name: `Dense Street ${i + 1}`,
+        aliases: [],
+        category: "residential",
+        coordinates: [
+          [16.379, 48.208 + i * 0.000001],
+          [16.381, 48.208 + i * 0.000001],
+        ],
+      });
+    }
+    await builder.finish(writer);
+    await writer.finish(m);
+    const reader = await new AtlasReader(
+      new FileSource(Bun.file(dir + "/map.atlas")),
+    ).open();
+    try {
+      const poly: [number, number][] = [
+        [16.375, 48.205],
+        [16.385, 48.205],
+        [16.385, 48.212],
+        [16.375, 48.212],
+      ];
+      const locs = await selectedSearch(reader, poly, "locations");
+      expect(locs.records).toHaveLength(300);
+      const strs = await selectedSearch(reader, poly, "streets");
+      expect(strs.streets).toHaveLength(300);
+    } finally {
+      reader.dispose();
+    }
+  } finally {
+    await builder.dispose();
+    await writer.abort();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 20000);

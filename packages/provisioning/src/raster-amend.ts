@@ -1,6 +1,6 @@
 import { link, open, rm } from "node:fs/promises";
 import { AtlasReader, FileSource } from "../../format/src/reader";
-import { sha256, type Manifest, type Block } from "../../format/src/index";
+import { HEADER_SIZE, sha256, type Manifest, type Block } from "../../format/src/index";
 import { familyCatalog } from "../../format/src/families";
 import { validateRasters, type RasterLayer } from "../../format/src/raster";
 import { StreamWriter } from "../../cli/src/stream-writer";
@@ -266,7 +266,7 @@ export async function amendRasters(
     for await (const item of copies()) {
       signal.throwIfAborted();
       const { block, reader } = item,
-        start = reader.index.header.payloadOffset + block.offset,
+        start = HEADER_SIZE + block.offset,
         bytes = await reader.source.read(start, start + block.length, signal);
       if (bytes.length !== block.length || (await sha256(bytes)) !== block.hash)
         throw new Error(`Checksum mismatch: ${block.key}`);

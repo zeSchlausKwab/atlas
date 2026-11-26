@@ -1,24 +1,24 @@
-import { Database } from "bun:sqlite";
+import { Database, type Statement } from "bun:sqlite";
 import { open, rename, rm, type FileHandle } from "node:fs/promises";
 import {
   describeBlock,
-  encodePrefix,
+  encodeFooter,
   type InputBlock,
 } from "../../format/src/writer";
 import {
-  MAX_METADATA,
   HEADER_SIZE,
   INDEX_PAGE_SIZE,
-  spatialAddress,
   pageKey,
+  spatialAddress,
   type Block,
   type IndexPage,
   type Manifest,
 } from "../../format/src/index";
+
 export interface BlockWriter {
   add(input: InputBlock): Promise<void>;
 }
-const RESERVE = MAX_METADATA + HEADER_SIZE;
+
 async function writeAll(file: FileHandle, bytes: Uint8Array, at: number) {
   for (let n = 0; n < bytes.length; ) {
     const written = (await file.write(bytes, n, bytes.length - n, at + n))
@@ -27,9 +27,13 @@ async function writeAll(file: FileHandle, bytes: Uint8Array, at: number) {
     n += written;
   }
 }
-/** The payload and directory are disk-backed. Only one bounded directory leaf is assembled at a time. */
+
+/** Single-pass v3 streaming writer: payload starts at offset 32 (HEADER_SIZE),
+ * followed by gzipped directory pages and gzipped root index footer, finishing
+ * with a single 32-byte header write at offset 0 (zero 64 MiB reserve, zero rewrite). */
 export class StreamWriter implements BlockWriter {
   private db!: Database;
+  private insertBlock!: Statement;
   private file!: FileHandle;
   private length = 0;
   private count = 0;
@@ -40,7 +44,7 @@ export class StreamWriter implements BlockWriter {
     await writeAll(
       this.file,
       this.pending.subarray(0, this.pendingLength),
-      RESERVE + this.length - this.pendingLength,
+      HEADER_SIZE + this.length - this.pendingLength,
     );
     this.pendingLength = 0;
   }
@@ -48,7 +52,7 @@ export class StreamWriter implements BlockWriter {
     if (this.pendingLength + bytes.length > this.pending.length)
       await this.flush();
     if (bytes.length >= this.pending.length)
-      await writeAll(this.file, bytes, RESERVE + this.length);
+      await writeAll(this.file, bytes, HEADER_SIZE + this.length);
     else {
       this.pending.set(bytes, this.pendingLength);
       this.pendingLength += bytes.length;
@@ -89,6 +93,7 @@ export class StreamWriter implements BlockWriter {
       .run(`PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA temp_store=FILE; PRAGMA cache_size=-16384;
       CREATE TABLE blocks(key TEXT PRIMARY KEY, page TEXT NOT NULL, metadata TEXT NOT NULL) WITHOUT ROWID;
       CREATE INDEX by_page ON blocks(page,key); BEGIN;`);
+    this.insertBlock = this.db.query("INSERT INTO blocks VALUES(?,?,?)");
     this.file = await open(this.output + ".payload.part", "w+");
     return this;
   }
@@ -112,7 +117,7 @@ export class StreamWriter implements BlockWriter {
             rawLength: input.bytes.length,
           }
         : input;
-    if (this.length + stored.bytes.length > this.maxBytes)
+    if (HEADER_SIZE + this.length + stored.bytes.length > this.maxBytes)
       throw new Error("Package exceeds output budget");
     const a = spatialAddress(input.key);
     const b = await describeBlock(
@@ -131,9 +136,7 @@ export class StreamWriter implements BlockWriter {
           Math.floor(a.y / INDEX_PAGE_SIZE),
         )
       : "";
-    this.db
-      .query("INSERT INTO blocks VALUES(?,?,?)")
-      .run(b.key, page, JSON.stringify(b));
+    this.insertBlock.run(b.key, page, JSON.stringify(b));
     await this.append(stored.bytes);
     if (++this.count % 10000 === 0) this.db.run("COMMIT; BEGIN;");
   }
@@ -171,21 +174,20 @@ export class StreamWriter implements BlockWriter {
           .get()!.n
       : 0;
     progress?.("directory", 0, pageTotal);
+    const pageQuery = this.db.query<{ metadata: string }, [string]>(
+      "SELECT metadata FROM blocks WHERE page=? ORDER BY key",
+    );
+    const encoder = new TextEncoder();
     for (const { page } of groups.iterate()) {
       const blocks: Block[] = [];
-      for (const row of this.db
-        .query<
-          { metadata: string },
-          [string]
-        >("SELECT metadata FROM blocks WHERE page=? ORDER BY key")
-        .iterate(page)) {
+      for (const row of pageQuery.iterate(page)) {
         blocks.push(JSON.parse(row.metadata));
         if (blocks.length > INDEX_PAGE_SIZE ** 2)
           throw new Error("Directory leaf exceeds its grid");
       }
       blocks.sort((a, b) => a.offset - b.offset);
       const a = spatialAddress(blocks[0]!.key)!;
-      const raw = new TextEncoder().encode(JSON.stringify(blocks));
+      const raw = encoder.encode(JSON.stringify(blocks));
       const bytes = Bun.gzipSync(raw);
       pages.push({
         ...(await describeBlock(
@@ -200,48 +202,30 @@ export class StreamWriter implements BlockWriter {
       });
       await this.append(bytes);
       progress?.("directory", pages.length, pageTotal);
-      // Current format root has a 64 MiB encoded cap. Fail before unbounded descriptor growth.
-      if (pages.length > 180000 || this.length > this.maxBytes)
+      if (pages.length > 180000 || HEADER_SIZE + this.length > this.maxBytes)
         throw new Error("Archive directory/output budget exceeded");
     }
     root.sort((a, b) => a.offset - b.offset);
-    const prefix = await encodePrefix(manifest, root, this.length, pages);
-    const size = prefix.length + this.length;
-    if (size > this.maxBytes) throw new Error("Package exceeds output budget");
+    const { header, index, fileLength } = await encodeFooter(
+      manifest,
+      root,
+      pages,
+      this.length,
+    );
+    if (fileLength > this.maxBytes)
+      throw new Error("Package exceeds output budget");
+    await beforeCopy?.(fileLength);
+    await this.append(index);
     await this.flush();
-    await beforeCopy?.(size);
-    if (prefix.length > RESERVE)
-      throw new Error("Archive metadata exceeds reserved prefix");
-    // Move the payload left in bounded forward chunks. The destination is always
-    // behind the next unread source byte, so overlapping ranges cannot corrupt it.
-    // This needs no second full archive's worth of free disk space.
-    progress?.("payload", 0, this.length);
-    const chunk = new Uint8Array(4 * 1024 * 1024);
-    for (let offset = 0; offset < this.length; ) {
-      const length = Math.min(chunk.length, this.length - offset);
-      const { bytesRead } = await this.file.read(
-        chunk,
-        0,
-        length,
-        RESERVE + offset,
-      );
-      if (!bytesRead) throw new Error("Archive payload is truncated");
-      await writeAll(
-        this.file,
-        chunk.subarray(0, bytesRead),
-        prefix.length + offset,
-      );
-      offset += bytesRead;
-      progress?.("payload", offset, this.length);
-    }
-    await writeAll(this.file, prefix, 0);
-    await this.file.truncate(size);
+    await writeAll(this.file, header, 0);
+    await this.file.truncate(fileLength);
     await this.file.sync();
     await this.file.close();
+    progress?.("payload", fileLength, fileLength);
     await rename(this.output + ".payload.part", this.output);
     this.db.close();
     await rm(this.directoryPath);
-    return size;
+    return fileLength;
   }
   async abort() {
     await this.file?.close().catch(() => {});

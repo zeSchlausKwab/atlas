@@ -1,11 +1,56 @@
 use crate::transport;
-use atlas_routing::{distance, Graph, Node, Segment, Turn};
+use atlas_routing::{
+    cells::{cell, extract_cell_v4, Cell},
+    distance,
+    hash::FastMap,
+    mld::build_mld_overlay,
+    Graph, Node, Segment, Turn, WayMeta,
+};
 use osmpbfreader::{OsmId, OsmObj, OsmPbfReader, Tags};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
 };
+
+/// Partition a transport graph into z14 `RCL4` cells and z11/z8 `MLD1` overlay blocks
+/// keyed as `routing/{mode_name}/cells/{z}/{x}/{y}`.
+pub fn build_rcl4_and_mld_blocks(
+    graph: &Graph,
+    mode_name: &str,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let profile = graph
+        .profile
+        .ok_or_else(|| "RCL4/MLD overlay requires a profiled transport graph".to_string())?;
+    let mut by_cell: BTreeMap<(u32, u32), Vec<u32>> = BTreeMap::new();
+    for (idx, seg) in graph.segments.iter().enumerate() {
+        let a = cell(graph.nodes[seg.a as usize].position);
+        let b = cell(graph.nodes[seg.b as usize].position);
+        let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
+        let (y0, y1) = (a.1.min(b.1), a.1.max(b.1));
+        if (x1 - x0 + 1) as u64 * (y1 - y0 + 1) as u64 > 4096 {
+            return Err("Routing segment spans too many cells".into());
+        }
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                by_cell.entry((x, y)).or_default().push(idx as u32);
+            }
+        }
+    }
+    let mut base_cells: Vec<Cell> = Vec::with_capacity(by_cell.len());
+    let mut blocks: Vec<(String, Vec<u8>)> = Vec::with_capacity(by_cell.len());
+    for (addr, ids) in by_cell {
+        let c = extract_cell_v4(graph, addr, ids)?;
+        blocks.push((
+            format!("routing/{mode_name}/cells/14/{}/{}", addr.0, addr.1),
+            c.encode(),
+        ));
+        base_cells.push(c);
+    }
+    let overlay = build_mld_overlay(&base_cells, profile)?;
+    blocks.extend(overlay.blocks(mode_name));
+    Ok(blocks)
+}
 fn tag<'a>(t: &'a Tags, k: &str) -> &'a str {
     t.get(k).map(|v| v.as_str()).unwrap_or("")
 }
@@ -83,6 +128,77 @@ mod tests {
         assert_eq!(restriction(&tags, 2), Some("unsupported-conditional"));
         assert_eq!(restriction(&tags, 1), Some("unsupported-conditional"));
         assert_eq!(restriction(&tags, 0), None);
+    }
+    #[test]
+    fn builds_rcl4_and_mld1_overlay_blocks_from_graph() {
+        use atlas_routing::{mld::MldCell, RoadClass};
+        // Span > 1.5 degrees so chain crosses multiple z11 and z8 macro-cells.
+        let mut nodes = Vec::new();
+        let mut segments = Vec::new();
+        let mut costs = Vec::new();
+        for i in 0..32 {
+            nodes.push(Node {
+                id: (i + 1) as i64,
+                position: [15.0 + i as f64 * 0.06, 48.0],
+            });
+            if i > 0 {
+                let d = distance(nodes[i - 1].position, nodes[i].position);
+                let t = d / (50.0 / 3.6);
+                segments.push(Segment {
+                    a: (i - 1) as u32,
+                    b: i as u32,
+                    way: (100 + i) as i64,
+                    directions: 3,
+                });
+                costs.push([t, t]);
+            }
+        }
+        let mut graph = Graph::new(nodes, segments)
+            .unwrap()
+            .with_costs(2, costs, vec![])
+            .unwrap();
+        graph.way_meta.insert(
+            101,
+            WayMeta {
+                name: Some("Ringstrasse".into()),
+                road_class: RoadClass::Primary,
+                roundabout: false,
+            },
+        );
+        let blocks = build_rcl4_and_mld_blocks(&graph, "driving").unwrap();
+        let rcl4: Vec<_> = blocks
+            .iter()
+            .filter(|(k, _)| k.starts_with("routing/driving/cells/14/"))
+            .collect();
+        let mld11: Vec<_> = blocks
+            .iter()
+            .filter(|(k, _)| k.starts_with("routing/driving/cells/11/"))
+            .collect();
+        let mld8: Vec<_> = blocks
+            .iter()
+            .filter(|(k, _)| k.starts_with("routing/driving/cells/8/"))
+            .collect();
+        assert!(!rcl4.is_empty());
+        assert!(!mld11.is_empty());
+        assert!(!mld8.is_empty());
+        for (_, bytes) in &rcl4 {
+            assert_eq!(&bytes[0..4], b"RCL4");
+            let decoded = Cell::decode(bytes).unwrap();
+            assert_eq!(decoded.version, 4);
+        }
+        assert!(rcl4.iter().any(|(_, bytes)| {
+            Cell::decode(bytes)
+                .unwrap()
+                .way_meta
+                .get(&101)
+                .and_then(|m| m.name.as_deref())
+                == Some("Ringstrasse")
+        }));
+        for (_, bytes) in mld11.iter().chain(mld8.iter()) {
+            assert_eq!(&bytes[0..4], b"MLD1");
+            let decoded = MldCell::decode(bytes).unwrap();
+            assert_eq!(decoded.profile, 2);
+        }
     }
 }
 pub fn import(source: &str, output: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -185,6 +301,7 @@ pub fn import(source: &str, output: &str) -> Result<(), Box<dyn std::error::Erro
         let mut used = BTreeMap::new();
         let mut segments = Vec::new();
         let mut times = Vec::new();
+        let mut way_meta: FastMap<i64, WayMeta> = FastMap::default();
         let mut skipped = 0;
         for object in reader.iter() {
             if let OsmObj::Way(w) = object? {
@@ -197,17 +314,28 @@ pub fn import(source: &str, output: &str) -> Result<(), Box<dyn std::error::Erro
                     continue;
                 }
                 let speed = transport::speeds(&w.tags, mode);
+                let mut added_way = false;
                 for pair in w.nodes.windows(2) {
                     let (a, b) = (pair[0], pair[1]);
                     let (na, nb) = (nodes.get(&a).unwrap(), nodes.get(&b).unwrap());
                     if a == b || na.1[mode] || nb.1[mode] {
                         continue;
                     }
+                    added_way = true;
                     used.insert(a.0, na.0);
                     used.insert(b.0, nb.0);
                     let meters = distance(na.0, nb.0);
                     segments.push((a.0, b.0, w.id.0, directions));
                     times.push([meters / speed[0], meters / speed[1]]);
+                }
+                if added_way {
+                    let meta = transport::way_meta(&w.tags);
+                    if meta.name.is_some()
+                        || meta.road_class != atlas_routing::RoadClass::Unknown
+                        || meta.roundabout
+                    {
+                        way_meta.insert(w.id.0, meta);
+                    }
                 }
             }
         }
@@ -219,7 +347,7 @@ pub fn import(source: &str, output: &str) -> Result<(), Box<dyn std::error::Erro
             .enumerate()
             .map(|(i, id)| (*id, i as u32))
             .collect();
-        let graph = Graph::new(
+        let mut graph = Graph::new(
             used.into_iter()
                 .map(|(id, position)| Node { id, position })
                 .collect(),
@@ -234,6 +362,7 @@ pub fn import(source: &str, output: &str) -> Result<(), Box<dyn std::error::Erro
                 .collect(),
         )?
         .with_costs(mode as u32, times, turns)?;
+        graph.way_meta = way_meta;
         let bytes = graph.encode();
         let name = transport::MODES[mode];
         std::fs::write(format!("{}/{name}.rte", output), &bytes)?;

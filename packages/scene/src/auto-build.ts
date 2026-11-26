@@ -12,11 +12,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { join, resolve } from "node:path";
 import { runCompiler } from "../../provisioning/src/process";
-import { drawingBounds } from "../../spatial/src/drawing";
 import type { BlockWriter } from "../../cli/src/stream-writer";
 import { SceneWriter } from "./writer";
 import {
-  normalized,
+  anchorHilbert,
   type Box,
   type Role,
   type WaterEvidence,
@@ -34,11 +33,36 @@ export const outlineFeature = (poly: Outline): Polygon => ({
   type: "Polygon",
   coordinates: [[...poly, poly[0]!]],
 });
+
+function visitCoords(coords: unknown, box: Box) {
+  if (!Array.isArray(coords) || !coords.length) return;
+  if (typeof coords[0] === "number") {
+    const x = coords[0] as number;
+    const y = coords[1] as number;
+    if (x < box[0]) box[0] = x;
+    if (y < box[1]) box[1] = y;
+    if (x > box[2]) box[2] = x;
+    if (y > box[3]) box[3] = y;
+    return;
+  }
+  for (let i = 0; i < coords.length; i++) visitCoords(coords[i], box);
+}
+
 export function extent(g: Geometry): Box {
-  return drawingBounds({
-    type: "FeatureCollection",
-    features: [{ type: "Feature", geometry: g, properties: {} }],
-  })!;
+  const box: Box = [Infinity, Infinity, -Infinity, -Infinity];
+  if (g.type === "GeometryCollection") {
+    for (const sub of g.geometries) {
+      const b = extent(sub);
+      if (b[0] < box[0]) box[0] = b[0];
+      if (b[1] < box[1]) box[1] = b[1];
+      if (b[2] > box[2]) box[2] = b[2];
+      if (b[3] > box[3]) box[3] = b[3];
+    }
+  } else {
+    visitCoords(g.coordinates, box);
+  }
+  if (!Number.isFinite(box[0])) throw Error("Empty scene geometry");
+  return box;
 }
 const isArea = (g: Geometry): g is Polygon | MultiPolygon =>
   g.type === "Polygon" || g.type === "MultiPolygon";
@@ -150,13 +174,49 @@ export function classify(f: Feature): Source | undefined {
   };
 }
 
+/** Bounded LRU cache for parsed water geometries so nearby Hilbert-ordered anchors avoid inner-loop JSON.parse. */
+class WaterGeometryCache {
+  private map = new Map<number, { geom: Geometry; bytes: number }>();
+  private totalBytes = 0;
+  constructor(
+    private getShape: (rowid: number) => string,
+    private maxBytes = 32 * 1024 * 1024,
+    private maxEntries = 2048,
+  ) {}
+  get(rowid: number): Geometry {
+    const hit = this.map.get(rowid);
+    if (hit) {
+      this.map.delete(rowid);
+      this.map.set(rowid, hit);
+      return hit.geom;
+    }
+    const raw = this.getShape(rowid);
+    const geom = JSON.parse(raw) as Geometry;
+    const bytes = raw.length * 2;
+    if (bytes <= this.maxBytes) {
+      while (
+        this.map.size >= this.maxEntries ||
+        (this.map.size > 0 && this.totalBytes + bytes > this.maxBytes)
+      ) {
+        const oldest = this.map.keys().next().value;
+        if (oldest === undefined) break;
+        this.totalBytes -= this.map.get(oldest)!.bytes;
+        this.map.delete(oldest);
+      }
+      this.map.set(rowid, { geom, bytes });
+      this.totalBytes += bytes;
+    }
+    return geom;
+  }
+}
+
 export async function writePbfScene(
   input: string,
   work: string,
   polygon: Outline,
   writer: BlockWriter,
   signal: AbortSignal,
-  report = (s: string) => {},
+  report = (_s: string) => {},
 ) {
   const dir = await mkdtemp(join(work, "ai-scene-")),
     themes = join(dir, "themes.osm.pbf"),
@@ -196,10 +256,10 @@ export async function writePbfScene(
       signal,
     );
     db.run(
-      "PRAGMA journal_mode=OFF; CREATE TABLE item(id TEXT UNIQUE, role TEXT, name TEXT, sort TEXT, rank INTEGER, tags TEXT, shape TEXT, w REAL, s REAL, e REAL, n REAL); BEGIN",
+      "PRAGMA journal_mode=OFF; CREATE TABLE item(id TEXT UNIQUE, role TEXT, name TEXT, hilbert INTEGER, rank INTEGER, tags TEXT, shape TEXT, w REAL, s REAL, e REAL, n REAL); BEGIN",
     );
     const put = db.query(
-      "INSERT INTO item VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET role=excluded.role,name=excluded.name,sort=excluded.sort,rank=excluded.rank,tags=excluded.tags,shape=excluded.shape,w=excluded.w,s=excluded.s,e=excluded.e,n=excluded.n WHERE excluded.rank>item.rank",
+      "INSERT INTO item VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET role=excluded.role,name=excluded.name,hilbert=excluded.hilbert,rank=excluded.rank,tags=excluded.tags,shape=excluded.shape,w=excluded.w,s=excluded.s,e=excluded.e,n=excluded.n WHERE excluded.rank>item.rank",
     );
     const selection = outlineFeature(polygon);
     for await (const line of createInterface({
@@ -208,13 +268,14 @@ export async function writePbfScene(
     })) {
       signal.throwIfAborted();
       if (!line.trim()) continue;
-      const a = classify(JSON.parse(line.replace(/^\x1e/, "")));
+      const clean = line.charCodeAt(0) === 0x1e ? line.slice(1) : line;
+      const a = classify(JSON.parse(clean));
       if (!a || !booleanIntersects(a.geometry, selection)) continue;
       put.run(
         a.id,
         a.role,
         a.name,
-        normalized(a.name),
+        anchorHilbert(a.bounds),
         isArea(a.geometry) ? 3 : a.geometry.type === "Point" ? 1 : 2,
         JSON.stringify(a.tags),
         JSON.stringify(a.geometry),
@@ -222,9 +283,9 @@ export async function writePbfScene(
       );
     }
     db.run(
-      "COMMIT; CREATE VIRTUAL TABLE water USING rtree(r,w,e,s,n); INSERT INTO water SELECT rowid,w,e,s,n FROM item WHERE role IN ('waterway','water-area'); CREATE INDEX anchor_order ON item(role,sort,id)",
+      "COMMIT; CREATE VIRTUAL TABLE water USING rtree(r,w,e,s,n); INSERT INTO water SELECT rowid,w,e,s,n FROM item WHERE role IN ('waterway','water-area'); CREATE INDEX anchor_order ON item(role,hilbert,id)",
     );
-    type Row = {
+    type AnchorRow = {
       id: string;
       name: string;
       role: Role;
@@ -235,23 +296,34 @@ export async function writePbfScene(
       e: number;
       n: number;
     };
-    const nearby = db.query<Row, [number, number, number, number]>(
-      "SELECT item.* FROM water JOIN item ON item.rowid=water.r WHERE water.w<=? AND water.e>=? AND water.s<=? AND water.n>=? ORDER BY (item.name=''), item.id",
+    type WaterRow = {
+      rowid: number;
+      id: string;
+      name: string;
+    };
+    const nearby = db.query<WaterRow, [number, number, number, number]>(
+      "SELECT item.rowid, item.id, item.name FROM water JOIN item ON item.rowid=water.r WHERE water.w<=? AND water.e>=? AND water.s<=? AND water.n>=? ORDER BY (item.name=''), item.id",
+    );
+    const shapeByRowId = db.query<{ shape: string }, [number]>(
+      "SELECT shape FROM item WHERE rowid=?",
+    );
+    const waterCache = new WaterGeometryCache(
+      (rowid) => shapeByRowId.get(rowid)!.shape,
     );
     const sink = new SceneWriter(writer);
     let count = 0;
     for (const a of db
       .query<
-        Row,
+        AnchorRow,
         []
-      >("SELECT * FROM item WHERE role IN ('bridge','island') ORDER BY role,sort,id")
+      >("SELECT id,name,role,tags,shape,w,s,e,n FROM item WHERE role IN ('bridge','island') ORDER BY role,hilbert,id")
       .iterate()) {
       signal.throwIfAborted();
       const g: Geometry = JSON.parse(a.shape),
         water: WaterEvidence[] = [];
       let matches = 0;
       for (const w of nearby.iterate(a.e, a.w, a.n, a.s)) {
-        const geom: Geometry = JSON.parse(w.shape),
+        const geom = waterCache.get(w.rowid),
           relation = waterRelation(a.role, g, geom);
         if (!relation) continue;
         matches++;

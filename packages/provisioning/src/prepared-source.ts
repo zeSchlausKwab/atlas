@@ -1,10 +1,16 @@
 import { Database } from "bun:sqlite";
 import { realpath, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { fileHash } from "../../cli/src/source";
 import { runCompiler } from "./process";
 import type { WorldProfile } from "./world-profile";
 import { PreparationStore, type PreparationRecipe } from "./preparation-store";
+
+/** Explicit semantic schema version for source-store SQLite cache keys.
+ * Bump only when SQLite schema or semantic extraction changes, not on binary rebuilds. */
+export const PREPARED_SOURCE_SCHEMA_VERSION = "atlas-source-store-v4";
+export const PREPARED_SOURCE_IMPLEMENTATION = new Bun.CryptoHasher("sha256")
+  .update(PREPARED_SOURCE_SCHEMA_VERSION)
+  .digest("hex");
 
 export interface SourceInputScope {
   kind: "provided-pbf" | "regional-extract" | "filtered-world";
@@ -28,7 +34,7 @@ export async function preparedSource(o: {
   signal: AbortSignal;
   progress: (message: string) => void;
 }) {
-  const implementation = await fileHash(o.executable, undefined, o.signal);
+  const implementation = PREPARED_SOURCE_IMPLEMENTATION;
   const recipe = (objects: boolean): PreparationRecipe => ({
     stage: "osm-source",
     version: 1,
@@ -88,7 +94,14 @@ export async function preparedSource(o: {
         (await Bun.file(locationPath).exists()) &&
         (await Bun.file(locationPath).text()) !== location
       ) {
-        for (const suffix of ["", "-journal", ".coordinates"])
+        for (const suffix of [
+          "",
+          "-journal",
+          "-wal",
+          "-shm",
+          ".coordinates",
+          ".coordinates.fences",
+        ])
           await rm(database + suffix, { force: true });
       }
       await Bun.write(locationPath, location);

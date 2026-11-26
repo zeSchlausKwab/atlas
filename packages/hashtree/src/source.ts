@@ -2,9 +2,21 @@ import { sha256 } from '../../format/src/index';
 import { HashtreeReader } from './reader';
 import { MAX_BLOB_BYTES, parseTree, type TreeOffer, type FipsProvider } from './offer';
 import type { BlockStore } from '../../format/src/store';
+import { isVerifiedBlob, markVerifiedBlob } from './verified';
 export * from './offer';
+
+const DEFAULT_BACKOFF_BASE_MS = 1000;
+const DEFAULT_BACKOFF_MAX_MS = 60_000;
+const FIPS_FALLBACK_FAILURE_THRESHOLD = 2;
+
+interface ProviderHealth {
+  failures: number;
+  backoffUntil: number;
+}
+
 /** Each failed provider attempt has already been counted by the standalone adapter. */
 class ProviderFailures extends TypeError {}
+
 async function boundedResponse(response: Response, signal?: AbortSignal) {
   if (!response.ok || !response.body) throw new Error(`Blob HTTP ${response.status}`);
   if (Number(response.headers.get('content-length')) > MAX_BLOB_BYTES)
@@ -32,18 +44,33 @@ async function boundedResponse(response: Response, signal?: AbortSignal) {
   }
   return bytes;
 }
+
 /** Standalone HTTP/FIPS adapters; opaque napplets import HashtreeReader instead. */
 export class HashtreeSource extends HashtreeReader {
+  private readonly httpHealth = new Map<string, ProviderHealth>();
+  private readonly fipsHealth: ProviderHealth = { failures: 0, backoffUntil: 0 };
+  private readonly backoffBaseMs: number;
+  private readonly backoffMaxMs: number;
+  private readonly now: () => number;
+
   constructor(
     url: string,
     tree: TreeOffer,
     api?: string,
     options: {
       store?: BlockStore;
+      persistChunks?: boolean;
       offline?: () => boolean;
       memoryBytes?: number;
+      readConcurrency?: number;
       /** Per-blob transport deadline, including time spent in an adapter's queue. Defaults to 10 seconds. */
       requestTimeoutMs?: number;
+      /** Initial exponential backoff (ms) for an unhealthy provider. Defaults to 1000 ms. */
+      providerBackoffMs?: number;
+      /** Maximum exponential backoff (ms) for an unhealthy provider. Defaults to 60000 ms. */
+      providerMaxBackoffMs?: number;
+      /** Injectable clock for deterministic backoff testing. */
+      now?: () => number;
       /** FIPS is preferred whenever advertised. HTTP is used only if explicitly selected,
        * allowed as fallback, or the offer is an older HTTP-only publication. */
       transport?: 'fips' | 'http';
@@ -65,52 +92,237 @@ export class HashtreeSource extends HashtreeReader {
       ...options,
       fetchBlob:
         options.fetchBlob ??
-        (async (hash, signal) => {
-          const preferFips =
-            options.transport === 'fips' ||
-            (options.transport !== 'http' && !!this.tree.fips?.length);
-          const errors: string[] = [];
-          if (preferFips) {
-            try {
-              if (!options.fetchFipsBlob || !this.tree.fips?.length)
-                throw new Error('FIPS transport is unavailable for this map');
-              const bytes = await options.fetchFipsBlob(hash, this.tree.fips, signal);
-              if (!bytes) throw new Error('Blob unavailable');
-              if (bytes.length > MAX_BLOB_BYTES || (await sha256(bytes)) !== hash)
-                throw new Error('Blob hash mismatch or oversized blob');
-              return bytes;
-            } catch (error) {
-              signal.throwIfAborted();
-              errors.push(String(error));
-              this.failovers++;
-            }
-          }
-          if (!preferFips || options.allowHttpFallback)
-            for (const provider of this.tree.providers) {
-              try {
-                const bytes = await boundedResponse(
-                  await fetch(`${provider}/${hash}`, {
-                    signal,
-                    cache: 'no-store',
-                    credentials: 'omit',
-                    redirect: 'error',
-                  }),
-                  signal,
-                );
-                if ((await sha256(bytes)) !== hash) throw new Error('Blob hash mismatch');
-                return bytes;
-              } catch (error) {
-                signal.throwIfAborted();
-                errors.push(String(error));
-                this.failovers++;
-              }
-            }
-          throw new ProviderFailures(
-            `Hashtree network fetch failed (${errors.join('; ') || 'No provider for the selected Hashtree transport'})`,
-          );
-        }),
+        (async (hash, signal) => this.fetchFromProviders(hash, signal, options)),
     });
+    this.backoffBaseMs = options.providerBackoffMs ?? DEFAULT_BACKOFF_BASE_MS;
+    this.backoffMaxMs = options.providerMaxBackoffMs ?? DEFAULT_BACKOFF_MAX_MS;
+    this.now = options.now ?? Date.now;
   }
+
+  private getHttpHealth(provider: string): ProviderHealth {
+    let state = this.httpHealth.get(provider);
+    if (!state) {
+      state = { failures: 0, backoffUntil: 0 };
+      this.httpHealth.set(provider, state);
+    }
+    return state;
+  }
+
+  private markHttpSuccess(provider: string) {
+    const state = this.httpHealth.get(provider);
+    if (state) {
+      state.failures = 0;
+      state.backoffUntil = 0;
+    }
+  }
+
+  private markHttpFailure(provider: string) {
+    const state = this.getHttpHealth(provider);
+    state.failures++;
+    const delay = Math.min(
+      this.backoffMaxMs,
+      this.backoffBaseMs * 2 ** (state.failures - 1),
+    );
+    state.backoffUntil = this.now() + delay;
+  }
+
+  private markFipsSuccess() {
+    this.fipsHealth.failures = 0;
+    this.fipsHealth.backoffUntil = 0;
+  }
+
+  private markFipsFailure() {
+    this.fipsHealth.failures++;
+    if (this.fipsHealth.failures >= FIPS_FALLBACK_FAILURE_THRESHOLD) {
+      const exponent = this.fipsHealth.failures - FIPS_FALLBACK_FAILURE_THRESHOLD;
+      const delay = Math.min(this.backoffMaxMs, this.backoffBaseMs * 2 ** exponent);
+      this.fipsHealth.backoffUntil = this.now() + delay;
+    }
+  }
+
+  private async fetchViaFips(
+    hash: string,
+    signal: AbortSignal,
+    fetchFipsBlob?: (
+      hash: string,
+      providers: FipsProvider[],
+      signal: AbortSignal,
+    ) => Promise<Uint8Array | null>,
+  ): Promise<Uint8Array> {
+    if (!fetchFipsBlob || !this.tree.fips?.length)
+      throw new Error('FIPS transport is unavailable for this map');
+    const bytes = await fetchFipsBlob(hash, this.tree.fips, signal);
+    if (!bytes) throw new Error('Blob unavailable');
+    if (bytes.length > MAX_BLOB_BYTES) throw new Error('Oversized blob');
+    if (!isVerifiedBlob(bytes, hash)) {
+      if ((await sha256(bytes)) !== hash) throw new Error('Blob hash mismatch');
+      markVerifiedBlob(bytes, hash);
+    }
+    this.markFipsSuccess();
+    return bytes;
+  }
+
+  private async fetchViaHttpProvider(
+    provider: string,
+    hash: string,
+    signal: AbortSignal,
+  ): Promise<Uint8Array> {
+    const bytes = await boundedResponse(
+      await fetch(`${provider}/${hash}`, {
+        signal,
+        cache: 'force-cache',
+        credentials: 'omit',
+        redirect: 'error',
+      }),
+      signal,
+    );
+    if ((await sha256(bytes)) !== hash) throw new Error('Blob hash mismatch');
+    markVerifiedBlob(bytes, hash);
+    this.markHttpSuccess(provider);
+    return bytes;
+  }
+
+  private async fetchFromProviders(
+    hash: string,
+    signal: AbortSignal,
+    options: {
+      transport?: 'fips' | 'http';
+      allowHttpFallback?: boolean;
+      fetchFipsBlob?: (
+        hash: string,
+        providers: FipsProvider[],
+        signal: AbortSignal,
+      ) => Promise<Uint8Array | null>;
+    },
+  ): Promise<Uint8Array> {
+    const preferFips =
+      options.transport === 'fips' ||
+      (options.transport !== 'http' && !!this.tree.fips?.length);
+    const errors: string[] = [];
+    const now = this.now();
+    const canFallbackHttp = (!preferFips || !!options.allowHttpFallback) && this.tree.providers.length > 0;
+    const healthyHttp: string[] = [];
+    const coolingHttp: string[] = [];
+    if (canFallbackHttp) {
+      for (const provider of this.tree.providers) {
+        const health = this.httpHealth.get(provider);
+        if (!health || health.backoffUntil <= now) healthyHttp.push(provider);
+        else coolingHttp.push(provider);
+      }
+      coolingHttp.sort(
+        (a, b) =>
+          (this.httpHealth.get(a)?.backoffUntil ?? 0) -
+          (this.httpHealth.get(b)?.backoffUntil ?? 0),
+      );
+    }
+
+    let triedFips = false;
+    const fipsCooling =
+      preferFips &&
+      canFallbackHttp &&
+      healthyHttp.length > 0 &&
+      this.fipsHealth.backoffUntil > now;
+
+    const totalAttempts =
+      (preferFips && !fipsCooling ? 1 : 0) +
+      healthyHttp.length +
+      coolingHttp.length +
+      (preferFips && fipsCooling ? 1 : 0);
+    let remainingAttempts = totalAttempts;
+
+    const runAttempt = async <T>(
+      fn: (attemptSignal: AbortSignal) => Promise<T>,
+      onFailure: () => void,
+    ): Promise<{ ok: true; value: T } | { ok: false }> => {
+      const candidatesLeft = remainingAttempts--;
+      const deadlineMs = this.requestDeadlineMs(signal);
+      let attemptTimer: ReturnType<typeof setTimeout> | undefined;
+      let attemptAbort: AbortController | undefined;
+      let attemptSignal = signal;
+      // When fallback providers remain, cap an individual hanging attempt to a fair slice
+      // of the remaining request budget so a blackhole primary enters backoff and fails over
+      // instead of consuming the entire deadline.
+      if (candidatesLeft > 1 && deadlineMs !== undefined) {
+        const remainingMs = Math.max(1, deadlineMs - Date.now());
+        const sliceMs = Math.max(1, Math.floor(remainingMs / candidatesLeft));
+        attemptAbort = new AbortController();
+        attemptTimer = setTimeout(
+          () =>
+            attemptAbort!.abort(
+              new DOMException('Hashtree provider attempt timed out', 'TimeoutError'),
+            ),
+          sliceMs,
+        );
+        if (typeof attemptTimer === 'object' && 'unref' in attemptTimer)
+          attemptTimer.unref();
+        attemptSignal = AbortSignal.any([signal, attemptAbort.signal]);
+      }
+      try {
+        const value = await fn(attemptSignal);
+        return { ok: true, value };
+      } catch (error) {
+        if (this.isCallerAborted(signal)) throw signal.reason;
+        if (signal.aborted) {
+          // Transport requestTimeoutMs fired: penalize the stalled provider so subsequent
+          // blobs back off, without double-counting failovers (HashtreeReader counts it).
+          if (this.isRequestTimedOut(signal)) onFailure();
+          throw signal.reason;
+        }
+        onFailure();
+        errors.push(String(error));
+        this.failovers++;
+        return { ok: false };
+      } finally {
+        if (attemptTimer !== undefined) clearTimeout(attemptTimer);
+      }
+    };
+
+    if (preferFips && !fipsCooling) {
+      triedFips = true;
+      const outcome = await runAttempt(
+        (attemptSignal) =>
+          this.fetchViaFips(hash, attemptSignal, options.fetchFipsBlob),
+        () => this.markFipsFailure(),
+      );
+      if (outcome.ok) return outcome.value;
+    }
+
+    if (canFallbackHttp) {
+      for (const provider of healthyHttp) {
+        const outcome = await runAttempt(
+          (attemptSignal) =>
+            this.fetchViaHttpProvider(provider, hash, attemptSignal),
+          () => this.markHttpFailure(provider),
+        );
+        if (outcome.ok) return outcome.value;
+      }
+      // All healthy HTTP providers failed (or none were healthy): try cooling HTTP
+      // providers so transient failures never become a permanent negative cache.
+      for (const provider of coolingHttp) {
+        const outcome = await runAttempt(
+          (attemptSignal) =>
+            this.fetchViaHttpProvider(provider, hash, attemptSignal),
+          () => this.markHttpFailure(provider),
+        );
+        if (outcome.ok) return outcome.value;
+      }
+    }
+
+    // If FIPS was skipped due to backoff and every HTTP fallback also failed, probe FIPS once.
+    if (preferFips && !triedFips) {
+      const outcome = await runAttempt(
+        (attemptSignal) =>
+          this.fetchViaFips(hash, attemptSignal, options.fetchFipsBlob),
+        () => this.markFipsFailure(),
+      );
+      if (outcome.ok) return outcome.value;
+    }
+
+    throw new ProviderFailures(
+      `Hashtree network fetch failed (${errors.join('; ') || 'No provider for the selected Hashtree transport'})`,
+    );
+  }
+
   protected override recordBlobFailure(error: unknown) {
     if (!(error instanceof ProviderFailures)) super.recordBlobFailure(error);
   }

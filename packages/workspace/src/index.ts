@@ -2,8 +2,6 @@ import { readObjects } from "../../objects/src/index";
 import { readBoundaries } from "../../boundaries/src/index";
 import { cityCandidateCells } from "./selection";
 import { readSearchCell } from "../../geocoding/src/cell-pages";
-import booleanIntersects from "@turf/boolean-intersects";
-import difference from "@turf/difference";
 import type { Feature, Polygon, MultiPolygon, Geometry } from "geojson";
 import { AtlasReader } from "../../format/src/reader";
 import { project, type Block } from "../../format/src/index";
@@ -13,11 +11,24 @@ import { decodeLocations } from "../../geocoding/src/index";
 import { normalize, type Address } from "../../geocoding/src/model";
 import { STREET_ZOOM } from "../../geocoding/src/paging";
 import { buildingHeight } from "../../format/src/heights";
+import {
+  BoxTree,
+  boundsOf,
+  geometryBoundsOf,
+  ensureSpatialWasm,
+  getSpatialWasmSync,
+  type SpatialWasm,
+} from "../../spatial/src/index";
 import { describeData, FAMILIES, supports, type Family } from "./catalog";
 export { describeData } from "./catalog";
 export type { Family } from "./catalog";
+
 const MiB = 1024 ** 2;
 const TTL = 30 * 60 * 1000;
+export const INTERACTIVE_MAX_MEMORY_BYTES = 256 * MiB;
+export const INTERACTIVE_MAX_READ_BYTES = 1024 * MiB;
+const MAX_FILTER_DEPTH = 8;
+
 export class WorkspaceError extends Error {
   constructor(
     readonly code:
@@ -37,6 +48,38 @@ export class WorkspaceError extends Error {
     return { code: this.code, message: this.message, details: this.details };
   }
 }
+
+export type FilterOp =
+  | "eq"
+  | "ne"
+  | "exists"
+  | "gt"
+  | "gte"
+  | "lt"
+  | "lte"
+  | "contains"
+  | "in"
+  | "regex";
+
+export interface FilterLeaf {
+  field: string;
+  op: FilterOp;
+  value?: string | number | boolean | Array<string | number | boolean>;
+  flags?: string;
+}
+
+export type FilterGroup =
+  | { op: "and"; filters: Filter[] }
+  | { op: "or"; filters: Filter[] }
+  | { op: "not"; filter: Filter };
+
+export type Filter = FilterLeaf | FilterGroup;
+
+export interface SortSpec {
+  field: string;
+  direction?: "asc" | "desc";
+}
+
 export interface Prepare {
   bounds: Bounds;
   families: Family[];
@@ -50,18 +93,18 @@ export interface Prepare {
   maxReadBytes?: number;
   maxMemoryBytes?: number;
 }
-export interface Filter {
-  field: string;
-  op: "eq" | "exists" | "gte" | "lte" | "contains";
-  value?: string | number | boolean;
-}
+
 export interface Query {
   workspace: string;
   from?: string;
   ids?: string[];
   text?: string;
   where?: Filter[];
+  sort?: SortSpec | SortSpec[];
+  limit?: number;
+  offset?: number;
 }
+
 interface Row {
   id: string;
   family: Family;
@@ -78,6 +121,7 @@ interface Row {
   aliases?: string[];
   context?: string;
 }
+
 interface Coverage {
   status: "complete" | "partial";
   scope: "retained-source-data";
@@ -90,27 +134,71 @@ interface Coverage {
     status: "complete" | "outside_coverage" | "unsupported_data";
   }[];
 }
+
 interface Workspace {
   id: string;
   expiresAt: number;
   rows: Row[];
+  idIndex: Map<string, number[]>;
+  familyIndex: Map<Family, number[]>;
+  fieldIndexCache: Map<string, Map<string | number | boolean, number[]>>;
+  rowBounds?: Array<Bounds | null>;
+  spatialTree?: BoxTree;
   coverage: Coverage;
   snapshots: string[];
   memoryEstimateBytes: number;
   readBytes: number;
 }
+
 interface Result {
   workspace: string;
   indexes: number[];
+  sorted?: boolean;
 }
+
+const fastCompare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
 const canonical = (v: unknown): string =>
   JSON.stringify(v, (_k, value) =>
     value && typeof value === "object" && !Array.isArray(value)
       ? Object.fromEntries(
-          Object.entries(value).sort(([a], [b]) => a.localeCompare(b)),
+          Object.entries(value).sort(([a], [b]) => fastCompare(a, b)),
         )
       : value,
   );
+
+const PLAIN_NUMBER = /^[~≈]?\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)$/;
+const GROUPED_INT = /^[~≈]?\s*([+-]?\d{1,3}(?:,\d{3})+)$/;
+const UNIT_NUMBER =
+  /^[~≈]?\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*(?:m|km|cm|mm|ft|mi|km\/h|kph|mph|knots|t|kg|kv|v|mw|kw|w|%|°|m2|m²|km2|km²|floors?|levels?)$/i;
+
+/**
+ * Coerces numeric values and numeric OSM tag strings (e.g. "12345", "12,345", "18.5 m",
+ * "50 km/h", "4") to finite numbers; non-numeric / missing strings return null (unknown).
+ */
+export function parseNumeric(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  let m = PLAIN_NUMBER.exec(trimmed);
+  if (m) {
+    const n = Number(m[1]);
+    return Number.isFinite(n) ? n : null;
+  }
+  m = GROUPED_INT.exec(trimmed);
+  if (m) {
+    const n = Number(m[1]!.replaceAll(",", ""));
+    return Number.isFinite(n) ? n : null;
+  }
+  m = UNIT_NUMBER.exec(trimmed);
+  if (m) {
+    const n = Number(m[1]);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
 function boundsValid(b: Bounds, interactive = false) {
   return (
     Array.isArray(b) &&
@@ -125,44 +213,42 @@ function boundsValid(b: Bounds, interactive = false) {
     (interactive || (b[2] - b[0] <= 0.25 && b[3] - b[1] <= 0.25))
   );
 }
-function rect(b: Bounds): Feature<Polygon> {
+
+function rectGeometry(b: Bounds): Polygon {
   return {
-    type: "Feature",
-    properties: {},
-    geometry: {
-      type: "Polygon",
-      coordinates: [
-        [
-          [b[0], b[1]],
-          [b[2], b[1]],
-          [b[2], b[3]],
-          [b[0], b[3]],
-          [b[0], b[1]],
-        ],
+    type: "Polygon",
+    coordinates: [
+      [
+        [b[0], b[1]],
+        [b[2], b[1]],
+        [b[2], b[3]],
+        [b[0], b[3]],
+        [b[0], b[1]],
       ],
-    },
+    ],
   };
 }
-function covers(readers: AtlasReader[], bounds: Bounds) {
-  let rest: Feature<Polygon | MultiPolygon> | null = rect(bounds);
-  for (const r of readers) {
-    if (!rest) return true;
+
+function covers(wasm: SpatialWasm, readers: AtlasReader[], bounds: Bounds) {
+  const regions: Polygon[] = readers.map((r) => {
     const m = r.index.manifest,
-      polygon = m.selection?.polygon;
-    const region: Feature<Polygon> = polygon
+      poly = m.selection?.polygon;
+    return poly
       ? {
-          type: "Feature",
-          properties: {},
-          geometry: {
-            type: "Polygon",
-            coordinates: [[...polygon, polygon[0]!]],
-          },
+          type: "Polygon",
+          coordinates: [[...poly, poly[0]!]],
         }
-      : rect(m.bounds);
-    rest = difference({ type: "FeatureCollection", features: [rest, region] });
-  }
-  return !rest;
+      : rectGeometry(m.bounds);
+  });
+  return wasm.covers_bounds_json(
+    JSON.stringify(regions),
+    bounds[0],
+    bounds[1],
+    bounds[2],
+    bounds[3],
+  );
 }
+
 const fields = new Set([
   "id",
   "family",
@@ -179,6 +265,7 @@ const fields = new Set([
   "tags",
   "context",
 ]);
+
 function fieldValid(f: string) {
   return (
     fields.has(f) ||
@@ -187,6 +274,25 @@ function fieldValid(f: string) {
     )
   );
 }
+
+function makeFieldGetter(f: string): (row: Row) => unknown {
+  if (f === "geometryType")
+    return (row) =>
+      row.geometry?.type ??
+      (row.family === "locations" && row.coordinates ? "Point" : null);
+  if (f === "geometryAvailable") return (row) => row.geometry !== undefined;
+  if (f.startsWith("tags.")) {
+    const k = f.slice(5);
+    return (row) => (Object.hasOwn(row.tags, k) ? row.tags[k] : null);
+  }
+  if (f.startsWith("address.")) {
+    const k = f.slice(8) as keyof Address;
+    return (row) => row.address?.[k] ?? null;
+  }
+  const key = f as keyof Row;
+  return (row) => row[key] ?? null;
+}
+
 function field(row: Row, f: string): unknown {
   if (f === "geometryType")
     return (
@@ -200,42 +306,440 @@ function field(row: Row, f: string): unknown {
     return row.address?.[f.slice(8) as keyof Address] ?? null;
   return row[f as keyof Row] ?? null;
 }
-function validateFilters(filters: Filter[]) {
-  if (!Array.isArray(filters))
-    throw new WorkspaceError("invalid_request", "Expected typed filters.");
-  for (const f of filters)
+
+const LEAF_OPS = new Set<string>([
+  "eq",
+  "ne",
+  "exists",
+  "gt",
+  "gte",
+  "lt",
+  "lte",
+  "contains",
+  "in",
+  "regex",
+]);
+
+const isFilterGroup = (f: Filter): f is FilterGroup =>
+  f.op === "and" || f.op === "or" || f.op === "not";
+
+function isPrimitive(v: unknown): v is string | number | boolean {
+  return (
+    typeof v === "string" || typeof v === "number" || typeof v === "boolean"
+  );
+}
+
+function validateFilterNode(
+  f: Filter,
+  depth: number,
+  bounded: boolean,
+  counter: { leaves: number },
+) {
+  if (!f || typeof f !== "object")
+    throw new WorkspaceError("invalid_request", "Invalid typed filter.");
+  if (depth > MAX_FILTER_DEPTH)
+    throw new WorkspaceError(
+      "invalid_request",
+      "Filter nesting exceeds maximum depth.",
+    );
+  if (f.op === "and" || f.op === "or") {
+    if (!Array.isArray(f.filters) || !f.filters.length)
+      throw new WorkspaceError(
+        "invalid_request",
+        "Boolean filter group requires a non-empty filters array.",
+      );
+    for (const child of f.filters)
+      validateFilterNode(child, depth + 1, bounded, counter);
+    return;
+  }
+  if (f.op === "not") {
+    if (!f.filter || typeof f.filter !== "object")
+      throw new WorkspaceError(
+        "invalid_request",
+        "NOT filter requires a nested filter.",
+      );
+    validateFilterNode(f.filter, depth + 1, bounded, counter);
+    return;
+  }
+  counter.leaves++;
+  if (bounded && counter.leaves > 40)
+    throw new WorkspaceError(
+      "invalid_request",
+      "Filter exceeds maximum predicate count.",
+    );
+  if (!fieldValid(f.field) || !LEAF_OPS.has(f.op))
+    throw new WorkspaceError("invalid_request", "Invalid typed filter.");
+  if (f.op === "exists") {
+    if (typeof f.value !== "boolean")
+      throw new WorkspaceError("invalid_request", "Invalid typed filter.");
+  } else if (
+    f.op === "gt" ||
+    f.op === "gte" ||
+    f.op === "lt" ||
+    f.op === "lte"
+  ) {
+    if (typeof f.value !== "number" || !Number.isFinite(f.value))
+      throw new WorkspaceError("invalid_request", "Invalid typed filter.");
+  } else if (f.op === "in") {
     if (
-      !f ||
-      !fieldValid(f.field) ||
-      !["eq", "exists", "gte", "lte", "contains"].includes(f.op) ||
-      (f.op === "exists"
-        ? typeof f.value !== "boolean"
-        : f.op === "gte" || f.op === "lte"
-          ? typeof f.value !== "number" || !Number.isFinite(f.value)
-          : !["string", "number", "boolean"].includes(typeof f.value))
+      !Array.isArray(f.value) ||
+      (bounded && f.value.length > 500) ||
+      f.value.some((v) => !isPrimitive(v))
     )
       throw new WorkspaceError("invalid_request", "Invalid typed filter.");
+  } else if (f.op === "regex") {
+    if (
+      typeof f.value !== "string" ||
+      (bounded && f.value.length > 256) ||
+      (f.flags !== undefined &&
+        (typeof f.flags !== "string" || !/^[imsu]*$/.test(f.flags)))
+    )
+      throw new WorkspaceError("invalid_request", "Invalid regex filter.");
+    try {
+      new RegExp(f.value, f.flags ?? "");
+    } catch {
+      throw new WorkspaceError("invalid_request", "Invalid regular expression.");
+    }
+  } else if (f.op === "contains") {
+    if (typeof f.value !== "string")
+      throw new WorkspaceError("invalid_request", "Invalid typed filter.");
+  } else {
+    // eq | ne
+    if (!isPrimitive(f.value))
+      throw new WorkspaceError("invalid_request", "Invalid typed filter.");
+  }
 }
-function matches(row: Row, filters: Filter[]) {
-  return filters.every((f) => {
-    const value = field(row, f.field);
-    if (f.op === "exists") return (value !== null) === f.value;
-    if (value === null) return false;
-    if (f.op === "eq") return value === f.value;
-    if (f.op === "contains")
-      return (
-        typeof value === "string" &&
-        typeof f.value === "string" &&
-        normalize(value).includes(normalize(f.value))
-      );
-    return (
-      typeof value === "number" &&
-      (f.op === "gte"
-        ? value >= (f.value as number)
-        : value <= (f.value as number))
-    );
-  });
+
+function validateFilters(filters: Filter[], bounded = false) {
+  if (!Array.isArray(filters))
+    throw new WorkspaceError("invalid_request", "Expected typed filters.");
+  const counter = { leaves: 0 };
+  for (const f of filters) validateFilterNode(f, 0, bounded, counter);
 }
+
+type CompiledPredicate = (row: Row) => boolean;
+
+/** Compiles filters once, hoisting field getters, normalized strings, Sets, and RegExps out of per-row loops. */
+function compileFilter(f: Filter): CompiledPredicate {
+  if (f.op === "and") {
+    const subs = f.filters.map(compileFilter);
+    return (row) => {
+      for (let i = 0; i < subs.length; i++) if (!subs[i]!(row)) return false;
+      return true;
+    };
+  }
+  if (f.op === "or") {
+    const subs = f.filters.map(compileFilter);
+    return (row) => {
+      for (let i = 0; i < subs.length; i++) if (subs[i]!(row)) return true;
+      return false;
+    };
+  }
+  if (f.op === "not") {
+    const sub = compileFilter(f.filter);
+    return (row) => !sub(row);
+  }
+  const get = makeFieldGetter(f.field);
+  switch (f.op) {
+    case "exists": {
+      const expected = f.value as boolean;
+      return (row) => (get(row) !== null) === expected;
+    }
+    case "eq": {
+      const target = f.value;
+      return (row) => {
+        const v = get(row);
+        return v !== null && v === target;
+      };
+    }
+    case "ne": {
+      const target = f.value;
+      return (row) => {
+        const v = get(row);
+        return v !== null && v !== target;
+      };
+    }
+    case "contains": {
+      const needle = normalize(f.value as string);
+      return (row) => {
+        const v = get(row);
+        return typeof v === "string" && normalize(v).includes(needle);
+      };
+    }
+    case "in": {
+      const set = new Set(f.value as Array<string | number | boolean>);
+      return (row) => {
+        const v = get(row);
+        return (
+          v !== null &&
+          isPrimitive(v) &&
+          set.has(v)
+        );
+      };
+    }
+    case "regex": {
+      const re = new RegExp(f.value as string, f.flags ?? "");
+      return (row) => {
+        const v = get(row);
+        return typeof v === "string" && re.test(v);
+      };
+    }
+    case "gt": {
+      const target = f.value as number;
+      return (row) => {
+        const n = parseNumeric(get(row));
+        return n !== null && n > target;
+      };
+    }
+    case "gte": {
+      const target = f.value as number;
+      return (row) => {
+        const n = parseNumeric(get(row));
+        return n !== null && n >= target;
+      };
+    }
+    case "lt": {
+      const target = f.value as number;
+      return (row) => {
+        const n = parseNumeric(get(row));
+        return n !== null && n < target;
+      };
+    }
+    case "lte": {
+      const target = f.value as number;
+      return (row) => {
+        const n = parseNumeric(get(row));
+        return n !== null && n <= target;
+      };
+    }
+  }
+}
+
+function compileFilters(filters: Filter[]): CompiledPredicate {
+  if (!filters.length) return () => true;
+  if (filters.length === 1) return compileFilter(filters[0]!);
+  const subs = filters.map(compileFilter);
+  return (row) => {
+    for (let i = 0; i < subs.length; i++) if (!subs[i]!(row)) return false;
+    return true;
+  };
+}
+
+const GEOMETRY_FIELDS = new Set([
+  "geometry",
+  "geometryType",
+  "geometryAvailable",
+]);
+
+function usesGeometryField(f: Filter): boolean {
+  if (f.op === "and" || f.op === "or") return f.filters.some(usesGeometryField);
+  if (f.op === "not") return usesGeometryField(f.filter);
+  return GEOMETRY_FIELDS.has(f.field);
+}
+
+/** Strips geometry-dependent branches from top-level AND filters for pre-geometry attribute pushdown. */
+function attributePreFilters(filters: Filter[]): Filter[] {
+  return filters.filter((f) => !usesGeometryField(f));
+}
+
+function countGeometryCoords(g: Geometry): number {
+  switch (g.type) {
+    case "Point":
+      return 1;
+    case "MultiPoint":
+    case "LineString":
+      return g.coordinates.length;
+    case "MultiLineString":
+    case "Polygon": {
+      let n = 0;
+      for (const r of g.coordinates) n += r.length;
+      return n;
+    }
+    case "MultiPolygon": {
+      let n = 0;
+      for (const p of g.coordinates) for (const r of p) n += r.length;
+      return n;
+    }
+    case "GeometryCollection": {
+      let n = 0;
+      for (const sub of g.geometries) n += countGeometryCoords(sub);
+      return n;
+    }
+  }
+}
+
+/** Estimates retained JS heap footprint of a pinned Row (including tags and geometry arrays). */
+function estimateRowBytes(row: Row): number {
+  let bytes = 384 + (row.name.length + row.id.length) * 2;
+  for (const [k, v] of Object.entries(row.tags))
+    bytes += 48 + (k.length + v.length) * 2;
+  if (row.address) bytes += 256;
+  if (row.aliases)
+    for (const a of row.aliases) bytes += 32 + a.length * 2;
+  if (row.context) bytes += 32 + row.context.length * 2;
+  if (row.geometry) bytes += 96 + countGeometryCoords(row.geometry) * 48;
+  return bytes;
+}
+
+/**
+ * Strict weak ordering across heterogeneous field values:
+ * - null/undefined always sort last regardless of direction
+ * - bucket 0: numeric values (numbers and numeric OSM tag strings) ordered numerically
+ * - bucket 1: booleans
+ * - bucket 2: non-numeric strings ordered lexicographically
+ */
+function compareSortValues(a: unknown, b: unknown, dir: 1 | -1): number {
+  const aNull = a === null || a === undefined;
+  const bNull = b === null || b === undefined;
+  if (aNull && bNull) return 0;
+  if (aNull) return 1;
+  if (bNull) return -1;
+
+  const an = parseNumeric(a);
+  const bn = parseNumeric(b);
+  const bucketA = an !== null ? 0 : typeof a === "boolean" ? 1 : 2;
+  const bucketB = bn !== null ? 0 : typeof b === "boolean" ? 1 : 2;
+  if (bucketA !== bucketB) return (bucketA - bucketB) * dir;
+  if (bucketA === 0) return (an! - bn!) * dir;
+  if (bucketA === 1) return (Number(a) - Number(b)) * dir;
+  return fastCompare(String(a), String(b)) * dir;
+}
+
+/** O(N log k) binary max-heap top-K selection when sorting with a small limit+offset. */
+function selectTopK(
+  indexes: number[],
+  k: number,
+  cmp: (a: number, b: number) => number,
+): number[] {
+  if (k <= 0) return [];
+  if (k >= indexes.length) {
+    const copy = indexes.slice();
+    copy.sort(cmp);
+    return copy;
+  }
+  // Max-heap by cmp (root is the worst of the current top-k)
+  const heap: number[] = [];
+  const siftUp = (idx: number) => {
+    while (idx > 0) {
+      const parent = (idx - 1) >> 1;
+      if (cmp(heap[idx]!, heap[parent]!) > 0) {
+        const tmp = heap[idx]!;
+        heap[idx] = heap[parent]!;
+        heap[parent] = tmp;
+        idx = parent;
+      } else break;
+    }
+  };
+  const siftDown = (idx: number) => {
+    const n = heap.length;
+    while (true) {
+      let largest = idx;
+      const left = idx * 2 + 1,
+        right = left + 1;
+      if (left < n && cmp(heap[left]!, heap[largest]!) > 0) largest = left;
+      if (right < n && cmp(heap[right]!, heap[largest]!) > 0) largest = right;
+      if (largest === idx) break;
+      const tmp = heap[idx]!;
+      heap[idx] = heap[largest]!;
+      heap[largest] = tmp;
+      idx = largest;
+    }
+  };
+  for (let i = 0; i < indexes.length; i++) {
+    const item = indexes[i]!;
+    if (heap.length < k) {
+      heap.push(item);
+      siftUp(heap.length - 1);
+    } else if (cmp(item, heap[0]!) < 0) {
+      heap[0] = item;
+      siftDown(0);
+    }
+  }
+  heap.sort(cmp);
+  return heap;
+}
+
+function rowGeometry(row: Row): Geometry | undefined {
+  return (
+    row.geometry ??
+    (row.family === "locations" && row.coordinates
+      ? { type: "Point", coordinates: row.coordinates }
+      : undefined)
+  );
+}
+
+function ensureSpatialIndex(w: Workspace) {
+  if (w.spatialTree && w.rowBounds) return;
+  const rowBounds: Array<Bounds | null> = new Array(w.rows.length);
+  const entries: Array<{ box: Bounds; index: number }> = [];
+  for (let i = 0; i < w.rows.length; i++) {
+    const g = rowGeometry(w.rows[i]!);
+    if (!g) {
+      rowBounds[i] = null;
+      continue;
+    }
+    const b =
+      g.type === "Point"
+        ? ([
+            g.coordinates[0]!,
+            g.coordinates[1]!,
+            g.coordinates[0]!,
+            g.coordinates[1]!,
+          ] as Bounds)
+        : geometryBoundsOf(g);
+    rowBounds[i] = b;
+    entries.push({ box: b, index: i });
+  }
+  w.rowBounds = rowBounds;
+  w.spatialTree = new BoxTree(entries);
+}
+
+const INDEXABLE_SCALAR_FIELDS = new Set([
+  "id",
+  "family",
+  "name",
+  "kind",
+  "category",
+  "heightSource",
+  "geometryType",
+  "geometryAvailable",
+]);
+
+function isIndexableField(f: string): boolean {
+  return (
+    INDEXABLE_SCALAR_FIELDS.has(f) ||
+    f.startsWith("tags.") ||
+    f.startsWith("address.")
+  );
+}
+
+function getFieldIndex(
+  w: Workspace,
+  fieldName: string,
+): Map<string | number | boolean, number[]> {
+  if (fieldName === "id") return w.idIndex;
+  if (fieldName === "family") return w.familyIndex;
+  let idx = w.fieldIndexCache.get(fieldName);
+  if (idx) return idx;
+  idx = new Map();
+  const getter = makeFieldGetter(fieldName);
+  for (let i = 0; i < w.rows.length; i++) {
+    const val = getter(w.rows[i]!);
+    if (val === null || !isPrimitive(val)) continue;
+    let bucket = idx.get(val);
+    if (!bucket) {
+      bucket = [];
+      idx.set(val, bucket);
+    }
+    bucket.push(i);
+  }
+  w.fieldIndexCache.set(fieldName, idx);
+  return idx;
+}
+
+const boxesOverlap = (a: Bounds, b: Bounds) =>
+  a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1];
+
 /** Task-local, pinned data and opaque results. No network access occurs during query/result. */
 export class AtlasWorkspace {
   private workspaces = new Map<string, Workspace>();
@@ -286,9 +790,16 @@ export class AtlasWorkspace {
     signal = AbortSignal.any([signal, this.lifetime.signal, controller.signal]);
     const p = structuredClone(input);
     const interactive = this.policy === "interactive";
-    validateFilters(p.where ?? []);
-    const maxRead = p.maxReadBytes ?? (interactive ? Infinity : 32 * MiB),
-      maxMemory = p.maxMemoryBytes ?? (interactive ? Infinity : 64 * MiB);
+    validateFilters(p.where ?? [], !interactive);
+    const maxRead =
+      p.maxReadBytes ?? (interactive ? INTERACTIVE_MAX_READ_BYTES : 32 * MiB);
+    const maxMemory =
+      p.maxMemoryBytes ??
+      (interactive ? INTERACTIVE_MAX_MEMORY_BYTES : 64 * MiB);
+    const maxAllowedMemory = interactive
+      ? INTERACTIVE_MAX_MEMORY_BYTES
+      : 64 * MiB;
+    const maxAllowedRead = interactive ? INTERACTIVE_MAX_READ_BYTES : 64 * MiB;
     if (
       !boundsValid(p.bounds, interactive) ||
       (p.geometry !== undefined && typeof p.geometry !== "boolean") ||
@@ -296,16 +807,17 @@ export class AtlasWorkspace {
       !p.families.length ||
       p.families.length > FAMILIES.length ||
       p.families.some((f) => !FAMILIES.includes(f)) ||
-      [maxRead, maxMemory].some(
-        (n) =>
-          !(interactive && n === Infinity) &&
-          (!Number.isSafeInteger(n) || n < 1 || (!interactive && n > 64 * MiB)),
-      )
+      !Number.isSafeInteger(maxRead) ||
+      maxRead < 1 ||
+      maxRead > maxAllowedRead ||
+      !Number.isSafeInteger(maxMemory) ||
+      maxMemory < 1 ||
+      maxMemory > maxAllowedMemory
     )
       throw new WorkspaceError(
         "invalid_request",
         interactive
-          ? "Choose valid geographic bounds and supported families."
+          ? `Choose valid geographic bounds, supported families, and safe memory budgets up to ${INTERACTIVE_MAX_MEMORY_BYTES} bytes.`
           : "Choose a box up to 0.25° across, supported families, and budgets of 1–67108864 bytes.",
       );
     if (this.preparing || (!interactive && this.workspaces.size >= 2))
@@ -327,6 +839,7 @@ export class AtlasWorkspace {
         "invalid_request",
         "Semantic requirements apply to locations: addresses and poi-tags.",
       );
+    const wasm = await ensureSpatialWasm();
     const eligible = (r: AtlasReader, family: Family) =>
       supports(r.index.manifest, family) &&
       (family !== "locations" ||
@@ -348,7 +861,7 @@ export class AtlasWorkspace {
           family,
           status: !providers.length
             ? "unsupported_data"
-            : covers(providers, p.bounds)
+            : covers(wasm, providers, p.bounds)
               ? "complete"
               : "outside_coverage",
         };
@@ -379,11 +892,16 @@ export class AtlasWorkspace {
         "conflicting_data",
         "Composition requires a shared source revision or parent snapshot.",
       );
+
+    // Hoist filter compilation once for the entire prepare pass
+    const fullFilter = compileFilters(p.where ?? []);
+    const attrPreFilter = compileFilters(attributePreFilters(p.where ?? []));
+    const multiReader = this.readers.length > 1;
+
     this.preparing = true;
     let readBytes = 0,
-      memoryEstimateBytes = 0;
+      retainedBytes = 0;
     const rows = new Map<string, Row>();
-    const charged = new Set<string>();
     const active: AtlasReader[] = [];
     const started = performance.now();
     let phase = "Planning requested data",
@@ -421,22 +939,19 @@ export class AtlasWorkspace {
             directoryBudget: MiB,
             beforeBlock: (b: Block) => {
               signal.throwIfAborted();
-              const key = `${m.snapshot}:${b.key}`;
-              if (charged.has(key)) return;
-              // Covers encoded buffers plus conservative JS parse overhead, not a hard RSS guarantee.
-              const estimate = (b.rawLength ?? b.length) * 5;
-              if (memoryEstimateBytes + estimate > maxMemory)
+              // Account for retained working set + transient decode buffer of the next block,
+              // NOT cumulatively charging discarded/filtered-out blocks across the whole scan.
+              const nextBlockEstimate = (b.rawLength ?? b.length) * 5;
+              if (retainedBytes + nextBlockEstimate > maxMemory)
                 throw new WorkspaceError(
                   "budget_exceeded",
                   "Data exceeds the workspace memory estimate; choose a smaller area or fewer families.",
                   {
-                    memoryEstimateBytes,
-                    nextBlockEstimateBytes: estimate,
+                    memoryEstimateBytes: retainedBytes,
+                    nextBlockEstimateBytes: nextBlockEstimate,
                     maxMemoryBytes: maxMemory,
                   },
                 );
-              memoryEstimateBytes += estimate;
-              charged.add(key);
             },
           },
           {
@@ -469,38 +984,58 @@ export class AtlasWorkspace {
         );
         reader.offline = p.cacheOnly === true || base.offline;
         active.push(reader);
-        const add = (row: Row) => {
-          if (!matches(row, p.where ?? [])) return;
+
+        const rowSignature = async (r: Row) => {
+          // Lazily compute geometryHash only during cross-archive overlap verification
+          if (r.geometry && !r.geometryHash) {
+            r.geometryHash = await geometryHash(r.geometry);
+          }
+          return canonical({
+            ...r,
+            geometry: r.geometryHash ? undefined : r.geometry,
+            context: undefined,
+            aliases: undefined,
+          });
+        };
+
+        const add = async (row: Row) => {
+          if (!fullFilter(row)) return;
           const key = `${row.family}:${row.id}`,
             previous = rows.get(key);
-          // Source-context labels may differ at extract borders. Source attributes and geometry may not.
-          const signature = (r: Row) =>
-            canonical({
-              ...r,
-              geometry: r.geometryHash ? undefined : r.geometry,
-              context: undefined,
-              aliases: undefined,
-            });
-          if (previous && signature(previous) !== signature(row))
-            throw new WorkspaceError(
-              "conflicting_data",
-              "Overlapping sources disagree on an object; use compatible snapshots.",
-              { id: row.id, family: row.family },
-            );
-          if (!previous) {
-            if (!interactive && rows.size >= 100000)
+          if (previous) {
+            if ((await rowSignature(previous)) !== (await rowSignature(row)))
               throw new WorkspaceError(
-                "budget_exceeded",
-                "Workspace exceeds 100,000 records; choose a smaller area.",
+                "conflicting_data",
+                "Overlapping sources disagree on an object; use compatible snapshots.",
+                { id: row.id, family: row.family },
               );
-            rows.set(key, row);
+            return;
           }
+          if (!interactive && rows.size >= 100000)
+            throw new WorkspaceError(
+              "budget_exceeded",
+              "Workspace exceeds 100,000 records; choose a smaller area.",
+            );
+          const rowBytes = estimateRowBytes(row);
+          if (retainedBytes + rowBytes > maxMemory)
+            throw new WorkspaceError(
+              "budget_exceeded",
+              "Data exceeds the workspace memory estimate; choose a smaller area or fewer families.",
+              {
+                memoryEstimateBytes: retainedBytes,
+                nextRowEstimateBytes: rowBytes,
+                maxMemoryBytes: maxMemory,
+              },
+            );
+          retainedBytes += rowBytes;
+          rows.set(key, row);
         };
+
         for (const family of families) {
           if (!eligible(base, family)) continue;
           if (family === "boundaries" || family === "objects") {
             phase = `Reading ${family === "objects" ? "source objects" : "administrative areas"} in ${m.name}`;
-            const row = (f: any): Row => {
+            const toRow = (f: any): Row => {
               const tags = f.properties.tags,
                 h =
                   tags.building || tags["building:part"]
@@ -524,7 +1059,8 @@ export class AtlasWorkspace {
               };
             };
             const selectedTag = p.where?.find(
-              (f) =>
+              (f): f is FilterLeaf =>
+                !isFilterGroup(f) &&
                 f.field.startsWith("tags.") &&
                 ((f.op === "eq" && typeof f.value === "string") ||
                   (f.op === "exists" && f.value === true)),
@@ -551,27 +1087,11 @@ export class AtlasWorkspace {
               p.bounds,
               p.geometry !== false,
               signal,
-              (f) =>
-                matches(
-                  row(f),
-                  (p.where ?? []).filter(
-                    (x) =>
-                      ![
-                        "geometry",
-                        "geometryType",
-                        "geometryAvailable",
-                      ].includes(x.field),
-                  ),
-                ),
+              (f) => attrPreFilter(toRow(f)),
               progress,
             )) {
               scanned++;
-              add({
-                ...row(f),
-                geometryHash: f.geometry
-                  ? await geometryHash(f.geometry)
-                  : undefined,
-              });
+              await add(toRow(f));
             }
             continue;
           }
@@ -640,7 +1160,7 @@ export class AtlasWorkspace {
                     y > p.bounds[3]
                   )
                     continue;
-                  add({
+                  await add({
                     ...r,
                     family,
                     tags: r.tags ?? {},
@@ -660,40 +1180,29 @@ export class AtlasWorkspace {
                 (f) => {
                   scanned++;
                   const h = buildingHeight(f.properties.tags);
-                  // geometry-dependent predicates are applied after the exact geometry read.
-                  return matches(
-                    {
-                      id: f.id,
-                      family,
-                      name: f.properties.name,
-                      kind: family,
-                      category: family,
-                      tags: f.properties.tags,
-                      heightMeters:
-                        family === "buildings" && h.height >= 0
-                          ? h.height
-                          : null,
-                      heightSource:
-                        family !== "buildings" || (h.source & 3) === 0
-                          ? "unknown"
-                          : (h.source & 3) === 1
-                            ? "tagged"
-                            : "levels-estimate",
-                    },
-                    (p.where ?? []).filter(
-                      (f) =>
-                        ![
-                          "geometry",
-                          "geometryType",
-                          "geometryAvailable",
-                        ].includes(f.field),
-                    ),
-                  );
+                  return attrPreFilter({
+                    id: f.id,
+                    family,
+                    name: f.properties.name,
+                    kind: family,
+                    category: family,
+                    tags: f.properties.tags,
+                    heightMeters:
+                      family === "buildings" && h.height >= 0 ? h.height : null,
+                    heightSource:
+                      family !== "buildings" || (h.source & 3) === 0
+                        ? "unknown"
+                        : (h.source & 3) === 1
+                          ? "tagged"
+                          : "levels-estimate",
+                  });
                 },
+                // Only compute legacy attribute-only geometryHash when composing multiple archives
+                multiReader && p.geometry === false,
               )) {
                 if (f.properties.kind !== family) continue;
                 const h = buildingHeight(f.properties.tags);
-                add({
+                await add({
                   id: f.id,
                   family,
                   name: f.properties.name,
@@ -701,9 +1210,7 @@ export class AtlasWorkspace {
                   category: family,
                   tags: f.properties.tags,
                   geometry: f.geometry,
-                  geometryHash:
-                    f.geometryHash ??
-                    (f.geometry ? await geometryHash(f.geometry) : undefined),
+                  geometryHash: f.geometryHash,
                   heightMeters:
                     family === "buildings" && h.height >= 0 ? h.height : null,
                   heightSource:
@@ -724,7 +1231,6 @@ export class AtlasWorkspace {
                 while (next < keys.length) {
                   signal.throwIfAborted();
                   await consume(keys[next++]!);
-                  // Permit worker cancellation even when all data is already cached.
                   if (completed % 32 === 0)
                     await new Promise((r) => setTimeout(r, 0));
                 }
@@ -745,15 +1251,40 @@ export class AtlasWorkspace {
       signal.throwIfAborted();
       phase = "Finalizing cached workspace";
       report();
+
+      // Fast lexicographic sort instead of ICU localeCompare
+      const sortedRows = [...rows.values()].sort(
+        (a, b) => fastCompare(a.family, b.family) || fastCompare(a.id, b.id),
+      );
+      // Build O(1) ID and family secondary indexes
+      const idIndex = new Map<string, number[]>();
+      const familyIndex = new Map<Family, number[]>();
+      for (let i = 0; i < sortedRows.length; i++) {
+        const r = sortedRows[i]!;
+        let idBucket = idIndex.get(r.id);
+        if (!idBucket) {
+          idBucket = [];
+          idIndex.set(r.id, idBucket);
+        }
+        idBucket.push(i);
+        let famBucket = familyIndex.get(r.family);
+        if (!famBucket) {
+          famBucket = [];
+          familyIndex.set(r.family, famBucket);
+        }
+        famBucket.push(i);
+      }
+
       const w: Workspace = {
         id: crypto.randomUUID(),
         expiresAt: interactive ? Number.MAX_SAFE_INTEGER : Date.now() + TTL,
-        rows: [...rows.values()].sort((a, b) =>
-          `${a.family}:${a.id}`.localeCompare(`${b.family}:${b.id}`),
-        ),
+        rows: sortedRows,
+        idIndex,
+        familyIndex,
+        fieldIndexCache: new Map(),
         coverage,
         snapshots: this.readers.map((r) => r.index.manifest.snapshot),
-        memoryEstimateBytes,
+        memoryEstimateBytes: retainedBytes,
         readBytes,
       };
       this.workspaces.set(w.id, w);
@@ -766,7 +1297,7 @@ export class AtlasWorkspace {
         coverage,
         snapshots: w.snapshots,
         readBytes,
-        memoryEstimateBytes,
+        memoryEstimateBytes: retainedBytes,
         pinned: true,
       });
     } catch (e) {
@@ -781,6 +1312,7 @@ export class AtlasWorkspace {
       for (const r of active) r.dispose();
     }
   }
+
   /** Local-only full snapshot for code execution; never returned by workspace_result. */
   snapshot(ref: string) {
     const first = this.result(ref, 0, 1, ["id"]);
@@ -796,11 +1328,13 @@ export class AtlasWorkspace {
       },
     };
   }
+
   query(input: Query) {
     const start = performance.now(),
       w = this.workspace(input.workspace);
+    const bounded = this.policy === "bounded";
     if (
-      this.policy === "bounded" &&
+      bounded &&
       ((input.text?.length ?? 0) > 120 ||
         (input.ids?.length ?? 0) > 500 ||
         (input.where?.length ?? 0) > 20)
@@ -809,46 +1343,169 @@ export class AtlasWorkspace {
         "invalid_request",
         "Query limits: 120 text characters, 500 IDs, 20 filters.",
       );
-    validateFilters(input.where ?? []);
+    const where = input.where ?? [];
+    validateFilters(where, bounded);
+
+    // Validate optional sort, limit, offset
+    const sortSpecs: SortSpec[] = input.sort
+      ? Array.isArray(input.sort)
+        ? input.sort
+        : [input.sort]
+      : [];
+    for (const s of sortSpecs) {
+      if (
+        !s ||
+        !fieldValid(s.field) ||
+        ["geometry", "tags", "address"].includes(s.field) ||
+        (s.direction !== undefined &&
+          s.direction !== "asc" &&
+          s.direction !== "desc")
+      )
+        throw new WorkspaceError("invalid_request", "Invalid sort specification.");
+    }
+    if (
+      input.offset !== undefined &&
+      (!Number.isSafeInteger(input.offset) || input.offset < 0)
+    )
+      throw new WorkspaceError("invalid_request", "Invalid query offset.");
+    if (
+      input.limit !== undefined &&
+      (!Number.isSafeInteger(input.limit) || input.limit < 1)
+    )
+      throw new WorkspaceError("invalid_request", "Invalid query limit.");
+
     const parent = input.from ? this.results.get(input.from) : undefined;
     if (input.from && (!parent || parent.workspace !== w.id))
       throw new WorkspaceError(
         "expired_reference",
         "Result is absent or belongs to another workspace.",
       );
-    if (this.policy === "bounded" && this.results.size >= 64)
+    if (bounded && this.results.size >= 64)
       throw new WorkspaceError(
         "budget_exceeded",
         "Release a workspace to free result handles (64 maximum).",
       );
-    const ids = input.ids ? new Set(input.ids) : undefined,
-      tokens = normalize(input.text ?? "")
-        .split(" ")
-        .filter(Boolean);
-    const indexes = (parent?.indexes ?? w.rows.map((_, i) => i)).filter((i) => {
+
+    const hasText = Boolean(input.text && input.text.trim().length > 0);
+    const tokens = hasText ? normalize(input.text!).split(" ").filter(Boolean) : [];
+    const hasTokens = tokens.length > 0;
+    const idsSet = input.ids ? new Set(input.ids) : undefined;
+    const compiledWhere = compileFilters(where);
+
+    // Select tightest candidate index set using secondary indexes (avoid full scans!)
+    let candidates: number[] | null = null;
+    if (parent) {
+      candidates = parent.indexes;
+    } else if (idsSet) {
+      const hitSet = new Set<number>();
+      for (const id of idsSet) {
+        const bucket = w.idIndex.get(id);
+        if (bucket) for (const idx of bucket) hitSet.add(idx);
+      }
+      candidates = [...hitSet].sort((a, b) => a - b);
+    } else {
+      // Check top-level eq / in leaf filters on indexable scalar fields
+      let bestList: number[] | null = null;
+      for (const f of where) {
+        if (isFilterGroup(f) || !isIndexableField(f.field)) continue;
+        if (f.op === "eq" && isPrimitive(f.value)) {
+          const list = getFieldIndex(w, f.field).get(f.value) ?? [];
+          if (!bestList || list.length < bestList.length) bestList = list;
+        } else if (f.op === "in" && Array.isArray(f.value)) {
+          const idx = getFieldIndex(w, f.field);
+          const union = new Set<number>();
+          for (const val of f.value) {
+            const b = idx.get(val);
+            if (b) for (const rowIdx of b) union.add(rowIdx);
+          }
+          const list = [...union].sort((a, b) => a - b);
+          if (!bestList || list.length < bestList.length) bestList = list;
+        }
+      }
+      candidates = bestList;
+    }
+
+    let indexes: number[] = [];
+    const checkRow = (i: number) => {
       const r = w.rows[i]!;
-      if (ids && !ids.has(r.id)) return false;
-      const text = normalize(
-        [r.name, ...(r.aliases ?? []), r.context ?? ""].join(" "),
+      if (idsSet && !idsSet.has(r.id)) return;
+      if (hasTokens) {
+        const text = normalize(
+          [r.name, ...(r.aliases ?? []), r.context ?? ""].join(" "),
+        );
+        for (let t = 0; t < tokens.length; t++) {
+          if (!text.includes(tokens[t]!)) return;
+        }
+      }
+      if (!compiledWhere(r)) return;
+      indexes.push(i);
+    };
+
+    if (candidates !== null) {
+      for (let k = 0; k < candidates.length; k++) checkRow(candidates[k]!);
+    } else {
+      for (let i = 0; i < w.rows.length; i++) checkRow(i);
+    }
+
+    const totalMatched = indexes.length;
+    const offset = input.offset ?? 0;
+    const limit = input.limit;
+
+    if (sortSpecs.length) {
+      const getters = sortSpecs.map((s) => ({
+        get: makeFieldGetter(s.field),
+        dir: (s.direction === "desc" ? -1 : 1) as 1 | -1,
+      }));
+      const cmp = (ai: number, bi: number) => {
+        const ra = w.rows[ai]!,
+          rb = w.rows[bi]!;
+        for (let k = 0; k < getters.length; k++) {
+          const g = getters[k]!;
+          const d = compareSortValues(g.get(ra), g.get(rb), g.dir);
+          if (d !== 0) return d;
+        }
+        return ai - bi;
+      };
+      if (limit !== undefined && offset + limit < indexes.length / 4) {
+        indexes = selectTopK(indexes, offset + limit, cmp).slice(
+          offset,
+          offset + limit,
+        );
+      } else {
+        indexes.sort(cmp);
+        if (offset > 0 || limit !== undefined)
+          indexes = indexes.slice(
+            offset,
+            limit !== undefined ? offset + limit : undefined,
+          );
+      }
+    } else if (offset > 0 || limit !== undefined) {
+      indexes = indexes.slice(
+        offset,
+        limit !== undefined ? offset + limit : undefined,
       );
-      if (!tokens.every((t) => text.includes(t))) return false;
-      return matches(r, input.where ?? []);
-    });
+    }
+
     const resultBytes = [...this.results.values()].reduce(
       (n, r) => n + r.indexes.length * 8,
       indexes.length * 8,
     );
-    if (this.policy === "bounded" && resultBytes > 8 * MiB)
+    if (bounded && resultBytes > 8 * MiB)
       throw new WorkspaceError(
         "budget_exceeded",
         "Result references exceed 8 MiB; release a workspace.",
       );
     const result = crypto.randomUUID();
-    this.results.set(result, { workspace: w.id, indexes });
+    this.results.set(result, {
+      workspace: w.id,
+      indexes,
+      sorted: sortSpecs.length > 0 || Boolean(parent?.sorted),
+    });
     return {
       result,
       workspace: w.id,
       count: indexes.length,
+      totalMatched,
       coverage: structuredClone(w.coverage),
       snapshots: [...w.snapshots],
       expiresAt: w.expiresAt,
@@ -857,6 +1514,7 @@ export class AtlasWorkspace {
       preview: this.result(result, 0, 5).rows,
     };
   }
+
   result(
     ref: string,
     offset = 0,
@@ -892,11 +1550,14 @@ export class AtlasWorkspace {
         "invalid_request",
         "Use a nonnegative offset, 1–100 rows and 1–30 known fields.",
       );
-    const rows = result.indexes
-      .slice(offset, offset + limit)
-      .map((i) =>
-        Object.fromEntries(projection.map((f) => [f, field(w.rows[i]!, f)])),
-      );
+    const getters = projection.map((f) => [f, makeFieldGetter(f)] as const);
+    const slice = result.indexes.slice(offset, offset + limit);
+    const rows = slice.map((i) => {
+      const r = w.rows[i]!;
+      const obj: Record<string, unknown> = {};
+      for (const [name, get] of getters) obj[name] = get(r);
+      return obj;
+    });
     if (
       this.policy === "bounded" &&
       new TextEncoder().encode(JSON.stringify(rows)).length > 256 * 1024
@@ -918,12 +1579,16 @@ export class AtlasWorkspace {
       expiresAt: w.expiresAt,
     };
   }
-  /** Deterministic statistics or spatial filtering of already pinned rows; no reads. */
+
+  /** Deterministic statistics, per-group aggregations, or indexed spatial filtering of pinned rows; no reads. */
   analyze(input: {
     result: string;
     operation: "count" | "stats" | "group" | "within";
     field?: string;
+    aggregateField?: string;
+    aggregations?: Array<"sum" | "mean" | "min" | "max">;
     region?: Feature<Polygon | MultiPolygon>;
+    signal?: AbortSignal;
   }) {
     this.sweep();
     const source = this.results.get(input.result);
@@ -943,7 +1608,9 @@ export class AtlasWorkspace {
       sourceBytes: 0,
     };
     if (input.operation === "count") return evidence;
+
     if (input.operation === "within") {
+      input.signal?.throwIfAborted();
       if (
         !input.region ||
         !["Polygon", "MultiPolygon"].includes(input.region.geometry.type)
@@ -952,23 +1619,83 @@ export class AtlasWorkspace {
           "invalid_request",
           "Spatial filter requires a polygon result.",
         );
-      const indexes = source.indexes.filter((i) => {
-        const row = w.rows[i]!;
-        const geometry =
-          row.geometry ??
-          (row.family === "locations"
-            ? { type: "Point" as const, coordinates: row.coordinates }
-            : undefined);
-        if (!geometry)
+      // Verify every row in source has geometry (exact contract check)
+      for (let k = 0; k < source.indexes.length; k++) {
+        if ((k & 1023) === 0) input.signal?.throwIfAborted();
+        if (!rowGeometry(w.rows[source.indexes[k]!]!))
           throw new WorkspaceError(
             "unsupported_data",
             "Prepare with geometry:true for spatial filtering.",
           );
-        return booleanIntersects(
-          { type: "Feature", geometry, properties: {} },
-          input.region!,
-        );
-      });
+      }
+
+      const regionBounds = boundsOf(input.region);
+      ensureSpatialIndex(w);
+      const rowBounds = w.rowBounds!;
+
+      // Use spatial index when source covers a large portion of workspace, preserving source sort order
+      let bboxCandidates: number[];
+      if (source.indexes.length === w.rows.length) {
+        if (source.sorted) {
+          const hits = new Set(w.spatialTree!.search(regionBounds));
+          bboxCandidates = source.indexes.filter((idx) => hits.has(idx));
+        } else {
+          bboxCandidates = w.spatialTree!.search(regionBounds).sort((a, b) => a - b);
+        }
+      } else if (source.indexes.length > 256 && source.indexes.length > w.rows.length * 0.25) {
+        if (source.sorted) {
+          const hits = new Set(w.spatialTree!.search(regionBounds));
+          bboxCandidates = source.indexes.filter((idx) => hits.has(idx));
+        } else {
+          const allowed = new Set(source.indexes);
+          bboxCandidates = w.spatialTree!
+            .search(regionBounds)
+            .filter((idx) => allowed.has(idx))
+            .sort((a, b) => a - b);
+        }
+      } else {
+        bboxCandidates = [];
+        for (let k = 0; k < source.indexes.length; k++) {
+          if ((k & 1023) === 0) input.signal?.throwIfAborted();
+          const idx = source.indexes[k]!;
+          const b = rowBounds[idx];
+          if (b && boxesOverlap(b, regionBounds)) bboxCandidates.push(idx);
+        }
+      }
+
+      input.signal?.throwIfAborted();
+      const wasm = getSpatialWasmSync();
+      let indexes: number[] = [];
+      if (bboxCandidates.length) {
+        const regionJson = JSON.stringify(input.region.geometry);
+        if (wasm) {
+          // Batch Rust/WASM intersection check in chunks for AbortSignal responsiveness
+          const CHUNK = 4096;
+          for (let start = 0; start < bboxCandidates.length; start += CHUNK) {
+            input.signal?.throwIfAborted();
+            const chunk = bboxCandidates.slice(start, start + CHUNK);
+            const geomsJson = JSON.stringify(
+              chunk.map((idx) => rowGeometry(w.rows[idx]!)!),
+            );
+            const idsJson = JSON.stringify(chunk.map((_, i) => String(i)));
+            const idx = new wasm.WasmSpatialIndex(geomsJson, idsJson);
+            try {
+              const hits = idx.query_intersecting(regionJson);
+              for (let h = 0; h < hits.length; h++) {
+                indexes.push(chunk[hits[h]!]!);
+              }
+            } finally {
+              idx.free();
+            }
+          }
+        } else {
+          throw new WorkspaceError(
+            "unsupported_data",
+            "Spatial WASM kernel not initialized; prepare workspace first.",
+          );
+        }
+      }
+
       const bytes = [...this.results.values()].reduce(
         (n, r) => n + r.indexes.length * 8,
         indexes.length * 8,
@@ -982,7 +1709,11 @@ export class AtlasWorkspace {
           "Result budget reached; release a workspace.",
         );
       const result = crypto.randomUUID();
-      this.results.set(result, { workspace: w.id, indexes });
+      this.results.set(result, {
+        workspace: w.id,
+        indexes,
+        sorted: source.sorted,
+      });
       return {
         ...evidence,
         result,
@@ -993,28 +1724,31 @@ export class AtlasWorkspace {
         preview: this.result(result, 0, 5).rows,
       };
     }
+
     if (
       !input.field ||
       !fieldValid(input.field) ||
       ["geometry", "tags", "address"].includes(input.field)
     )
       throw new WorkspaceError("invalid_request", "Choose a scalar field.");
-    const values = source.indexes.map((i) => field(w.rows[i]!, input.field!));
+    const getField = makeFieldGetter(input.field);
+
     if (input.operation === "stats") {
       let known = 0,
         unknown = 0,
         min = Infinity,
         max = -Infinity,
         sum = 0;
-      for (const value of values) {
-        if (typeof value !== "number" || !Number.isFinite(value)) {
+      for (let k = 0; k < source.indexes.length; k++) {
+        const n = parseNumeric(getField(w.rows[source.indexes[k]!]!));
+        if (n === null) {
           unknown++;
           continue;
         }
         known++;
-        sum += value;
-        min = Math.min(min, value);
-        max = Math.max(max, value);
+        sum += n;
+        if (n < min) min = n;
+        if (n > max) max = n;
       }
       return {
         ...evidence,
@@ -1029,13 +1763,43 @@ export class AtlasWorkspace {
         computeMs: performance.now() - started,
       };
     }
+
     if (input.operation !== "group")
       throw new WorkspaceError(
         "invalid_request",
         "Unknown analysis operation.",
       );
-    const groups = new Map<string, { value: unknown; count: number }>();
-    for (const value of values) {
+
+    let getAggField: ((row: Row) => unknown) | undefined;
+    if (input.aggregateField !== undefined) {
+      if (
+        !fieldValid(input.aggregateField) ||
+        ["geometry", "tags", "address"].includes(input.aggregateField)
+      )
+        throw new WorkspaceError(
+          "invalid_request",
+          "Choose a scalar aggregateField.",
+        );
+      getAggField = makeFieldGetter(input.aggregateField);
+    }
+    const aggSet = input.aggregations
+      ? new Set(input.aggregations)
+      : new Set<"sum" | "mean" | "min" | "max">(["sum", "mean", "min", "max"]);
+
+    interface GroupAcc {
+      value: unknown;
+      count: number;
+      known: number;
+      unknown: number;
+      sum: number;
+      min: number;
+      max: number;
+    }
+    const groups = new Map<string, GroupAcc>();
+    let unknownCount = 0;
+    for (let k = 0; k < source.indexes.length; k++) {
+      const row = w.rows[source.indexes[k]!]!;
+      const value = getField(row);
       if (
         value !== null &&
         !["string", "number", "boolean"].includes(typeof value)
@@ -1044,24 +1808,68 @@ export class AtlasWorkspace {
           "invalid_request",
           "Grouping requires a scalar field.",
         );
-      const key = JSON.stringify(value);
-      const group = groups.get(key) ?? { value, count: 0 };
+      if (value === null) unknownCount++;
+      const key =
+        value === null ? "null" : `${typeof value}:${String(value)}`;
+      let group = groups.get(key);
+      if (!group) {
+        group = {
+          value,
+          count: 0,
+          known: 0,
+          unknown: 0,
+          sum: 0,
+          min: Infinity,
+          max: -Infinity,
+        };
+        groups.set(key, group);
+        if (this.policy === "bounded" && groups.size > 1000)
+          throw new WorkspaceError(
+            "budget_exceeded",
+            "Too many distinct groups; choose another field.",
+          );
+      }
       group.count++;
-      groups.set(key, group);
-      if (this.policy === "bounded" && groups.size > 1000)
-        throw new WorkspaceError(
-          "budget_exceeded",
-          "Too many distinct groups; choose another field.",
-        );
+      if (getAggField) {
+        const n = parseNumeric(getAggField(row));
+        if (n === null) {
+          group.unknown++;
+        } else {
+          group.known++;
+          group.sum += n;
+          if (n < group.min) group.min = n;
+          if (n > group.max) group.max = n;
+        }
+      }
     }
+
+    const sortedGroups = [...groups.values()]
+      .sort((a, b) => b.count - a.count)
+      .map((g) => {
+        if (!getAggField) return { value: g.value, count: g.count };
+        const out: Record<string, unknown> = {
+          value: g.value,
+          count: g.count,
+          known: g.known,
+          unknown: g.unknown,
+        };
+        if (aggSet.has("sum")) out.sum = g.known ? g.sum : null;
+        if (aggSet.has("mean")) out.mean = g.known ? g.sum / g.known : null;
+        if (aggSet.has("min")) out.min = g.known ? g.min : null;
+        if (aggSet.has("max")) out.max = g.known ? g.max : null;
+        return out;
+      });
+
     return {
       ...evidence,
       field: input.field,
-      groups: [...groups.values()].sort((a, b) => b.count - a.count),
-      unknown: values.filter((v) => v === null).length,
+      ...(input.aggregateField ? { aggregateField: input.aggregateField } : {}),
+      groups: sortedGroups,
+      unknown: unknownCount,
       computeMs: performance.now() - started,
     };
   }
+
   release(id: string) {
     const released = this.workspaces.delete(id);
     for (const [ref, result] of this.results)

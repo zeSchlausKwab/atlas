@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, type Statement } from "bun:sqlite";
 import { open, rename, rm, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { encodeAndHash, LinkType, toHex, type Link } from "@hashtree/core";
@@ -12,6 +12,11 @@ export interface TreeIndex {
   path: string;
   fingerprint: string;
   blocks: number;
+}
+interface BlobRow {
+  start: number | null;
+  length: number;
+  data: Uint8Array | null;
 }
 function fingerprint(s: {
   dev: bigint;
@@ -140,10 +145,17 @@ export async function buildTreeIndex(
   }
 }
 export class IndexedTree {
+  private readonly selectBlob: Statement<BlobRow, [string]>;
+  private inflightStat?: Promise<void>;
+
   private constructor(
     readonly db: Database,
     readonly info: TreeIndex,
-  ) {}
+  ) {
+    this.selectBlob = db.prepare<BlobRow, [string]>(
+      "SELECT start, length, data FROM blobs WHERE hash=?",
+    );
+  }
   static open(path: string) {
     const db = new Database(path, { readonly: true });
     try {
@@ -159,39 +171,41 @@ export class IndexedTree {
       throw e;
     }
   }
-  async assertUnchanged() {
-    if (
-      fingerprint(await stat(this.info.path, { bigint: true })) !==
-      this.info.fingerprint
-    )
-      throw new Error("Indexed map changed; republish it");
+  async assertUnchanged(): Promise<void> {
+    if (this.inflightStat) return this.inflightStat;
+    const task = (async () => {
+      if (
+        fingerprint(await stat(this.info.path, { bigint: true })) !==
+        this.info.fingerprint
+      )
+        throw new Error("Indexed map changed; republish it");
+    })();
+    this.inflightStat = task;
+    try {
+      await task;
+    } finally {
+      if (this.inflightStat === task) this.inflightStat = undefined;
+    }
   }
   async get(hash: string): Promise<Uint8Array | null> {
     if (!HASH.test(hash)) return null;
-    await this.assertUnchanged();
-    const r = this.db
-      .prepare("SELECT start, length, data FROM blobs WHERE hash=?")
-      .get(hash) as {
-      start: number | null;
-      length: number;
-      data: Uint8Array | null;
-    } | null;
+    const r = this.selectBlob.get(hash);
     if (!r) return null;
-    if (r.data) return r.data;
+    if (r.data) {
+      await this.assertUnchanged();
+      return r.data;
+    }
     const bytes = new Uint8Array(
       await Bun.file(this.info.path)
         .slice(r.start!, r.start! + r.length)
         .arrayBuffer(),
     );
     await this.assertUnchanged();
-    if (
-      bytes.length !== r.length ||
-      createHash("sha256").update(bytes).digest("hex") !== hash
-    )
-      throw new Error("Indexed map block changed");
+    if (bytes.length !== r.length) throw new Error("Indexed map block changed");
     return bytes;
   }
   close() {
+    this.selectBlob.finalize();
     this.db.close();
   }
 }

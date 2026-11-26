@@ -1,8 +1,43 @@
 //! Explicit demo policies. Unknown access conditions are excluded, never guessed.
+use atlas_routing::{RoadClass, WayMeta};
 use osmpbfreader::Tags;
 pub const MODES: [&str; 3] = ["walking", "cycling", "driving"];
 fn tag<'a>(t: &'a Tags, k: &str) -> &'a str {
     t.get(k).map(|v| v.as_str()).unwrap_or("")
+}
+pub fn way_meta(t: &Tags) -> WayMeta {
+    let h = tag(t, "highway");
+    let road_class = match h {
+        "motorway" | "motorway_link" => RoadClass::Motorway,
+        "trunk" | "trunk_link" => RoadClass::Trunk,
+        "primary" | "primary_link" => RoadClass::Primary,
+        "secondary" | "secondary_link" => RoadClass::Secondary,
+        "tertiary" | "tertiary_link" => RoadClass::Tertiary,
+        "residential" | "living_street" => RoadClass::Residential,
+        "service" => RoadClass::Service,
+        "track" => RoadClass::Track,
+        "path" | "bridleway" => RoadClass::Path,
+        "footway" | "pedestrian" => RoadClass::Footway,
+        "cycleway" => RoadClass::Cycleway,
+        "steps" => RoadClass::Steps,
+        "unclassified" | "road" => RoadClass::Unclassified,
+        _ if tag(t, "route") == "ferry" => RoadClass::Ferry,
+        _ => RoadClass::Unknown,
+    };
+    let name = {
+        let n = tag(t, "name");
+        if !n.is_empty() {
+            Some(n.to_string())
+        } else {
+            let r = tag(t, "ref");
+            (!r.is_empty()).then(|| r.to_string())
+        }
+    };
+    WayMeta {
+        name,
+        road_class,
+        roundabout: tag(t, "junction") == "roundabout",
+    }
 }
 fn scopes(mode: usize) -> &'static [&'static str] {
     match mode {

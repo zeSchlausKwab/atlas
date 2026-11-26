@@ -1,6 +1,7 @@
 import { mkdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { fileHash } from "../../cli/src/source";
+import { ensureNativeBinary } from "./native-binary";
 import { runCompiler } from "./process";
 import type { VerifiedBuildSource } from "./cached-build";
 import type { PackageSelection } from "./selection";
@@ -8,6 +9,17 @@ import { isWorldSelection } from "./world-selection";
 import { PreparationStore } from "./preparation-store";
 import type { WorldProfile } from "./world-profile";
 import { fileURLToPath } from "node:url";
+
+/** Explicit semantic schema versions for compact-world cache keys.
+ * Decouples cache validity from OS osmium patch updates and compiler rebuilds. */
+export const WORLD_SELECT_SCHEMA_VERSION = "atlas-world-select-v2";
+export const WORLD_SELECT_IMPLEMENTATION = new Bun.CryptoHasher("sha256")
+  .update(WORLD_SELECT_SCHEMA_VERSION)
+  .digest("hex");
+export const WORLD_OSMIUM_SCHEMA_VERSION = "atlas-world-osmium-v1";
+export const WORLD_OSMIUM_INPUT_VERSION = new Bun.CryptoHasher("sha256")
+  .update(WORLD_OSMIUM_SCHEMA_VERSION)
+  .digest("hex");
 
 // A shared superset for the two low-zoom world recipes. Osmium includes relation
 // members and way nodes; never use --omit-referenced here. Exact boundary detail
@@ -68,25 +80,14 @@ export async function prepareCompactWorldInput(
     );
   }
   const root = fileURLToPath(new URL("../../../", import.meta.url));
-  const executable = join(root, "target/release/world-select"),
-    osmium = Bun.which("osmium");
+  const osmium = Bun.which("osmium");
   if (!osmium)
     throw new Error("Compact world preparation requires osmium-tool");
-  await runCompiler(
-    [
-      "cargo",
-      "build",
-      "--release",
-      "--locked",
-      "-p",
-      "atlas-osm-import",
-      "--bins",
-    ],
-    root,
+  const executable = await ensureNativeBinary("world-select", {
     signal,
     progress,
-  );
-  const implementation = await fileHash(executable, undefined, signal);
+  });
+  const implementation = WORLD_SELECT_IMPLEMENTATION;
   return store.acquire(
     {
       stage: "osm-world-input",
@@ -95,7 +96,7 @@ export async function prepareCompactWorldInput(
       implementation,
       inputs: {
         pbf: source.sha256,
-        osmium: await fileHash(osmium, undefined, signal),
+        osmium: WORLD_OSMIUM_INPUT_VERSION,
       },
       parameters: { ...profile },
       retention: {
