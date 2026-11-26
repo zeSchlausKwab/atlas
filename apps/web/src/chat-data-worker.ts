@@ -48,7 +48,7 @@ self.onmessage = ({ data: m }) => {
         undefined,
         {
           store,
-          purposes: ["search", "features"],
+          purposes: ["search", "features", "ai-scene"],
           cacheBudgets: { semantic: 8 * 1024 ** 2 },
           onTransfer: (event) =>
             postMessage({ type: "transfer", source, event }),
@@ -75,7 +75,10 @@ self.onmessage = ({ data: m }) => {
         for (const r of runtime.readers) r.offline = m.offline === true;
         let value: unknown;
         if (m.name === "__catalog") value = runtime.definitions();
-        else if (m.name === "__snapshot")
+        else if (m.name === "__address_candidates") {
+          const { rows, truncated } = await runtime.searchCandidates(m.input, controller.signal);
+          value = { matches: rows, truncated };
+        } else if (m.name === "__snapshot")
           value = runtime.snapshot(m.input.result);
         else if (m.name === "__resolve")
           value = await runtime.resolve(m.input.result);

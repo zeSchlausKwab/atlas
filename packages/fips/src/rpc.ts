@@ -8,7 +8,7 @@ import {
 /** Atlas application protocol over authenticated FIPS/TCP, independent of NAP domains. */
 export const FIPS_RPC_PORT = 39019;
 export const FIPS_RPC_TIMEOUT_MS = 10 * 60_000;
-const MAX_REQUEST = 64 * 1024;
+const MAX_REQUEST = 2 * 1024 * 1024;
 const MAX_JSON = 64 * 1024 ** 2;
 const MAX_BINARY = 256 * 1024 ** 2;
 const encoder = new TextEncoder();

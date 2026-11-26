@@ -140,6 +140,10 @@ export class HostedLibrary {
           })(),
         };
         this.engines.set(engineId, entry);
+        entry.value.catch(() => {
+          if (this.engines.get(engineId) === entry)
+            this.engines.delete(engineId);
+        });
       }
       entry.busy++;
       try {
@@ -156,12 +160,24 @@ export class HostedLibrary {
       return Response.json({ error: String(e) }, { status: 503 });
     }
   }
+  async applyPolicy(disabledIds: Iterable<string>) {
+    const disabled = new Set(disabledIds);
+    await Promise.all(
+      [...this.engines.values()].map(async (entry) => {
+        const ready = await entry.value.catch(() => undefined);
+        if (!ready) return;
+        for (const d of ready.engine.registry.catalog())
+          ready.engine.registry.setEnabled(d.id, !disabled.has(d.id));
+      }),
+    );
+  }
   async close() {
     for (const entry of this.engines.values()) {
-      const { engine } = await entry.value;
-      engine.destroy();
-      engine.reader.dispose();
+      const ready = await entry.value.catch(() => undefined);
+      ready?.engine.destroy();
+      ready?.engine.reader.dispose();
     }
-    for (const file of this.files.values()) await (await file).close();
+    for (const file of this.files.values())
+      await (await file.catch(() => undefined))?.close();
   }
 }

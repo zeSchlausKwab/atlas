@@ -6,7 +6,25 @@ shuffled. Recipient labels and orders are invented; the street addresses are rea
 OSM records retained in the rehearsal maps. They do not represent actual customers
 or business delivery requests.
 
-## Run it in chat
+## Address-only dispatch demo
+
+Open the full Vienna–Bratislava–Neusiedler See map. In Chat, attach the [Excel dispatch list](vienna-dispatch-messy.xlsx) or the [equivalent CSV](vienna-dispatch-messy.csv). The 36 fictional jobs have shuffled references, address fields, quantities and entrance notes. The worksheet uses German headings and contains no coordinates, map object IDs or planned order. The street addresses come from the OpenStreetMap sample described below.
+
+> Our driver starts and finishes at Gumpendorfer Straße 88B, 1060 Wien. Make a practical driving loop for this manifest. Use only jobs whose supplied street, house number, city and any supplied postcode agree with the map. A blank postcode is fine if the address checks out. If matching map pins are more than 30 metres apart, dispatch needs to call before the driver goes there. Combine jobs at one site and keep every reference. Draw and number the stops, give the visit order, measured kilometres and driving time, and list the holds separately.
+
+To exercise a different workflow, use a new chat and the same attachment.
+
+> How many parcels should each Vienna postcode team expect today? Use verified addresses in this file. Fill a blank postcode from a confirmed map address. Hold rows with a conflicting postcode, missing house number, or matching pins more than 30 metres apart. Include every job at a shared site. Give the parcel totals, list the holds, and draw one labelled marker at a verified site in each postcode.
+
+For evaluation, keep the original address fields when reviewing matches. A missing house number and a contradictory postcode are intentional. Two different references belong to the starting address. Real records in the map can also place the same postal address at different points. The geocoder reports the candidate spread and returns uncertain rows for review. Visit order and drawing choices can vary between runs.
+
+In two live device-mode runs against the full Vienna snapshot, chat accepted 32 jobs at 31 sites. Four jobs containing five parcels needed follow-up. The dispatch run drew all 31 driving legs, covered 29,995 metres and estimated 3,747 seconds of driving before parking or service time. Chat chose the visit order, so another run may produce a different distance. The staffing run counted 66 parcels across six teams and drew a marker at a verified address for each team.
+
+| Postcode | 1030 | 1040 | 1050 | 1060 | 1070 | 1080 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Verified parcels | 12 | 9 | 12 | 14 | 6 | 13 |
+
+## Run the 12-delivery exercise in chat
 
 1. Select **Vienna west · rehearsal** and **Vienna east · rehearsal**. Both already
    advertise `address-search` and `transport-routing`; no rebuilding or full-file
@@ -81,3 +99,13 @@ verified incoming and outgoing reference legs. Route-order changes should still
 check every new leg. A dedicated route matrix / vehicle-routing solver would be
 a useful next tool; the current tools support individual legs and code-based
 scheduling/ordering heuristics.
+
+## Coordinate-based comparison
+
+Open the full Vienna–Bratislava–Neusiedler See map. In Chat, choose **Attach file** and select [the CSV](vienna-deliveries-36.csv) or [the Excel workbook](vienna-deliveries-36.xlsx). Both contain the same 36 stops. Chat also accepts TSV, legacy XLS and ODS, with a worksheet selector for multi-sheet files.
+
+> Plan a driving loop through all 36 deliveries and return to the starting stop. Choose a practical visit order using the coordinates. Draw the route and report the order IDs in visit order, total driving distance, estimated driving time and any missing legs.
+
+The addresses and coordinates were randomly sampled from mapped shops in Vienna districts 3–8, six per district, in the October 2026 Austria OpenStreetMap extract. The OSM node ID identifies each source. Each fictional order has a random six-letter ID. The rows were shuffled independently. Parcel counts are fictitious. Address data © OpenStreetMap contributors, ODbL.
+
+Chat can use the supplied points to choose a visit order. Ask for a specific depot when the first row has no operational significance. Atlas measures the chosen legs on the driving graph and reports gaps. Time covers estimated driving only. For address-only files, use separate street address, city and postcode columns to help verify exact matches. Selecting the server option runs the lookups and driving calculations on the selected map host.

@@ -7,6 +7,7 @@ export class RemoteChatData {
   private storageKey: string;
   private restored = false;
   private connected = false;
+  supportedTools = new Set<string>();
   sourceBytes = 0;
   responseBytes = 0;
   constructor(
@@ -87,6 +88,7 @@ export class RemoteChatData {
       }
     }
     if (tool === "__catalog") {
+      this.supportedTools = new Set(data.result.tools ?? []);
       this.connected = true;
       return data.result.definitions as CatalogEntry[];
     }

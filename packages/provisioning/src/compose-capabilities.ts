@@ -157,6 +157,7 @@ export async function composeCapabilities(
       "semantic-locations",
       "reverse-street",
       "peak-query",
+      "ai-scene",
       "feature-extraction",
       "source-objects",
       "administrative-boundaries",
@@ -189,6 +190,7 @@ export async function composeCapabilities(
           )
         : []),
       ...(has("reverse") ? ["reverse-street"] : []),
+      ...(has("ai-scene") ? ["ai-scene"] : []),
       ...(has("peaks") ? ["peak-query"] : []),
       ...(featureKinds.length ? ["feature-extraction"] : []),
       ...(has("objects") ? ["source-objects"] : []),

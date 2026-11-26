@@ -455,6 +455,7 @@ export function parseIndex(header: Header, bytes: Uint8Array): PackageIndex {
     ["location-search", "search/locations"],
     ["administrative-boundaries", "boundaries/index"],
     ["boundary-rendering", "boundary-display/index"],
+    ["ai-scene", "ai-scene/index"],
     ["source-objects", "objects/index"],
     ["reverse-street", "search/streets"],
   ]) {

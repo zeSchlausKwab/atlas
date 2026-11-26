@@ -165,6 +165,7 @@ function telemetry(event?: ReadEvent) {
     "search",
     "queries",
     "features",
+    "ai-scene",
   ] as const) {
     el(`bytes-${purpose}`).textContent = formatBytes(
       sum(
@@ -247,6 +248,10 @@ function stats(s: MapStats) {
     ? `${s.labels.missing} nearby label blocks missing${s.labels.loading ? " (loading)" : ""}`
     : "Nearby labels ready";
   el("zoom-stat").textContent = s.zoom.toFixed(1);
+  if (el<HTMLInputElement>("cache-view").checked)
+    el("cache-detail-zoom").textContent = s.cacheZooms?.length
+      ? s.cacheZooms.map((z) => "z" + z).join(", ")
+      : "No display geometry in view";
   el("tiles-stat").textContent = `${s.tiles}/${s.wanted}`;
   el("triangles-stat").textContent = number(s.triangles);
   el("draw-stat").textContent =
@@ -289,6 +294,7 @@ let reopening:
       zoom?: number;
     }
   | undefined;
+let cacheRevision = 0;
 let cacheTimer: ReturnType<typeof setTimeout> | undefined;
 function closeSession() {
   session++;
@@ -449,8 +455,10 @@ function bindTools() {
   el("snapshot-id").textContent = `${m.snapshot.slice(0, 24)}…`;
   const heading = document.querySelector(".map-heading>span:last-child")!;
   heading.textContent = m.name;
+  const centerLat = (m.bounds[1] + m.bounds[3]) / 2,
+    centerLon = (m.bounds[0] + m.bounds[2]) / 2;
   document.querySelector(".map-heading .eyebrow")!.textContent =
-    `${((m.bounds[1] + m.bounds[3]) / 2).toFixed(1)}° N / ${((m.bounds[0] + m.bounds[2]) / 2).toFixed(1)}° E`;
+    `${Math.abs(centerLat).toFixed(1)}° ${centerLat >= 0 ? "N" : "S"} / ${Math.abs(centerLon).toFixed(1)}° ${centerLon >= 0 ? "E" : "W"}`;
   map.onSceneChange = (scene) => appearance.receiveScene(scene);
   const heights = m.buildingHeights;
   el("height-coverage").textContent = heights
@@ -717,11 +725,13 @@ async function openComposition(local?: ByteSource) {
   }
 }
 async function refreshCacheView() {
+  const revision = ++cacheRevision;
+  const depth = Number(el<HTMLSelectElement>("cache-depth").value);
   clearTimeout(cacheTimer);
   cacheTimer = undefined;
   const enabled = el<HTMLInputElement>("cache-view").checked;
   el("cache-legend").hidden = !enabled;
-  map?.setCacheView(enabled);
+  map?.setCacheView(enabled, undefined, depth);
   if (!enabled || !map) return;
   const active = map;
   if (active instanceof CompositionMap) {
@@ -730,10 +740,11 @@ async function refreshCacheView() {
   }
   const keys =
     (await blockStore?.keys(active.reader.index.manifest.snapshot)) ?? [];
-  if (map === active)
+  if (map === active && revision === cacheRevision)
     active.setCacheView(
       el<HTMLInputElement>("cache-view").checked,
       new Set(keys),
+      depth,
     );
 }
 blockStore?.subscribe(() => {
@@ -743,6 +754,7 @@ blockStore?.subscribe(() => {
     void refreshCacheView();
   }, 200);
 });
+el<HTMLSelectElement>("cache-depth").onchange = () => void refreshCacheView();
 el<HTMLInputElement>("cache-view").onchange = () => {
   void refreshCacheView();
 };
@@ -870,8 +882,8 @@ function configureOperations() {
     | "device"
     | "server";
   operations.configure(mode, enabled);
-  if (chat && map) {
-    chat.destroy();
+  // Keep any active Chat thread intact; ChatLauncher reads enabled capabilities dynamically.
+  if (!chat && map) {
     chat = new ChatLauncher(
       map,
       compositionSources?.map((s) => s.reader) ?? [reader],
@@ -987,7 +999,9 @@ el("highest-peak").onclick = async () => {
 };
 el("open-file").onclick = () => el<HTMLInputElement>("file-input").click();
 el<HTMLInputElement>("file-input").onchange = async (event) => {
-  const file = (event.target as HTMLInputElement).files?.[0];
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
   if (file) {
     sourceLabel = "file";
     el("download").hidden = true;

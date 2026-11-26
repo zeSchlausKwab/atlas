@@ -44,14 +44,25 @@ export async function publicCors(
       });
     return handle();
   }
+  return mapCors(request, origins, handle);
+}
+
+/** Apply the public map policy after a handler has matched a map resource. */
+export async function mapCors(
+  request: Request,
+  origins: Set<string>,
+  handle: () => Promise<Response>,
+) {
+  const url = new URL(request.url);
+  const origin = request.headers.get("Origin");
   if (
     origin &&
-    origin !== new URL(request.url).origin &&
+    origin !== url.origin &&
     !origins.has("*") &&
     !origins.has(origin)
   )
     return new Response("Origin not allowed", { status: 403 });
-  const methods = path.endsWith(".atlas")
+  const methods = url.pathname.endsWith(".atlas")
     ? "GET, HEAD, OPTIONS"
     : "GET, HEAD, POST, OPTIONS";
   let response: Response;

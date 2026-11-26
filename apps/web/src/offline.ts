@@ -50,7 +50,7 @@ export class OfflineControls {
         { signal: this.abort.signal },
       );
     }
-    for (const id of ["routing", "search", "queries"]) {
+    for (const id of ["routing", "search", "queries", "ai-scene"]) {
       const input = el<HTMLInputElement>(id);
       input.checked = false;
       input.disabled = !m.capabilities.includes(
@@ -58,7 +58,9 @@ export class OfflineControls {
           ? "walking-routing"
           : id === "search"
             ? "location-search"
-            : "peak-query",
+            : id === "ai-scene"
+              ? "ai-scene"
+              : "peak-query",
       );
       input.addEventListener(
         "change",
@@ -115,7 +117,7 @@ export class OfflineControls {
     this.worker = undefined;
     this.busy = false;
     this.blob = undefined;
-    for (const p of ["routing", "search", "queries"] as const)
+    for (const p of ["routing", "search", "queries", "ai-scene"] as const)
       if (!this.operations.enabled.has(p))
         el<HTMLInputElement>(p).checked = false;
     void this.update();
@@ -129,6 +131,7 @@ export class OfflineControls {
       routing: el<HTMLInputElement>("routing").checked,
       search: el<HTMLInputElement>("search").checked,
       queries: el<HTMLInputElement>("queries").checked,
+      aiScene: el<HTMLInputElement>("ai-scene").checked,
       name: el<HTMLInputElement>("name").value,
     };
   }
@@ -188,6 +191,10 @@ export class OfflineControls {
       this.busy ||
       !this.operations.enabled.has("search") ||
       !this.reader.index.manifest.capabilities.includes("location-search");
+    el<HTMLInputElement>("ai-scene").disabled =
+      this.busy ||
+      !this.operations.enabled.has("ai-scene") ||
+      !this.reader.index.manifest.capabilities.includes("ai-scene");
     el<HTMLInputElement>("queries").disabled =
       this.busy ||
       !this.operations.enabled.has("queries") ||

@@ -14,12 +14,27 @@ export const chatSpecs: Array<[string, string, Record<string, unknown>]> = [
   ...boundarySpecs,
   ...chartSpecs,
   [
+    "street_pattern",
+    "Measure local street orientation within a radius around ONE indexed search candidate. Uses nearby same-name ways to refine the center, clips retained roads, and returns a styled drawing, length-weighted directions, sector labels attached to example streets and named OSM IDs. Same point and radius reuse roads on follow-up. Set includeFootways for pedestrian, cycling and path ways. Use draw:true to display and frame the result immediately when requested.",
+    objectSchema(
+      {
+        result: ref,
+        id: text,
+        radiusMeters: { type: "integer", minimum: 50, maximum: 2000 },
+        includeFootways: { type: "boolean" },
+        draw: { type: "boolean" },
+      },
+      ["result", "id", "radiusMeters"],
+    ),
+  ],
+  [
     "run_code",
-    "Run custom JavaScript on cached results in an isolated browser QuickJS worker. Pass result IDs in results; data.results[id] has rows (full retained attributes and geometry when prepared) and meta (coverage/provenance). Geo results additionally have collection. Write a synchronous function body with return for a concise summary. console.log records diagnostics. emit(GeoJSON FeatureCollection) stores computed geometry locally and returns a result ID for map_draw; never return raw geometry in the summary. geo.area(feature) returns square metres; geo.intersects(a,b) tests GeoJSON intersection. data is frozen. No fetch, DOM, imports, credentials or host APIs. A fresh JS context per call; use result references to reuse data. Stop cancels execution.",
+    "Run custom JavaScript on cached results in an isolated browser QuickJS worker. Pass optional worksheet IDs in sheets; data.sheets[id] contains columns and rows of {number, values} in original order. Pass result IDs in results; data.results[id] has rows (full retained attributes and geometry when prepared) and meta (coverage/provenance). Geo results additionally have collection. Write a synchronous function body with return for a concise summary. console.log records diagnostics. emit(GeoJSON FeatureCollection) stores computed geometry locally and returns a result ID for map_draw; never return raw geometry in the summary. geo.area(feature) returns square metres; geo.intersects(a,b) tests GeoJSON intersection. data is frozen. No fetch, DOM, imports, credentials or host APIs. A fresh JS context per call; use result references to reuse data. Stop cancels execution.",
     objectSchema(
       {
         code: { type: "string", minLength: 1 },
         results: { type: "array", items: ref, uniqueItems: true },
+        sheets: { type: "array", items: ref, maxItems: 4, uniqueItems: true },
       },
       ["code"],
     ),
@@ -129,6 +144,11 @@ export const chatSpecs: Array<[string, string, Record<string, unknown>]> = [
       },
       ["layer"],
     ),
+  ],
+  [
+    "map_screenshot",
+    "See the current Atlas map as an image, including painted map layers, labels and chat drawings. Captures the map canvas on the device in either execution mode. HTML controls, legend panels and chat are outside the image. Loading, missing and fallback information describes the captured frame.",
+    objectSchema({}),
   ],
   [
     "map_view",

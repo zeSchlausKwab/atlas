@@ -1,3 +1,4 @@
+import { writePbfScene } from "../../scene/src/auto-build";
 import { copyArchiveBlocks } from "./archive-copy";
 import {
   preparedSource,
@@ -273,6 +274,22 @@ export async function compilePartitioned(o: PartitionedOptions) {
   }
   const artifacts: string[] = [];
   try {
+    if (s.aiScene)
+      artifacts.push(
+        await stage("ai-scene.atlas", (path) =>
+          archive(path, async (w) => {
+            await writePbfScene(
+              o.input,
+              o.work,
+              s.polygon,
+              w,
+              signal,
+              progress,
+            );
+            return { ...base, capabilities: ["ai-scene"], families: [] };
+          }),
+        ),
+      );
     // Spool one transport profile at a time before retaining the semantic source store.
     if (s.profiles.length)
       artifacts.push(
@@ -952,6 +969,7 @@ export async function compilePartitioned(o: PartitionedOptions) {
       )
         caps.add("land-sea-surfaces");
       manifest.capabilities = [...caps];
+      if (s.aiScene) manifest.families ??= [];
       if (featureKinds.size) manifest.featureKinds = [...featureKinds];
       manifest.features = writer.featureCount("tile/");
       manifest.featureCountKind = "tile-records";

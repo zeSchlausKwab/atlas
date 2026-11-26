@@ -365,6 +365,7 @@ function update() {
       s.search && "search",
       s.reverse && "nearest street",
       s.peaks && "peak queries",
+      s.aiScene && "AI scene",
     ].filter(Boolean);
     el("search-summary").textContent =
       `Search & queries · ${queries.length ? queries.join(", ") : "off"}`;
@@ -530,6 +531,7 @@ function selection(): PackageSelection {
     search: checked("search"),
     reverse: checked("reverse"),
     peaks: checked("query-peaks"),
+    ...(checked("ai-scene") ? { aiScene: true } : {}),
     featureKinds: [
       "water",
       "buildings",
@@ -1135,6 +1137,13 @@ function configureSource() {
     a.reverse,
     false,
   );
+  checkbox(
+    "queries",
+    "ai-scene",
+    "AI scene · bridges, islands & water relationships",
+    !!a.aiScene,
+    false,
+  );
   checkbox("queries", "query-peaks", "Peak queries", a.peaks, false);
   for (const [k, label] of [
     ["water", "Lakes & water"],
@@ -1447,19 +1456,21 @@ export async function startBuilder() {
             ? ["places", "streets", "pois"]
             : family === "search" || family === "addresses"
               ? ["search", "reverse"]
-              : family === "query"
-                ? ["query-peaks"]
-                : family.startsWith("features:")
-                  ? [`feature-${family.slice(9)}`]
-                  : family === "features"
-                    ? [
-                        "feature-water",
-                        "feature-buildings",
-                        "feature-roads",
-                        "feature-railways",
-                        "feature-land",
-                      ]
-                    : [`feature-${family}`];
+              : family === "ai-scene"
+                ? ["ai-scene"]
+                : family === "query"
+                  ? ["query-peaks"]
+                  : family.startsWith("features:")
+                    ? [`feature-${family.slice(9)}`]
+                    : family === "features"
+                      ? [
+                          "feature-water",
+                          "feature-buildings",
+                          "feature-roads",
+                          "feature-railways",
+                          "feature-land",
+                        ]
+                      : [`feature-${family}`];
       for (const key of keys) {
         const field = fields.get(key);
         if (field && !field.disabled) field.checked = true;

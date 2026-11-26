@@ -28,6 +28,7 @@ export type DataPurpose =
   | "search"
   | "queries"
   | "source"
+  | "ai-scene"
   | "features";
 export type TransferPurpose =
   | DataPurpose
@@ -61,6 +62,7 @@ export function purposeOf(key: string): TransferPurpose {
       : key.includes("/pois/")
         ? "pois"
         : "labels";
+  if (key.startsWith("ai-scene/")) return "ai-scene";
   if (key.startsWith("routing/")) return "routing";
   if (key.startsWith("search/")) return "search";
   if (key.startsWith("query/")) return "queries";
@@ -101,6 +103,7 @@ export class AtlasReader {
     queries: 0,
     source: 0,
     features: 0,
+    "ai-scene": 0,
   };
   readonly bytesByLayer: Record<MapLayer | "combined", number> = {
     land: 0,
@@ -303,6 +306,36 @@ export class AtlasReader {
         ),
       ),
       blocks: this.spatialCached(prefixes, z, xmin, xmax, ymin, ymax),
+    };
+  }
+  /** Read-only view of known tile descriptors and directory gaps for the cache overlay. */
+  inspectCachedTiles(
+    z: number,
+    xmin: number,
+    xmax: number,
+    ymin: number,
+    ymax: number,
+    layers: readonly MapLayer[],
+  ) {
+    const prefixes = this.tilePrefixes(layers);
+    const missing = new Map<string, string[]>();
+    for (const prefix of prefixes)
+      for (const p of this.pagesFor(prefix, z, xmin, xmax, ymin, ymax)) {
+        if (this.pages.has(p.key)) continue;
+        const address = p.x + "/" + p.y;
+        const group = missing.get(address) ?? [];
+        group.push(prefix);
+        missing.set(address, group);
+      }
+    return {
+      complete: missing.size === 0,
+      blocks: this.spatialCached(prefixes, z, xmin, xmax, ymin, ymax),
+      unknownPrefixes: (x: number, y: number) =>
+        missing.get(
+          Math.floor(x / INDEX_PAGE_SIZE) +
+            "/" +
+            Math.floor(y / INDEX_PAGE_SIZE),
+        ) ?? [],
     };
   }
   async tiles(

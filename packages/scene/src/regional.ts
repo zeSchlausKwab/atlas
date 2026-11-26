@@ -2,7 +2,7 @@ import type { Feature, FeatureCollection, Position } from "geojson";
 import type { Manifest } from "../../format/src";
 import type { AtlasReader } from "../../format/src/reader";
 import type { DataFamily } from "../../format/src/families";
-import { validateDrawing } from "../../chat/src/geometry";
+import { validateDrawing } from "../../spatial/src/drawing";
 import { readPath, readScene, type PathId } from "./reach";
 
 export const regionalFamily = "atlas/regional-scene";

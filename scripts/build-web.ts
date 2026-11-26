@@ -1,5 +1,5 @@
 import { mkdir, cp, rm } from "node:fs/promises";
-import { resolve, dirname, basename } from "node:path";
+import { resolve, dirname, basename, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildPlugins, loadPlugins } from "./plugins";
 import { serverAddress } from "../apps/shared/urls";
@@ -23,45 +23,60 @@ export async function buildBrowserApp(kind: "client" | "host") {
           "plugin-worker",
           "compose",
           "chat-data-worker",
+          "spreadsheet-worker",
           "chat-code-worker",
           "acquisition-worker",
         ].map((n) => `apps/web/src/${n}.ts`)
       : ["apps/host/src/host.ts"];
+  const allEntries = [
+    ...entries,
+    ...(kind === "client" ? ["apps/web/src/chat-panel.tsx"] : []),
+  ];
   const result = await Bun.build({
-    entrypoints: [
-      ...entries,
-      ...(kind === "client" ? ["apps/web/src/chat-panel.tsx"] : []),
-    ].map((p) => resolve(root, p)),
+    entrypoints: allEntries.map((p) => resolve(root, p)),
     outdir: directory,
     target: "browser",
+    splitting: kind === "client",
     naming: "[name].[ext]",
     minify: true,
     sourcemap: "external",
-    define: { ATLAS_PLUGIN_ASSETS: JSON.stringify(installed) },
+    define: {
+      ATLAS_PLUGIN_ASSETS: JSON.stringify(installed),
+      "process.env.NODE_ENV": '"production"',
+    },
   });
   if (!result.success)
     throw new AggregateError(result.logs, `${kind} build failed`);
-  for (const entry of [
-    ...entries,
-    ...(kind === "client" ? ["apps/web/src/chat-panel.tsx"] : []),
-  ]) {
+  for (const entry of allEntries) {
     const name = basename(entry).replace(/\.tsx?$/, ".js");
     if (!(await Bun.file(resolve(directory, name)).exists()))
       throw new Error(`Missing browser entrypoint ${name}`);
   }
+  const cssEntries =
+    kind === "client"
+      ? ["apps/shared/styles.css"]
+      : ["apps/shared/styles.css", "apps/host/workbench.css"];
+  const cssResult = await Bun.build({
+    entrypoints: cssEntries.map((p) => resolve(root, p)),
+    outdir: directory,
+    target: "browser",
+    naming: "[name].[ext]",
+    minify: true,
+  });
+  if (!cssResult.success)
+    throw new AggregateError(cssResult.logs, `${kind} CSS build failed`);
   const files = [
     [
       kind === "client" ? "apps/web/index.html" : "apps/host/index.html",
       "index.html",
     ],
-    ["apps/shared/styles.css", "styles.css"],
+    ["apps/shared/atlas-meridian.svg", "atlas-meridian.svg"],
     [
       "packages/renderer/pkg/atlas_renderer_bg.wasm",
       "wasm/atlas_renderer_bg.wasm",
     ],
     ...(kind === "client"
       ? [
-          ["apps/web/sw.js", "sw.js"],
           [
             "node_modules/@jitl/quickjs-wasmfile-release-sync/dist/emscripten-module.wasm",
             "wasm/quickjs.wasm",
@@ -74,7 +89,6 @@ export async function buildBrowserApp(kind: "client" | "host") {
           ...assets.map((a) => [`dist${a.url}`, a.url.slice(1)]),
         ]
       : [
-          ["apps/host/workbench.css", "workbench.css"],
           ["node_modules/maplibre-gl/dist/maplibre-gl.css", "maplibre.css"],
           [
             "node_modules/maplibre-gl/dist/maplibre-gl-worker.mjs",
@@ -91,7 +105,7 @@ export async function buildBrowserApp(kind: "client" | "host") {
     await mkdir(dirname(destination), { recursive: true });
     await cp(resolve(root, from!), destination, { recursive: true });
   }
-  if (kind === "client")
+  if (kind === "client") {
     await Bun.write(
       resolve(directory, "client-config.json"),
       JSON.stringify(
@@ -105,6 +119,59 @@ export async function buildBrowserApp(kind: "client" | "host") {
         2,
       ),
     );
+    const chunks = result.outputs
+      .filter((o) => o.kind === "chunk" && o.path.endsWith(".js"))
+      .map((o) => "/" + relative(directory, o.path).replaceAll("\\", "/"))
+      .sort();
+    const shellAssets = [
+      "/",
+      "/styles.css",
+      "/atlas-meridian.svg",
+      "/client-config.json",
+      "/main.js",
+      "/offline-worker.js",
+      "/acquisition-worker.js",
+      "/routing-worker.js",
+      "/plugin-worker.js",
+      "/wasm/atlas_renderer_bg.wasm",
+      "/wasm/atlas_routing_wasm_bg.wasm",
+      ...chunks,
+    ];
+    const lazyAssets = [
+      "/compose.html",
+      "/compose.js",
+      "/chat-panel.js",
+      "/spreadsheet-worker.js",
+      "/chat-data-worker.js",
+      "/chat-code-worker.js",
+      "/wasm/quickjs.wasm",
+      ...assets.map((a) => a.url),
+    ];
+    const hasher = new Bun.CryptoHasher("sha256");
+    for (const rel of [...shellAssets, ...lazyAssets]) {
+      const disk = resolve(directory, rel === "/" ? "index.html" : rel.slice(1));
+      if (await Bun.file(disk).exists()) {
+        hasher.update(rel);
+        hasher.update(await Bun.file(disk).arrayBuffer());
+      }
+    }
+    const cacheName = `atlas-shell-${hasher.digest("hex").slice(0, 12)}`;
+    const swTemplate = await Bun.file(resolve(root, "apps/web/sw.js")).text();
+    const swBuilt = swTemplate
+      .replace(
+        /\/\*__ATLAS_SW_CACHE__\*\/\s*[^;]+/,
+        JSON.stringify(cacheName),
+      )
+      .replace(
+        /\/\*__ATLAS_SW_SHELL__\*\/\s*\[[\s\S]*?\]/,
+        JSON.stringify(shellAssets, null, 2),
+      )
+      .replace(
+        /\/\*__ATLAS_SW_LAZY__\*\/\s*\[[\s\S]*?\]/,
+        JSON.stringify(lazyAssets, null, 2),
+      );
+    await Bun.write(resolve(directory, "sw.js"), swBuilt);
+  }
   console.log(`Built standalone ${kind} assets in ${directory}`);
   return directory;
 }

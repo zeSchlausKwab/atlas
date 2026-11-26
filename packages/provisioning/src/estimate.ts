@@ -165,6 +165,7 @@ export function estimatePreparation(
   for (const mode of s.profiles) add(`${mode} routing & isochrones`, 0.5, 3);
   if (s.search) add("Location & address search", 0.15, 1.5);
   if (s.reverse) add("Nearest-street index", 0.05, 0.5);
+  if (s.aiScene) add("AI scene · bridges, islands and water", 0.002, 0.06);
   if (s.peaks) add("Peak queries", 0.001, 0.02);
   for (const kind of s.featureKinds) {
     if (kind === "boundaries") {

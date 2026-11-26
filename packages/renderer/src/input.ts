@@ -164,8 +164,10 @@ export class MapInput {
           R: "reset",
         };
         const shift = shifts[event.key],
-          command = commands[event.key];
+          command = commands[event.key],
+          modified = event.metaKey || event.ctrlKey || event.altKey;
         if (command) {
+          if ((event.key === "r" || event.key === "R") && modified) return;
           event.preventDefault();
           actions.command(command);
         } else if (shift) {
@@ -173,7 +175,7 @@ export class MapInput {
           if (event.metaKey || event.ctrlKey || event.shiftKey)
             actions.orbit(shift[0] / 4, shift[1] / 4);
           else actions.pan(-shift[0], -shift[1]);
-        } else if (["+", "=", "-"].includes(event.key)) {
+        } else if (["+", "=", "-"].includes(event.key) && !modified) {
           event.preventDefault();
           actions.zoom(event.key === "-" ? -1 : 1, 0, 0);
         }

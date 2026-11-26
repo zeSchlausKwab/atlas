@@ -1,3 +1,8 @@
+import {
+  MAX_CHAT_IMAGES,
+  validInlineImage,
+} from "../../packages/chat/src/image";
+
 const UPSTREAM = "https://api.deepseek.com/chat/completions";
 interface Options {
   key?: string;
@@ -36,13 +41,28 @@ export function chatProxy(options: Options = {}) {
     const signal = request.signal;
     try {
       const input = await request.json();
+      let images = 0, screenshots = 0;
+      const pendingScreenshots = new Set<string>();
       if (
         !Array.isArray(input.messages) ||
         input.messages.length < 1 ||
         !input.messages.every(
-          (m: any) =>
-            ["system", "user", "assistant", "tool"].includes(m?.role) &&
-            (m.content === null || typeof m.content === "string"),
+          (m: any) => {
+            if (!["system", "user", "assistant", "tool"].includes(m?.role)) return false;
+            if (m.role !== "tool") pendingScreenshots.clear();
+            if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
+              for (const call of m.tool_calls)
+                if (call?.function?.name === "map_screenshot" && typeof call.id === "string" && call.id)
+                  pendingScreenshots.add(call.id);
+            }
+            const isScreenshot = m.role === "tool" && pendingScreenshots.delete(m.tool_call_id);
+            if (m.content === null || typeof m.content === "string") return true;
+            const allowed = m.role === "user" ? ++images <= MAX_CHAT_IMAGES : isScreenshot && ++screenshots === 1;
+            return allowed && Array.isArray(m.content) && m.content.length === 2 &&
+              m.content[0]?.type === "text" && typeof m.content[0].text === "string" &&
+              m.content[1]?.type === "image_url" && m.content[1].image_url?.detail === "high" &&
+              validInlineImage(m.content[1].image_url.url);
+          },
         ) ||
         !Array.isArray(input.tools) ||
         !input.tools.every(

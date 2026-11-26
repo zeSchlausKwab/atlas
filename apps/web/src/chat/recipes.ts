@@ -87,7 +87,12 @@ export class ChatRecipes {
           steps: result.steps,
         },
       );
-      if (previous.layer) this.layers.undo(previous.layer);
+      if (
+        previous.layer &&
+        (!this.layers.getSnapshot ||
+          this.layers.getSnapshot().some((l) => l.id === previous.layer))
+      )
+        this.layers.undo(previous.layer);
       this.update(recipe, {
         running: false,
         parameters: result.parameters,

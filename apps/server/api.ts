@@ -21,11 +21,12 @@ export function createApiHandler(
     if (request.method !== "POST")
       return error("Use POST for map operations", 405);
     let body: any;
+    const maxBody = operation === "chat_tools" ? 2 * 1024 * 1024 : 16384;
     try {
-      if (Number(request.headers.get("Content-Length")) > 16384)
+      if (Number(request.headers.get("Content-Length")) > maxBody)
         return error("Request too large", 413);
       const raw = await request.text();
-      if (new TextEncoder().encode(raw).length > 16384)
+      if (new TextEncoder().encode(raw).length > maxBody)
         return error("Request too large", 413);
       body = JSON.parse(raw);
       // Keep v1 built-in URLs compatible. Extensions must pin their contract and code identity.

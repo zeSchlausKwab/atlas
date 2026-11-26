@@ -6,6 +6,8 @@ import {
   type Plugin,
 } from "../../operations/src/registry";
 import { ChatDataRuntime } from "./data";
+import { automaticSceneSpecs } from "../../scene/src/tools";
+import { hasAutoScene } from "../../scene/src/automatic";
 import { chatSpecs } from "./tool-specs";
 import { collection } from "./geometry";
 
@@ -17,6 +19,7 @@ const local = new Set([
   "map_draw",
   "map_view",
   "map_style",
+  "map_screenshot",
   "map_undo",
   "chart_show",
   "chart_remove",
@@ -51,7 +54,12 @@ export class ChatServer {
   plugin(): Plugin {
     const ajv = new Ajv({ strict: false, ownProperties: true });
     const schemas = new Map(
-      chatSpecs
+      [
+        ...chatSpecs,
+        ...(hasAutoScene(this.engine.reader.index.manifest)
+          ? automaticSceneSpecs
+          : []),
+      ]
         .filter(([id]) => !local.has(id) && !id.startsWith("acquisition_"))
         .map(([id, , schema]) => [id, ajv.compile(schema)]),
     );
@@ -128,30 +136,32 @@ export class ChatServer {
         }
         // Respect the same operator switches as the standalone tools, on every call.
         const dependencies =
-          tool === "workspace_prepare"
-            ? [
-                tool,
-                ...args.families.map((f: string) =>
-                  f === "locations"
-                    ? "search"
-                    : f === "objects"
-                      ? "source_catalog"
-                      : f === "boundaries"
+          tool === "street_pattern"
+            ? ["search", "features", "workspace_prepare", "workspace_query"]
+            : tool === "workspace_prepare"
+              ? [
+                  tool,
+                  ...args.families.map((f: string) =>
+                    f === "locations"
+                      ? "search"
+                      : f === "objects"
+                        ? "source_catalog"
+                        : f === "boundaries"
+                          ? "boundary_search"
+                          : "features",
+                  ),
+                ]
+              : this.engine.registry.describe(tool)
+                ? [tool]
+                : tool === "place_geometry"
+                  ? [
+                      args.family === "boundaries"
                         ? "boundary_search"
                         : "features",
-                ),
-              ]
-            : this.engine.registry.describe(tool)
-              ? [tool]
-              : tool === "place_geometry"
-                ? [
-                    args.family === "boundaries"
-                      ? "boundary_search"
-                      : "features",
-                  ]
-                : tool === "__catalog"
-                  ? ["workspace_catalog"]
-                  : ["workspace_query"];
+                    ]
+                  : tool === "__catalog"
+                    ? ["workspace_catalog"]
+                    : ["workspace_query"];
         for (const id of dependencies) {
           const d = this.engine.registry.describe(id);
           if (!d?.enabled)
@@ -194,11 +204,21 @@ export class ChatServer {
           start = performance.now();
         let result: any;
         if (tool === "__catalog")
-          result = { definitions: r.definitions(), expiresAt: s.expires };
+          result = {
+            definitions: r.definitions(),
+            tools: [...schemas.keys()],
+            expiresAt: s.expires,
+          };
         else if (tool === "__snapshot") result = r.snapshot(args.result);
         else if (tool === "__resolve") result = await r.resolve(args.result);
-        else if (tool === "__save")
+        else if (tool === "__save") {
+          const metaBytes = new TextEncoder().encode(
+            JSON.stringify(args.meta),
+          ).length;
+          if (metaBytes > 64 * 1024)
+            throw new OperationError("Result metadata exceeds 64 KiB limit", 400);
           result = r.results.save(args.collection, args.meta);
+        }
         else if (tool === "__chart") result = r.chart(args);
         else if (tool === "__select")
           result = r.select(args.result, args.indexes);

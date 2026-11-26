@@ -156,6 +156,23 @@ export class CoveredTiles {
     const r = this.reader.tilesCached(...args);
     return { complete: r.complete, blocks: this.filter(r.blocks) };
   }
+  inspectCachedTiles(...args: Parameters<AtlasReader["inspectCachedTiles"]>) {
+    const r = this.reader.inspectCachedTiles(...args);
+    return {
+      ...r,
+      blocks: this.filter(r.blocks),
+      ownsKey: (key: string, x: number, y: number) => {
+        const n = 2 ** args[0],
+          cell = rectangle(x / n, y / n, (x + 1) / n, (y + 1) / n);
+        const layer = tileLayer(key);
+        return (
+          layer
+            ? [this.parts.get(layer)]
+            : args[5].map((l) => this.parts.get(l))
+        ).some((mask) => mask && intersects(mask, cell));
+      },
+    };
+  }
   async tiles(...args: Parameters<AtlasReader["tiles"]>) {
     return this.filter(await this.reader.tiles(...args));
   }

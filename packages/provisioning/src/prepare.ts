@@ -2,6 +2,7 @@ import {
   includesAdminLevel,
   boundarySelectionNote,
 } from "../../boundaries/src/selection";
+import { writeSceneExcerpt } from "../../scene/src/select";
 import { ObjectWriter } from "../../objects/src/build";
 import {
   objectRecords,
@@ -222,7 +223,9 @@ export async function preparePackage(
       }
       await boundaries.finish();
     }
+    if (s.aiScene) await writeSceneExcerpt(reader, s.polygon, signal, writer);
     for (const b of plan.blocks) {
+      if (b.key.startsWith("ai-scene/")) continue;
       // Included in the acquisition plan as dependencies, consumed by their root builder.
       if (
         (b.key.startsWith("search/") &&
@@ -417,6 +420,7 @@ export async function preparePackage(
         caps.push("address-search");
     }
     if (writer.has("search/streets")) caps.push("reverse-street");
+    if (writer.has("ai-scene/index")) caps.push("ai-scene");
     if (writer.has("query/peaks")) caps.push("peak-query");
     if (featureKinds.length) caps.push("feature-extraction");
     if (featureKinds.includes("objects")) {
@@ -438,7 +442,7 @@ export async function preparePackage(
       ...m,
       // Pixel tiles retain their native extent; the selection clips display coverage.
       rasters: rasters.length ? rasters : undefined,
-      families: m.families ? [] : undefined,
+      families: m.families || s.aiScene ? [] : undefined,
       name: s.name.trim(),
       bounds: bounds(s.polygon),
       minZoom: s.minZoom,

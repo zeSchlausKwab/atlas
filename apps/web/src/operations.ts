@@ -31,7 +31,12 @@ import type {
 } from "../../../packages/routing/src/index";
 import type { FeatureQuery } from "../../../packages/features/src/index";
 import type { Selection } from "../../../packages/offline/src/index";
-export type Capability = "routing" | "search" | "queries" | "features";
+export type Capability =
+  | "routing"
+  | "search"
+  | "queries"
+  | "features"
+  | "ai-scene";
 const purposes: Record<Operation, Capability | undefined> = {
   route: "routing",
   isochrone: "routing",
@@ -56,7 +61,13 @@ export class OperationSession {
     this.selectedProfile = value;
   }
   mode: "device" | "server" = "device";
-  enabled = new Set<Capability>(["routing", "search", "queries", "features"]);
+  enabled = new Set<Capability>([
+    "routing",
+    "search",
+    "queries",
+    "features",
+    "ai-scene",
+  ]);
   apiBytes = 0;
   apiRequests = 0;
   private dead = false;

@@ -1,3 +1,5 @@
+import type { ImageMessagePart } from "./image";
+
 export interface ToolDefinition {
   type: "function";
   function: {
@@ -11,13 +13,15 @@ export interface ToolCall {
   type: "function";
   function: { name: string; arguments: string };
 }
-export interface WireMessage {
-  role: "system" | "user" | "assistant" | "tool";
-  content: string | null;
+export type WireMessage = (
+  | { role: "user"; content: string | ImageMessagePart[] }
+  | { role: "tool"; content: string | ImageMessagePart[] }
+  | { role: "assistant" | "system"; content: string | null }
+) & {
   reasoning_content?: string;
   tool_calls?: ToolCall[];
   tool_call_id?: string;
-}
+};
 export interface Completion {
   content: string;
   reasoning?: string;

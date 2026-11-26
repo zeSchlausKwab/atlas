@@ -98,6 +98,7 @@ const builtIn = (id: string) =>
     "features",
     "boundaries",
     "boundary-display",
+    "ai-scene",
     "objects",
     "query",
   ].includes(id);
@@ -144,6 +145,8 @@ export function familyCatalog(m: Omit<Manifest, "snapshot">): DataFamily[] {
     )
   )
     add("search", "search/", "atlas-search");
+  if (m.capabilities.includes("ai-scene"))
+    add("ai-scene", "ai-scene/", "atlas-water-scene");
   if (m.capabilities.includes("peak-query"))
     add("query", "query/", "atlas-query");
   for (const family of ["features", "objects", "boundaries"])

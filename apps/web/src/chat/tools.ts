@@ -1,4 +1,15 @@
-import type { RemoteOperations } from "../../../../packages/operations/src/index";
+import { traceScanColor, type ScanPixels } from "./image-colors";
+import {
+  imageSpecs,
+  registerImage,
+  traceImage,
+  type Registration,
+} from "./image-trace";
+import type { ImageInfo } from "./image";
+import { addressesFromSheet, geocodeAddresses, routeWaypoints, waypointSpecs, type WaypointProgress } from "./waypoints";
+import { sheetInfo, sheetRowsSpec, type ChatSheet } from "./spreadsheet";
+import { ChatActivity } from "./activity";
+import type { RemoteOperations, OperationInputs } from "../../../../packages/operations/src/index";
 import { chatSpecs } from "../../../../packages/chat/src/tool-specs";
 import type { BrowserAcquisition } from "../acquisition-client";
 import { ChatRecipes } from "./recipes";
@@ -24,10 +35,33 @@ import { ChatInsights } from "./insights";
 import { ChatLayers } from "./layers";
 import { CodeClient } from "./code-client";
 import { hasRegion } from "../../../../packages/scene/src/regional";
-import { sceneSpecs } from "../../../../packages/scene/src/tools";
+import { hasAutoScene } from "../../../../packages/scene/src/automatic";
+import {
+  sceneSpecs,
+  automaticSceneSpecs,
+} from "../../../../packages/scene/src/tools";
 export class ChatTools implements AgentTools {
+  private screenshots = new Map<string, string>();
+  latestScreenshot?: { id: string; url: string };
+  screenshotPixels(id: string) {
+    return this.screenshots.get(id);
+  }
+  readonly images = new Map<
+    string,
+    { info: ImageInfo; pixels: ScanPixels; alignment?: Registration }
+  >();
+  attachImage(info: ImageInfo, pixels: ScanPixels) {
+    this.images.set(info.id, { info, pixels });
+    this.definitionsCache = undefined;
+  }
+  readonly sheets = new Map<string, ChatSheet>();
+  attach(sheet: ChatSheet) {
+    this.sheets.set(sheet.id, sheet);
+    this.definitionsCache = undefined;
+  }
   readonly code = new CodeClient();
   readonly data: ChatDataClient;
+  readonly activity: ChatActivity;
   readonly layers: ChatLayers;
   readonly insights: ChatInsights;
   readonly recipes: ChatRecipes;
@@ -46,6 +80,7 @@ export class ChatTools implements AgentTools {
     remotes?: Array<RemoteOperations | undefined>,
   ) {
     this.data = new ChatDataClient(readers, offline, onTransfer, remotes);
+    this.activity = new ChatActivity(map);
     this.layers = new ChatLayers(map);
     this.insights = new ChatInsights(this.data, this.layers);
     this.recipes = new ChatRecipes(this.data, this.layers);
@@ -80,6 +115,7 @@ export class ChatTools implements AgentTools {
         "Wait for the current chart or recipe to finish before switching tools.",
       );
     await this.data.configure(mode, index, signal);
+    this.activity.clear();
     this.insights.clear();
     this.recipes.clear();
     this.definitionsCache = undefined;
@@ -108,6 +144,7 @@ export class ChatTools implements AgentTools {
           "Only when the request refers to here/analysis area/selected area; named places override it.",
         missingScope: "Ask the user which place or area.",
       },
+      worksheets: [...this.sheets.values()].map(sheetInfo),
       viewportBounds: this.map.viewBounds(),
       selectedBounds: this.selectedBounds ?? null,
       zoom: this.map.zoom,
@@ -120,6 +157,12 @@ export class ChatTools implements AgentTools {
         name: r.index.manifest.name,
         snapshot: r.index.manifest.snapshot,
         sourceRevision: r.index.manifest.source.sha256,
+        ...(hasAutoScene(r.index.manifest)
+          ? {
+              aiScene:
+                "Use scene_find for region-wide bridge and island evidence, then scene_sketch and map_draw.",
+            }
+          : {}),
         ...(this.mode === "device" && hasRegion(r.index.manifest)
           ? {
               regionalScene:
@@ -132,7 +175,10 @@ export class ChatTools implements AgentTools {
         semantics: r.index.manifest.semantics,
         featureSchema: r.index.manifest.featureSchema ?? 1,
       })),
-      routingAvailable: !!this.router,
+      routingAvailable:
+        this.mode === "server"
+          ? !!this.readers[this.data.serverIndex]?.index.manifest.transport
+          : !!this.router,
       recipes: this.recipes.getSnapshot().map((r) => ({
         recipe: r.recipe,
         title: r.definition.title,
@@ -188,27 +234,45 @@ export class ChatTools implements AgentTools {
       })),
       ...[
         ...chatSpecs,
+        ...(this.images.size ? imageSpecs : []),
+        ...waypointSpecs,
+        ...(this.sheets.size ? [sheetRowsSpec] : []),
+        ...((this.mode === "server"
+          ? [this.readers[this.data.serverIndex]!]
+          : this.readers
+        ).some((r) => hasAutoScene(r.index.manifest))
+          ? automaticSceneSpecs
+          : []),
         ...(this.mode === "device" &&
         this.readers.some((r) => hasRegion(r.index.manifest))
           ? sceneSpecs
           : []),
-      ].map(([name, description, parameters]) => ({
-        type: "function" as const,
-        function: {
-          name,
-          description:
-            this.mode === "server" &&
-            !name.startsWith("acquisition_") &&
-            !name.startsWith("map_") &&
-            !name.startsWith("chart_") &&
-            name !== "run_code"
-              ? description
-                  .replaceAll("on this device", "on the selected server")
-                  .replaceAll("locally", "in this session")
-              : description,
-          parameters,
-        },
-      })),
+      ]
+        .filter(
+          ([name]) =>
+            name !== "street_pattern" ||
+            this.mode === "device" ||
+            this.data.server?.supportedTools.has(name),
+        )
+        .map(([name, description, parameters]) => ({
+          type: "function" as const,
+          function: {
+            name,
+            description:
+              this.mode === "server" &&
+              !name.startsWith("acquisition_") &&
+              !name.startsWith("map_") &&
+              !name.startsWith("chart_") &&
+              !name.startsWith("image_") &&
+              name !== "spreadsheet_rows" &&
+              name !== "run_code"
+                ? description
+                    .replaceAll("on this device", "on the selected server")
+                    .replaceAll("locally", "in this session")
+                : description,
+            parameters,
+          },
+        })),
     ];
     const ajv = new Ajv({ strict: false, ownProperties: true });
     for (const d of definitions)
@@ -216,11 +280,67 @@ export class ChatTools implements AgentTools {
     this.definitionsCache = definitions;
     return definitions;
   }
+  private sheet(id: string) {
+    const exact = this.sheets.get(id);
+    if (exact) return exact;
+    const matches = [...this.sheets.values()].filter(
+      (s) => s.sheet === id || s.name === id,
+    );
+    if (matches.length === 1) return matches[0]!;
+    const options = [...this.sheets.values()]
+      .map((s) => s.sheet + " (" + s.id + ")")
+      .join(", ");
+    throw Error("Choose an unambiguous worksheet from: " + options);
+  }
+  private sourceSnapshots() {
+    return (
+      this.mode === "server"
+        ? [this.readers[this.data.serverIndex]!]
+        : this.readers
+    ).map((r) => r.index.manifest.snapshot);
+  }
+  private async hostOperation<K extends "search" | "route">(
+    name: K,
+    args: OperationInputs[K],
+    signal: AbortSignal,
+  ) {
+    if (this.offline())
+      throw Error("Turn off Cache only to query the selected server.");
+    const server = this.data.server!;
+    const reply = await server.remote.call(name, args, signal);
+    server.sourceBytes += reply.execution.sourceBytes;
+    server.responseBytes += reply.execution.responseBytes;
+    return reply.result;
+  }
   async execute(
     name: string,
     args: unknown,
     signal: AbortSignal,
     progress: (text: string) => void = () => {},
+  ) {
+    const id = this.activity.start(name, args);
+    try {
+      const value = await this.executeTool(name, args, signal, (message, update) => {
+        this.activity.progress(id, message, update);
+        progress(message);
+      });
+      this.activity.finish(id, "done", value);
+      return value;
+    } catch (err) {
+      this.activity.finish(
+        id,
+        signal.aborted ? "cancelled" : "failed",
+        undefined,
+        String(err),
+      );
+      throw err;
+    }
+  }
+  private async executeTool(
+    name: string,
+    args: unknown,
+    signal: AbortSignal,
+    progress: WaypointProgress = () => {},
   ) {
     signal.throwIfAborted();
     await this.definitions(signal);
@@ -235,11 +355,16 @@ export class ChatTools implements AgentTools {
     const i = args as any,
       before = this.sourceBytes,
       responseBefore = this.data.server?.responseBytes ?? 0,
+      serverSourceBefore = this.data.server?.sourceBytes ?? 0,
       started = performance.now();
     const requirePurpose = (p: string) => {
       if (!this.enabled().has(p))
         throw new Error(p + " is disabled in Data settings.");
     };
+    if (name === "street_pattern") {
+      requirePurpose("features");
+      requirePurpose("search");
+    }
     if (name === "workspace_prepare")
       for (const f of i.families)
         requirePurpose(f === "locations" ? "search" : "features");
@@ -247,9 +372,12 @@ export class ChatTools implements AgentTools {
     if (
       name === "place_geometry" ||
       name.startsWith("boundary_") ||
-      name.startsWith("scene_")
+      name === "scene_read" ||
+      name === "scene_geometry"
     )
       requirePurpose("features");
+    if (name === "scene_find" || name === "scene_sketch")
+      requirePurpose("ai-scene");
     if (name === "route" || name === "isochrone") requirePurpose("routing");
     let result: any;
     if (name.startsWith("acquisition_")) {
@@ -264,6 +392,7 @@ export class ChatTools implements AgentTools {
             f.startsWith("features:")
           )
             requirePurpose("features");
+          if (f === "ai-scene") requirePurpose("ai-scene");
           if (f === "query") requirePurpose("queries");
         }
       }
@@ -287,6 +416,99 @@ export class ChatTools implements AgentTools {
         signal,
         progress,
       );
+    } else if (name === "spreadsheet_rows") {
+      const sheet = this.sheet(i.sheet);
+      const offset = i.offset ?? 0;
+      result = {
+        columns: sheet.columns,
+        total: sheet.rows.length,
+        rows: sheet.rows.slice(offset, offset + (i.limit ?? 10)),
+      };
+    } else if (name === "geocode_addresses") {
+      requirePurpose("search");
+      if (!!i.sheet !== !!i.columns || !!i.sheet === !!i.records)
+        throw Error("Supply records, or a worksheet and column mapping.");
+      const sheet = i.sheet ? this.sheet(i.sheet) : undefined;
+      const items = sheet ? addressesFromSheet(sheet, i.columns) : i.records;
+      const { collection, ...report } = await geocodeAddresses(
+        items,
+        i.siteToleranceMeters ?? 30,
+        async (query) => {
+          const input = { query, limit: 30 };
+          if (this.mode === "device")
+            return this.data.call("__address_candidates", input, signal);
+          const found = await this.hostOperation("search", input, signal);
+          return {
+            matches: found.matches,
+            truncated: found.total > found.matches.length,
+          };
+        },
+        signal,
+        progress,
+        sheet?.id,
+      );
+      result = collection.features.length
+        ? {
+            ...(await this.data.call(
+              "__save",
+              {
+                collection,
+                meta: {
+                  operation: name,
+                  snapshots: this.sourceSnapshots(),
+                  scope: "retained-source-data",
+                },
+              },
+              signal,
+            )),
+            ...report,
+          }
+        : report;
+    } else if (name === "route_waypoints") {
+      requirePurpose("routing");
+      if (this.mode === "device" && !this.router)
+        throw Error("This map has no compatible routing graph.");
+      const points = await this.data.call(
+        "__resolve",
+        { result: i.result },
+        signal,
+      );
+      const cancel = () => this.router?.cancel();
+      signal.addEventListener("abort", cancel, { once: true });
+      try {
+        const { collection, ...report } = await routeWaypoints(
+          points.collection,
+          i.close,
+          (start, end) =>
+            this.mode === "device"
+              ? this.router!.route(start, end, i.profile)
+              : this.hostOperation(
+                  "route",
+                  { start, end, profile: i.profile },
+                  signal,
+                ),
+          signal,
+          progress,
+          i.order,
+        );
+        result = await this.data.call(
+          "__save",
+          {
+            collection,
+            meta: {
+              operation: name,
+              input: i.result,
+              profile: i.profile,
+              scope: "retained-source-data",
+              snapshots: this.sourceSnapshots(),
+              ...report,
+            },
+          },
+          signal,
+        );
+      } finally {
+        signal.removeEventListener("abort", cancel);
+      }
     } else if (name === "map_context") result = this.context();
     else if (name === "recipe_define") {
       result = await this.data.call(name, i, signal, progress);
@@ -311,7 +533,10 @@ export class ChatTools implements AgentTools {
           signal,
         );
       progress("Running JavaScript on this device · Stop cancels execution");
-      const output = await this.code.run(i.code, { results }, signal);
+      const sheets = Object.fromEntries(
+        (i.sheets ?? []).map((id: string) => [id, this.sheet(id)]),
+      );
+      const output = await this.code.run(i.code, { results, sheets }, signal);
       signal.throwIfAborted();
       const parents = Object.values(results).map((r: any) => r.meta);
       result = {
@@ -335,6 +560,99 @@ export class ChatTools implements AgentTools {
             signal,
           ),
         );
+    } else if (name === "street_pattern" && i.draw) {
+      result = await this.data.call(name, i, signal, progress);
+      const saved = await this.data.call(
+        "__resolve",
+        { result: result.result },
+        signal,
+      );
+      signal.throwIfAborted();
+      const layer = this.layers.add(
+        saved.collection,
+        "Street directions · " + i.radiusMeters + " m",
+        "#397cc0",
+        result.result,
+        saved.meta.style,
+        saved.meta.legend,
+        saved.meta,
+      );
+      if (result.count) this.layers.fit(layer.layer);
+      result = { ...result, layer: layer.layer };
+    } else if (name.startsWith("image_")) {
+      const image = this.images.get(i.image);
+      if (!image)
+        throw Error("Unknown image. Use the ID of an attachment in this chat.");
+      if (name === "image_register") {
+        const alignment = registerImage(i.controls);
+        image.alignment = alignment;
+        result = {
+          image: i.image,
+          landmarks: alignment.controls.length,
+          fitRmsMeters: alignment.fitRmsMeters,
+          note:
+            alignment.fitRmsMeters === null
+              ? "Three landmarks determine the fit. Accuracy is unmeasured."
+              : "Fit residual measures agreement at landmarks. Placement elsewhere is approximate.",
+        };
+      } else {
+        if (!image.alignment)
+          throw Error("Align this image with image_register first.");
+        const provenance = {
+          method: "Approximate scan tracing",
+          image: image.info,
+          controls: image.alignment.controls,
+          fitRmsMeters: image.alignment.fitRmsMeters,
+        };
+        if (name === "image_trace_color") {
+          const { collection, sampledColor, omitted } = traceScanColor(
+            image.pixels,
+            image.alignment,
+            i,
+            image.info.name,
+          );
+          result = { sampledColor, omitted, count: collection.features.length };
+          if (collection.features.length)
+            Object.assign(
+              result,
+              this.layers.add(
+                collection,
+                i.title,
+                sampledColor,
+                undefined,
+                { fillOpacity: 0.65, strokeWidth: 0.6 },
+                [],
+                {
+                  ...provenance,
+                  sample: i.sample,
+                  region: i.region,
+                  tolerance: i.tolerance ?? 32,
+                },
+              ),
+            );
+        } else {
+          const fc = traceImage(image.info, image.alignment, i.paths);
+          result = this.layers.add(
+            fc,
+            i.title,
+            i.color,
+            undefined,
+            { labelProperty: "label" },
+            [],
+            provenance,
+          );
+        }
+      }
+    } else if (name === "map_screenshot") {
+      const { url, ...frame } = this.map.captureScreenshot();
+      const captureId = crypto.randomUUID();
+      this.screenshots.set(captureId, url);
+      if (this.screenshots.size > 12) {
+        const oldest = this.screenshots.keys().next().value;
+        if (oldest) this.screenshots.delete(oldest);
+      }
+      this.latestScreenshot = { id: captureId, url };
+      result = { captureId, ...frame, bounds: this.map.viewBounds() };
     } else if (name === "map_draw") {
       if (!!i.result === !!i.geojson)
         throw new Error("Provide either result or geojson");
@@ -347,7 +665,7 @@ export class ChatTools implements AgentTools {
         i.title,
         i.color,
         i.result,
-        i.style ?? saved.meta?.style,
+        { ...saved.meta?.style, ...i.style },
         i.legend ?? saved.meta?.legend,
         saved.meta,
       );
@@ -460,12 +778,17 @@ export class ChatTools implements AgentTools {
           !name.startsWith("map_") &&
           !name.startsWith("acquisition_") &&
           name !== "run_code" &&
+          !name.startsWith("image_") &&
+          name !== "spreadsheet_rows" &&
           !name.startsWith("chart_")
             ? "server"
             : "device",
         computeMs: performance.now() - started,
         sourceBytes:
-          result?.execution?.sourceBytes ?? this.sourceBytes - before,
+          result?.execution?.sourceBytes ??
+          (this.mode === "server"
+            ? (this.data.server?.sourceBytes ?? 0) - serverSourceBefore
+            : this.sourceBytes - before),
         ...(this.mode === "server"
           ? {
               responseBytes:
@@ -476,6 +799,12 @@ export class ChatTools implements AgentTools {
     };
   }
   async clear(signal: AbortSignal) {
+    this.screenshots.clear();
+    this.latestScreenshot = undefined;
+    this.sheets.clear();
+    this.images.clear();
+    this.definitionsCache = undefined;
+    this.activity.clear();
     this.map.endPicking("chat-inspect");
     this.recipes.clear();
     this.insights.clear();
@@ -483,6 +812,11 @@ export class ChatTools implements AgentTools {
     await this.data.call("__clear", {}, signal);
   }
   destroy() {
+    this.screenshots.clear();
+    this.latestScreenshot = undefined;
+    this.sheets.clear();
+    this.images.clear();
+    this.activity.destroy();
     this.insights.destroy();
     this.code.destroy();
     this.router?.cancel();

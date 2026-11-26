@@ -15,6 +15,7 @@ export const TOOL_PURPOSES = [
   "search",
   "queries",
   "features",
+  "ai-scene",
 ] as const;
 export type ToolPurpose = (typeof TOOL_PURPOSES)[number];
 export interface Presentation {

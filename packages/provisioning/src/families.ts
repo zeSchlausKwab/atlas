@@ -26,6 +26,11 @@ export const CAPABILITY_CHOICES = [
   })),
   { id: "search", label: "Place & address search", group: "Analysis" },
   { id: "reverse", label: "Coordinates → nearest street", group: "Analysis" },
+  {
+    id: "ai-scene",
+    label: "AI scene · bridges, islands & water",
+    group: "Analysis",
+  },
   { id: "peaks", label: "Peak queries", group: "Analysis" },
   { id: "features", label: "Feature extraction", group: "Analysis" },
   { id: "boundaries", label: "Administrative boundaries", group: "Analysis" },
@@ -44,6 +49,7 @@ export function installedCapabilities(m: Manifest): string[] {
     ),
     ...(m.capabilities.includes("location-search") ? ["search"] : []),
     ...(m.capabilities.includes("reverse-street") ? ["reverse"] : []),
+    ...(m.capabilities.includes("ai-scene") ? ["ai-scene"] : []),
     ...(m.capabilities.includes("peak-query") ? ["peaks"] : []),
     ...((m.featureKinds ?? []).some((k) =>
       LEGACY_FEATURE_KINDS.includes(k as any),
@@ -67,6 +73,7 @@ export function blockFamily(key: string): string | undefined {
   if (key.startsWith("boundary-display/")) return "boundary-display";
   if (key.startsWith("boundaries/")) return "boundaries";
   if (key.startsWith("objects/")) return "objects";
+  if (key.startsWith("ai-scene/")) return "ai-scene";
   if (key.startsWith("query/peaks")) return "peaks";
 }
 export function familySelection(
@@ -101,6 +108,7 @@ export function familySelection(
     search: has("search"),
     reverse: has("reverse"),
     peaks: has("peaks"),
+    ...(has("ai-scene") ? { aiScene: true } : {}),
     featureKinds: [
       ...(has("features") ? LEGACY_FEATURE_KINDS : []),
       ...(has("boundaries") ? ["boundaries" as const] : []),

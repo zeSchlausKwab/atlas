@@ -17,6 +17,7 @@ export function canCompactWorld(s: PackageSelection) {
     !s.profiles.length &&
     !s.search &&
     !s.reverse &&
+    !s.aiScene &&
     !s.peaks &&
     !s.streetNames &&
     !s.pois

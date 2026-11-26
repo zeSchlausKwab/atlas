@@ -66,6 +66,7 @@ export function planCachedBuild(selection: PackageSelection): CachedBuildPlan {
   const y0 = Math.floor(nw[1] * n),
     y1 = Math.min(n - 1, Math.floor(se[1] * n));
   if (
+    selection.aiScene ||
     selection.ocean ||
     (x1 - x0 + 1) * (y1 - y0 + 1) > 16 ||
     candidateTiles > 100000

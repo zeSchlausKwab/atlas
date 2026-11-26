@@ -1,11 +1,17 @@
+import { hasAutoScene } from "../../../../packages/scene/src/automatic";
 import { hasRegion } from "../../../../packages/scene/src/regional";
+import { project } from "../../../../packages/format/src/index";
+import {
+  worldToScreen,
+  type Camera,
+} from "../../../../packages/renderer/src/camera";
 import type { RemoteOperations } from "../../../../packages/operations/src/index";
 import type { BrowserAcquisition } from "../acquisition-client";
 import { RecipePanel } from "./recipe-panel";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   AssistantRuntimeProvider,
   useExternalStoreRuntime,
@@ -26,6 +32,9 @@ import type {
   ReadEvent,
 } from "../../../../packages/format/src/reader";
 import { InsightsPanel } from "./insights-panel";
+import { MAX_CHAT_IMAGES } from "../../../../packages/chat/src/image";
+import { AttachmentPicker, type ChatAttachment } from "./attachment-picker";
+import { sheetInfo } from "./spreadsheet";
 import { ChatTools } from "./tools";
 const duration = (ms: number) =>
   ms < 1000
@@ -100,6 +109,9 @@ function TraceData({ title, value }: { title: string; value: unknown }) {
     </details>
   );
 }
+const ScreenshotContext = createContext<
+  ((id: string) => string | undefined) | undefined
+>(undefined);
 function ToolCall({
   toolName,
   args,
@@ -108,6 +120,7 @@ function ToolCall({
   isError,
   artifact,
 }: ToolCallMessagePartProps) {
+  const screenshotLookup = useContext(ScreenshotContext);
   let input: unknown = args;
   try {
     if (argsText) input = JSON.parse(argsText);
@@ -156,6 +169,15 @@ function ToolCall({
       )}
       {r?.count !== undefined && <p>{r.count.toLocaleString()} results</p>}
       {r?.error && <p role="alert">{r.error}</p>}
+      {toolName === "map_screenshot" &&
+        r?.captureId &&
+        screenshotLookup?.(r.captureId) && (
+          <img
+            className="chat-map-screenshot"
+            src={screenshotLookup(r.captureId)}
+            alt="Map screenshot sent to Atlas"
+          />
+        )}
       <TraceData title="Arguments" value={input} />
       {result !== undefined && <TraceData title="Response" value={result} />}
     </details>
@@ -236,6 +258,10 @@ export function mountChat(
   const root = createRoot(element);
   function Panel() {
     const state = useSyncExternalStore(agent.subscribe, agent.getSnapshot);
+    const activity = useSyncExternalStore(
+      tools.activity.subscribe,
+      tools.activity.getSnapshot,
+    );
     const layers = useSyncExternalStore(
       tools.layers.subscribe,
       tools.layers.getSnapshot,
@@ -251,6 +277,9 @@ export function mountChat(
         "Name a place in your request, or explicitly ask about here.",
       ),
       [picking, setPicking] = useState(false);
+    const [attachment, setAttachment] = useState<ChatAttachment>();
+    const [readingFile, setReadingFile] = useState(false);
+    const [pickerKey, setPickerKey] = useState(0);
     const [problem, setProblem] = useState("");
     const [serverMode, setServerMode] = useState(() => {
       try {
@@ -266,8 +295,18 @@ export function mountChat(
       !serverMode && readers.some((r) => hasRegion(r.index.manifest));
     const [executionReady, setExecutionReady] = useState(!serverMode);
     const [serverIndex, setServerIndex] = useState(tools.data.serverIndex);
+    const showAutomaticPrompt = (
+      serverMode ? [readers[serverIndex]!] : readers
+    ).some((r) => r && hasAutoScene(r.index.manifest));
     const [changingMode, setChangingMode] = useState(false);
     const modeAbort = useRef<AbortController | null>(null);
+    const executionLabel = changingMode
+      ? "Connecting map tools…"
+      : !executionReady
+        ? "Map tools unavailable"
+        : serverMode
+          ? "Tools on server"
+          : "Tools on this device";
     const changeMode = async (checked: boolean, index = serverIndex) => {
       modeAbort.current?.abort();
       const controller = new AbortController();
@@ -336,19 +375,82 @@ export function mountChat(
     useEffect(() => {
       setDataBytes(tools.sourceBytes - byteBaseline.current);
     }, [state]);
+    const sendMessage = async (text: string) => {
+      if (
+        !text.trim() ||
+        readingFile ||
+        state.running ||
+        recipeRunning ||
+        changingMode ||
+        !executionReady
+      )
+        return;
+      if (!attachment) {
+        await agent.send(text);
+        return;
+      }
+      if ("dataUrl" in attachment) {
+        if (tools.images.size >= MAX_CHAT_IMAGES) {
+          setProblem("Start a new chat to attach another image.");
+          return;
+        }
+        const { dataUrl, pixels, ...info } = attachment;
+        tools.attachImage(info, pixels);
+        setAttachment(undefined);
+        setPickerKey((v) => v + 1);
+        setProblem("");
+        await agent.send(
+          text + "\n\nAttached image (data): " + JSON.stringify(info),
+          text +
+            "\n\n📎 " +
+            info.name +
+            " · " +
+            info.width +
+            " × " +
+            info.height,
+          dataUrl,
+        );
+        return;
+      }
+      if (tools.sheets.size >= 8) {
+        setProblem("Start a new chat to attach more than eight worksheets.");
+        return;
+      }
+      tools.attach(attachment);
+      setAttachment(undefined);
+      setPickerKey((v) => v + 1);
+      setProblem("");
+      await agent.send(
+        text +
+          "\n\nAttached worksheet (data): " +
+          JSON.stringify(sheetInfo(attachment)),
+        text +
+          "\n\n📎 " +
+          attachment.name +
+          " · " +
+          attachment.sheet +
+          " · " +
+          attachment.rows.length +
+          " rows",
+      );
+    };
     const runtime = useExternalStoreRuntime<ChatMessage>({
       messages: state.messages,
       convertMessage: convert,
       isRunning: state.running,
       isDisabled:
-        !available || recipeRunning || changingMode || !executionReady,
+        readingFile ||
+        !available ||
+        recipeRunning ||
+        changingMode ||
+        !executionReady,
       onNew: async (message) => {
         if (recipeRunning || changingMode || !executionReady) return;
         const text = message.content
           .filter((p) => p.type === "text")
           .map((p) => p.text)
           .join("\n");
-        await agent.send(text);
+        await sendMessage(text);
       },
       onCancel: async () => agent.cancel(),
     });
@@ -438,6 +540,9 @@ export function mountChat(
     };
     const clear = async () => {
       setInspecting(false);
+      setAttachment(undefined);
+      setPickerKey((v) => v + 1);
+      setReadingFile(false);
       agent.clear();
       await tools.clear(new AbortController().signal);
       byteBaseline.current = tools.sourceBytes;
@@ -447,6 +552,7 @@ export function mountChat(
       safely(() => {
         const dump = agent.exportConversation({
           model: { provider: "DeepSeek", model: "deepseek-flash" },
+          activity,
           camera: map.camera,
           insights: tools.insights.getSnapshot(),
           recipes: tools.recipes.getSnapshot(),
@@ -468,6 +574,67 @@ export function mountChat(
       });
     return (
       <AssistantRuntimeProvider runtime={runtime}>
+        {activity.length > 0 &&
+          map.canvas.parentElement &&
+          createPortal(
+            <details className="chat-map-activity" aria-label="Map activity">
+              <summary data-working={activity[0]!.status === "running"}>
+                <strong>Map activity</strong>{" "}
+                <span role="status">
+                  {activity[0]!.title} · {activity[0]!.status}
+                  {activity[0]!.status === "running" && activity[0]!.detail && (
+                    <small className="chat-live-detail">{activity[0]!.detail}</small>
+                  )}
+                </span>
+              </summary>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={tools.activity.visible}
+                  onChange={(e) => tools.activity.show(e.target.checked)}
+                />{" "}
+                Show activity on map
+              </label>
+              {tools.activity.selected !== undefined && (
+                <button onClick={() => tools.activity.select()}>
+                  Return to live activity
+                </button>
+              )}
+              <ol>
+                {activity.map((step) => (
+                  <li key={step.id}>
+                    <button
+                      type="button"
+                      title="Show this step on the map"
+                      aria-pressed={tools.activity.selected === step.id}
+                      disabled={
+                        !step.footprint.bounds && !step.footprint.points?.length
+                      }
+                      onClick={() => tools.activity.focus(step.id)}
+                    >
+                      {step.title} · {step.status}
+                    </button>
+                    <small>
+                      {[
+                        step.detail,
+                        step.footprint.meaning,
+                        step.side,
+                        step.duration === undefined
+                          ? ""
+                          : (step.duration / 1000).toFixed(1) + " s",
+                        step.bytes === undefined
+                          ? ""
+                          : Math.round(step.bytes / 1024) + " KiB read",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </small>
+                  </li>
+                ))}
+              </ol>
+            </details>,
+            map.canvas.parentElement,
+          )}
         {layers.some((l) => l.legend.length) &&
           map.canvas.parentElement &&
           createPortal(
@@ -503,9 +670,7 @@ export function mountChat(
         <div className="chat-heading">
           <h2>Ask the map.</h2>
           <div className="chat-status">
-            <span className="chat-device">
-              ● Tools on {serverMode ? "server" : "this device"}
-            </span>
+            <span className="chat-device">● {executionLabel}</span>
             <span>{status}</span>
           </div>
         </div>
@@ -567,6 +732,20 @@ export function mountChat(
         </details>
         <ThreadPrimitive.Root className="chat-thread">
           <ThreadPrimitive.Viewport className="chat-viewport">
+            {!state.messages.length && showAutomaticPrompt && (
+              <div className="chat-welcome">
+                <button
+                  disabled={!available || changingMode || !executionReady}
+                  onClick={() =>
+                    void sendMessage(
+                      "Find a named island with mapped water evidence anywhere in this archive using scene_find. Choose one, draw the island and the water it touches, cite their OSM IDs, and explain what the geometry establishes.",
+                    )
+                  }
+                >
+                  Discover an island and its water ↗
+                </button>
+              </div>
+            )}
             {!state.messages.length && showRegionalPrompts && (
               <div className="chat-welcome">
                 <p className="eyebrow">TRY A QUESTION</p>
@@ -574,7 +753,7 @@ export function mountChat(
                   <button
                     key={title}
                     disabled={!available || changingMode || !executionReady}
-                    onClick={() => void agent.send(prompt)}
+                    onClick={() => void sendMessage(prompt)}
                   >
                     {title} <span>↗</span>
                   </button>
@@ -587,7 +766,7 @@ export function mountChat(
                 <button
                   disabled={!available || changingMode || !executionReady}
                   onClick={() =>
-                    void agent.send(
+                    void sendMessage(
                       "Find all mapped park benches inside Stadtpark in Vienna, excluding Stadtpark-Kinderpark, regardless of my current view. Resolve its mapped park boundary first; ask me if the place is ambiguous. Show the park and benches and report coverage.",
                     )
                   }
@@ -597,7 +776,7 @@ export function mountChat(
                 <button
                   disabled={!available || changingMode || !executionReady}
                   onClick={() =>
-                    void agent.send(
+                    void sendMessage(
                       "In the analysis area, count buildings with known or estimated height at least 20 metres. Report unknown heights separately and highlight the tall buildings. Use the same cached workspace for the analysis.",
                     )
                   }
@@ -607,7 +786,7 @@ export function mountChat(
                 <button
                   disabled={!available || changingMode || !executionReady}
                   onClick={() =>
-                    void agent.send(
+                    void sendMessage(
                       "Find Handelskai 300 and Kaiserstraße in Vienna. Show the address candidates and draw a walking route between them if both are unambiguous.",
                     )
                   }
@@ -617,7 +796,7 @@ export function mountChat(
                 <button
                   disabled={!available || changingMode || !executionReady}
                   onClick={() =>
-                    void agent.send(
+                    void sendMessage(
                       "Color the buildings in the analysis area by height: under 10 m, 10–20 m, 20–30 m, and 30 m or more; unknown heights in gray. Add a legend with counts and units. Label only the five tallest buildings with their heights and distinguish estimates. Reuse the cached workspace.",
                     )
                   }
@@ -627,7 +806,7 @@ export function mountChat(
                 <button
                   disabled={!available || changingMode || !executionReady}
                   onClick={() =>
-                    void agent.send(
+                    void sendMessage(
                       "In this analysis area, prepare water and buildings with geometry. Make a 100-metre water buffer, union it, and select buildings that intersect it. Show the water and selected buildings with a legend. Report retained counts and clarify this is proximity, not flood risk.",
                     )
                   }
@@ -637,7 +816,7 @@ export function mountChat(
                 <button
                   disabled={!available || changingMode || !executionReady}
                   onClick={() =>
-                    void agent.send(
+                    void sendMessage(
                       "Measure the retained road and railway features in this analysis area after clipping them to its bounds. Compare their length distributions in linked histograms in metres. Explain that OSM ways and parallel tracks are separate features, not necessarily whole named streets or rail lines.",
                     )
                   }
@@ -647,7 +826,7 @@ export function mountChat(
                 <button
                   disabled={!available || changingMode || !executionReady}
                   onClick={() =>
-                    void agent.send(
+                    void sendMessage(
                       "What kinds of map data can you use here, and which operations can run from cached data on this device?",
                     )
                   }
@@ -656,9 +835,9 @@ export function mountChat(
                 </button>
               </div>
             )}
-            <ThreadPrimitive.Messages
-              components={{ UserMessage, AssistantMessage }}
-            />
+            <ScreenshotContext.Provider value={(id) => tools.screenshotPixels(id)}>
+              <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+            </ScreenshotContext.Provider>
             <InsightsPanel insights={tools.insights} />
             <RecipePanel
               recipes={tools.recipes}
@@ -735,16 +914,19 @@ export function mountChat(
             )}
           </div>
           <ComposerPrimitive.Root className="chat-composer">
+            <AttachmentPicker
+              key={pickerKey}
+              disabled={state.running || recipeRunning || changingMode}
+              changed={setAttachment}
+              busy={setReadingFile}
+            />
             <ComposerPrimitive.Input
               aria-label="Message Atlas"
-              placeholder="Ask about a place or this view…"
+              placeholder={attachment && "dataUrl" in attachment ? "Ask about this image or trace it onto the map…" : "Ask about a place or this view…"}
               rows={2}
             />
             <div className="chat-row">
-              <small>
-                {serverMode ? "Server tools" : "Device tools"} · model inference
-                online
-              </small>
+              <small>{executionLabel} · model inference online</small>
               {state.running ? (
                 <ComposerPrimitive.Cancel aria-label="Stop reply">
                   Stop
@@ -876,11 +1058,6 @@ export function mountChat(
     },
   };
 }
-import { project } from "../../../../packages/format/src/index";
-import {
-  worldToScreen,
-  type Camera,
-} from "../../../../packages/renderer/src/camera";
 function screenPoint(p: number[], camera: Camera) {
   return worldToScreen(project(p[0]!, p[1]!), camera);
 }

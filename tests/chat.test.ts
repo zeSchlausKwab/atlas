@@ -183,7 +183,7 @@ test("stopping during a tool prevents remaining calls and preserves provider his
   const results = history[1]!.filter((m) => m.role === "tool");
   expect(results).toHaveLength(2);
   expect(
-    results.every((r) => JSON.parse(r.content!).code === "cancelled"),
+    results.every((r) => typeof r.content === "string" && JSON.parse(r.content).code === "cancelled"),
   ).toBe(true);
 });
 test("local task analysis deduplicates overlap, preserves unknowns and draws without new reads", async () => {

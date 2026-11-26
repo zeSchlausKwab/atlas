@@ -32,6 +32,7 @@ export const WORLD_SOURCE: SelectionScope = {
     search: true,
     reverse: true,
     peaks: true,
+    aiScene: true,
   },
 };
 export interface SourceArea {

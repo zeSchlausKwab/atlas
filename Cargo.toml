@@ -4,4 +4,10 @@ resolver = "2"
 
 [profile.release]
 lto = true
-opt-level = "s"
+opt-level = 3
+
+[profile.release.package.atlas-renderer]
+opt-level = 2
+
+[profile.release.package.atlas-routing-wasm]
+opt-level = 2

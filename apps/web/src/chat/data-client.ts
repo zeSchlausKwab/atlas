@@ -1,5 +1,4 @@
 import type { RemoteOperations } from "../../../../packages/operations/src/index";
-import { remoteForReader } from "../transport";
 import { RemoteChatData } from "./remote-data";
 import type {
   AtlasReader,
@@ -49,10 +48,9 @@ export class ChatDataClient {
     readonly onTransfer?: (event: ReadEvent) => void,
     remotes?: Array<RemoteOperations | undefined>,
   ) {
-    // Resolve in the main bundle: class identities and transport-policy WeakMaps
-    // are not shared with this lazy Chat bundle.
-    this.servers = readers.map((r, i) => {
-      const remote = remotes ? remotes[i] : remoteForReader(r);
+    // Resolved in the main bundle by ChatLauncher so FIPS/transport code is never duplicated here.
+    this.servers = readers.map((_r, i) => {
+      const remote = remotes?.[i];
       return remote ? new RemoteChatData(remote, offline) : undefined;
     });
     this.serverIndex = Math.max(0, this.servers.findIndex(Boolean));
@@ -113,15 +111,21 @@ export class ChatDataClient {
       } else {
         const store = reader.options.store;
         if (!store) throw new Error("Persistent cache unavailable");
-        const [snapshot, block, bytes] = m.args;
-        if (snapshot !== reader.index.manifest.snapshot)
-          throw new Error("Cache snapshot mismatch");
-        if (m.method === "get") value = await store.get(snapshot, block);
-        else if (m.method === "put") {
+        if (m.method === "getIndex") value = await store.getIndex(m.args[0]);
+        else if (m.method === "putIndex") {
           job.signal.throwIfAborted();
-          await store.put(snapshot, block, bytes);
-        } else if (m.method === "keys") value = await store.keys(snapshot);
-        else throw new Error("Unknown cache request");
+          await store.putIndex(m.args[0], m.args[1]);
+        } else {
+          const [snapshot, block, bytes] = m.args;
+          if (snapshot !== reader.index.manifest.snapshot)
+            throw new Error("Cache snapshot mismatch");
+          if (m.method === "get") value = await store.get(snapshot, block);
+          else if (m.method === "put") {
+            job.signal.throwIfAborted();
+            await store.put(snapshot, block, bytes);
+          } else if (m.method === "keys") value = await store.keys(snapshot);
+          else throw new Error("Unknown cache request");
+        }
       }
       if (!this.lifetime.signal.aborted)
         this.worker.postMessage({ type: "reply", id: m.id, value });

@@ -202,6 +202,7 @@ export async function prepareCompactWorldInput(
 }
 export function usesWorldInput(s: PackageSelection) {
   return (
+    !s.aiScene &&
     isWorldSelection(s.polygon) &&
     s.maxZoom <= 6 &&
     s.layers.every((l) => l === "water") &&

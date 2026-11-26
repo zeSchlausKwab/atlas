@@ -1,3 +1,5 @@
+import { captureMapFrame } from "./screenshot";
+import { cacheDetailView } from "./cache-coverage";
 import { BorderOverlay } from "./borders";
 import { RasterPlane, type RasterLayerViews } from "./raster";
 import { PlacesView } from "../../labels/src/place-pages";
@@ -278,18 +280,27 @@ export class CompositionMap implements WorkspaceMap {
     this.state.grid = enabled;
     this.invalidate();
   }
-  setCacheView(enabled: boolean, _keys?: ReadonlySet<string>) {
+  private cacheDepth = 2;
+  private cacheRefresh = 0;
+  setCacheView(
+    enabled: boolean,
+    _keys?: ReadonlySet<string>,
+    depth = this.cacheDepth,
+  ) {
+    this.cacheDepth = depth;
     this.state.cache = enabled;
     this.invalidate();
   }
   async refreshCacheView(enabled: boolean) {
+    const revision = ++this.cacheRefresh;
     this.setCacheView(enabled);
     if (!enabled) return;
     await Promise.all(
       [...this.sessions.values()].map(async (s) => {
         const snapshot = s.source.manifest.snapshot;
         const keys = await s.source.reader.options.store?.keys(snapshot);
-        if (!s.dead) this.storedKeys.set(snapshot, new Set(keys));
+        if (!s.dead && revision === this.cacheRefresh)
+          this.storedKeys.set(snapshot, new Set(keys));
       }),
     );
     this.invalidate();
@@ -376,7 +387,9 @@ export class CompositionMap implements WorkspaceMap {
         this.invalidate();
       },
       orbit: (x, y) => {
-        this.bearing = (this.bearing + x * 0.35) % 360;
+        const nextBearing =
+          ((((this.bearing + x * 0.35 + 180) % 360) + 360) % 360) - 180;
+        this.bearing = nextBearing === -180 ? 180 : nextBearing;
         this.pitch = Math.max(0, Math.min(60, this.pitch - y * 0.25));
         this.setScene({
           ...this.scene,
@@ -596,6 +609,10 @@ export class CompositionMap implements WorkspaceMap {
       }
     }
   }
+  captureScreenshot() {
+    if (this.dead) throw new Error("The map is no longer available.");
+    return captureMapFrame(this.canvas, this.overlay, this.style.background, () => this.draw());
+  }
   invalidate() {
     if (!this.dead && !this.frame)
       this.frame = requestAnimationFrame(() => {
@@ -675,10 +692,21 @@ export class CompositionMap implements WorkspaceMap {
         }
       }
       frames.push({
+        inspectedZoom: (zoom) => {
+          const levels = (stats.cacheZooms ??= []);
+          if (!levels.includes(zoom)) levels.push(zoom);
+        },
         ctx,
         camera,
         style: this.style,
         view: result.view,
+        cacheDetail: () =>
+          cacheDetailView(
+            { ...result.view, bounds: [w, north, e, south] },
+            this.cacheDepth,
+            s.source.manifest.maxZoom,
+            s.tiles,
+          ),
         resident: (k) => s.scheduler.has(k),
         cached: (k) =>
           !!this.storedKeys.get(s.source.manifest.snapshot)?.has(k) ||
@@ -854,6 +882,7 @@ export class CompositionMap implements WorkspaceMap {
     }
     if (frames[0]) this.overlays.draw(frames[0]);
     this.onStats(stats);
+    return stats;
   }
   destroy() {
     if (this.dead) return;

@@ -1,3 +1,4 @@
+import { sceneDependencies } from "../../scene/src/select";
 import { includesAdminLevel } from "../../boundaries/src/selection";
 import { worldProfile } from "./world-profile";
 import { readSearchCell } from "../../geocoding/src/cell-pages";
@@ -29,6 +30,8 @@ import {
   type Polygon,
 } from "../../offline/src/geometry";
 export interface PackageSelection {
+  /** Precompute OSM bridge, island and water relationships. Omitted in legacy recipes. */
+  aiScene?: boolean;
   /** Explicit lossy world profile: early selection and generalized geometry. */
   compactWorld?: boolean;
   /** Explicitly reuse this verified compact input recipe, including its original selector identity. */
@@ -104,6 +107,7 @@ export function availability(m: Manifest) {
     labels: m.capabilities.includes("map-labels"),
     search: m.capabilities.includes("location-search"),
     reverse: m.capabilities.includes("reverse-street"),
+    aiScene: m.capabilities.includes("ai-scene"),
     peaks: m.capabilities.includes("peak-query"),
   };
 }
@@ -112,7 +116,9 @@ export interface SelectionScope {
   bounds: [number, number, number, number];
   minZoom: number;
   maxZoom: number;
-  available: ReturnType<typeof availability>;
+  available: Omit<ReturnType<typeof availability>, "aiScene"> & {
+    aiScene?: boolean;
+  };
 }
 export function validateSelection(
   value: unknown,
@@ -191,6 +197,8 @@ export function validateSelectionScope(
   )
     throw new Error("Choose a zoom range within the source package.");
   const a = m.available;
+  if (s.aiScene !== undefined && typeof s.aiScene !== "boolean")
+    throw Error("Invalid AI scene selection");
   const subset = (v: unknown, all: readonly string[]) =>
     Array.isArray(v) &&
     v.every((x) => typeof x === "string" && all.includes(x)) &&
@@ -216,6 +224,7 @@ export function validateSelectionScope(
     ((s.placeNames || s.streetNames || s.pois) && !a.labels) ||
     (s.search && !a.search) ||
     (s.reverse && !a.reverse) ||
+    (s.aiScene && !a.aiScene) ||
     (s.peaks && !a.peaks)
   )
     throw new Error("A selected capability is absent from this source.");
@@ -230,6 +239,7 @@ export function validateSelectionScope(
       "Enter an output budget of at least 1 MiB, with an exact whole-byte value.",
     );
   if (
+    !s.aiScene &&
     !s.rasters?.length &&
     !s.layers.length &&
     !s.profiles.length &&
@@ -301,6 +311,7 @@ export async function planPreparation(
     )
       add(await spatial(`raster/${id}`, z));
   }
+  if (s.aiScene) add(await sceneDependencies(reader, s.polygon, signal));
   for (const kind of s.featureKinds) {
     report(`Finding ${kind} source objects…`);
     if (kind === "objects") {
@@ -440,17 +451,19 @@ export async function planPreparation(
     throw new Error("No selected data intersects this area.");
   const families: Record<string, { blocks: number; bytes: number }> = {};
   for (const b of blocks) {
-    const key = b.key.startsWith("tile/")
-      ? "Map geometry"
-      : b.key.startsWith("routing/")
-        ? "Routing & isochrones"
-        : b.key.startsWith("features/")
-          ? "Source features"
-          : b.key.startsWith("labels/")
-            ? "Labels"
-            : b.key.startsWith("search/")
-              ? "Search & geocoding"
-              : "Peak queries";
+    const key = b.key.startsWith("ai-scene/")
+      ? "AI scene"
+      : b.key.startsWith("tile/")
+        ? "Map geometry"
+        : b.key.startsWith("routing/")
+          ? "Routing & isochrones"
+          : b.key.startsWith("features/")
+            ? "Source features"
+            : b.key.startsWith("labels/")
+              ? "Labels"
+              : b.key.startsWith("search/")
+                ? "Search & geocoding"
+                : "Peak queries";
     const f = (families[key] ??= { blocks: 0, bytes: 0 });
     f.blocks++;
     f.bytes += b.length;

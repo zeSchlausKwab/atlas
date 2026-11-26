@@ -381,7 +381,8 @@ process.on(
         if (
           (data.cachedSource ||
             (data.sourcePlan &&
-              process.env.ATLAS_PREPARATION_STORE !== "off")) &&
+              (data.selection.aiScene ||
+                process.env.ATLAS_PREPARATION_STORE !== "off"))) &&
           (await usesPartitionedCachedBuild(
             data.selection,
             work,

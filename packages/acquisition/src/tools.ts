@@ -9,7 +9,7 @@ export const acquisitionSpecs: Array<
   ],
   [
     "acquisition_plan",
-    "Plan a saved area on this device across selected maps. Explicit polygon coordinates [longitude,latitude] and families are required: never assume the viewport. Resolve named places first. Returns a job ID, byte estimate, per-capability coverage/gaps and routing conflicts. Planning reads indexes; it does not download all payloads. Review before acquisition. Capabilities include tile:water, tile:roads, routing:walking/cycling/driving, search, features:buildings, objects, boundaries, raster:<id>.",
+    "Plan a saved area on this device across selected maps. Explicit polygon coordinates [longitude,latitude] and families are required: never assume the viewport. Resolve named places first. Returns a job ID, byte estimate, per-capability coverage/gaps and routing conflicts. Planning reads indexes; it does not download all payloads. Review before acquisition. Capabilities include tile:water, tile:roads, routing:walking/cycling/driving, search, features:buildings, objects, boundaries, ai-scene, raster:<id>.",
     objectSchema(
       {
         name: { type: "string", minLength: 1, maxLength: 80 },

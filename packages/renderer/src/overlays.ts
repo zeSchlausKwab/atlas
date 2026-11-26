@@ -1,4 +1,4 @@
-import { cacheCoverage } from "./cache-coverage";
+import { cacheCoverage, type CacheInspection } from "./cache-coverage";
 import {
   project,
   unproject,
@@ -20,6 +20,8 @@ export interface OverlayFrame {
   camera: Camera;
   style: MapStyle;
   view: TileView;
+  inspectedZoom?: (zoom: number) => void;
+  cacheDetail?: () => CacheInspection;
   resident: (key: string) => boolean;
   cached: (key: string) => boolean;
   labels: MapLabels;
@@ -465,9 +467,19 @@ export function defaultOverlays() {
   registry.add({
     id: "cache-coverage",
     order: 25,
-    draw: ({ ctx, camera, view, cached, state }) => {
+    draw: ({
+      ctx,
+      camera,
+      view,
+      cacheDetail,
+      inspectedZoom,
+      cached,
+      state,
+    }) => {
       if (!state.cache) return;
-      const cells = cacheCoverage(view, cached);
+      const detail = cacheDetail?.() ?? view;
+      const cells = cacheCoverage(detail, cached);
+      if (cells.length) inspectedZoom?.(detail.zoom);
       for (const c of cells) {
         const n = 2 ** c.z;
         const corners = [
@@ -482,9 +494,11 @@ export function defaultOverlays() {
         );
         ctx.closePath();
         ctx.fillStyle =
-          c.fraction === null || !c.total
-            ? "rgba(100,110,120,0.07)"
-            : `rgba(15, 95, 240, ${0.04 + 0.45 * c.fraction})`;
+          c.fraction === null && c.cached
+            ? "rgba(15,95,240,0.27)"
+            : c.fraction === null || !c.total
+              ? "rgba(100,110,120,0.07)"
+              : `rgba(15, 95, 240, ${0.04 + 0.45 * c.fraction})`;
         ctx.fill();
         ctx.strokeStyle = "rgba(25,78,146,0.65)";
         ctx.lineWidth = 1;
@@ -494,12 +508,19 @@ export function defaultOverlays() {
           [(c.x + 0.5) / n, (c.y + 0.5) / n],
           camera,
         );
+        const pixels = Math.hypot(
+          corners[1]![0] - corners[0]![0],
+          corners[1]![1] - corners[0]![1],
+        );
+        if (pixels < 45) continue;
         const label =
           c.fraction === null
-            ? "? directory unknown"
+            ? c.cached
+              ? c.cached + "+ cached"
+              : "?"
             : !c.total
-              ? "∅ no blocks"
-              : `${Math.round(c.fraction * 100)}% · ${c.cached}/${c.total}`;
+              ? "∅"
+              : `${Math.round(c.fraction * 100)}%`;
         ctx.font = "11px monospace";
         ctx.textAlign = "center";
         ctx.lineWidth = 3;

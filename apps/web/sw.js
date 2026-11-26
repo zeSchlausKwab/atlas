@@ -1,8 +1,32 @@
 // App shell only: map packages are explicitly saved and reopened by the user.
-const CACHE = "atlas-shell-v28";
+const CACHE = /*__ATLAS_SW_CACHE__*/ "atlas-shell-v35";
 let generation = 0;
 let paused = false;
 const writes = new Set();
+
+const SHELL = /*__ATLAS_SW_SHELL__*/ [
+  "/",
+  "/styles.css",
+  "/atlas-meridian.svg",
+  "/client-config.json",
+  "/main.js",
+  "/offline-worker.js",
+  "/acquisition-worker.js",
+  "/routing-worker.js",
+  "/plugin-worker.js",
+  "/wasm/atlas_renderer_bg.wasm",
+  "/wasm/atlas_routing_wasm_bg.wasm",
+];
+const LAZY = /*__ATLAS_SW_LAZY__*/ [
+  "/compose.html",
+  "/compose.js",
+  "/chat-panel.js",
+  "/spreadsheet-worker.js",
+  "/chat-data-worker.js",
+  "/chat-code-worker.js",
+  "/wasm/quickjs.wasm",
+];
+
 self.addEventListener("message", (event) => {
   if (event.data === "restore-atlas-shell") {
     const epoch = generation;
@@ -12,7 +36,7 @@ self.addEventListener("message", (event) => {
       await Promise.all(
         SHELL.map(async (path) => {
           if (await cache.match(path)) return;
-          const response = await fetch(path, { cache: "no-store" });
+          const response = await fetch(path, { cache: "no-cache" });
           if (!response.ok) throw new Error(`Could not cache ${path}`);
           if (paused || epoch !== generation)
             throw new Error("App cache was purged");
@@ -50,18 +74,7 @@ self.addEventListener("message", (event) => {
     })(),
   );
 });
-const SHELL = [
-  "/",
-  "/styles.css",
-  "/client-config.json",
-  "/main.js",
-  "/offline-worker.js",
-  "/acquisition-worker.js",
-  "/routing-worker.js",
-  "/plugin-worker.js",
-  "/wasm/atlas_renderer_bg.wasm",
-  "/wasm/atlas_routing_wasm_bg.wasm",
-];
+
 self.addEventListener("install", (event) =>
   event.waitUntil(
     caches
@@ -70,6 +83,7 @@ self.addEventListener("install", (event) =>
       .then(() => self.skipWaiting()),
   ),
 );
+
 self.addEventListener("activate", (event) =>
   event.waitUntil(
     caches
@@ -84,6 +98,7 @@ self.addEventListener("activate", (event) =>
       .then(() => self.clients.claim()),
   ),
 );
+
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (
@@ -91,34 +106,51 @@ self.addEventListener("fetch", (event) => {
     url.origin !== location.origin ||
     !(
       SHELL.includes(url.pathname) ||
-      ["/chat-panel.js", "/chat-data-worker.js", "/chat-code-worker.js", "/wasm/quickjs.wasm"].includes(url.pathname) ||
-      /^\/plugins\/[a-f0-9]{64}\.js$/.test(url.pathname)
+      LAZY.includes(url.pathname) ||
+      /^\/(?:plugins\/[a-f0-9]{64}|chunk-[a-zA-Z0-9_-]+)\.js$/.test(url.pathname)
     )
   )
     return;
   if (event.request.mode === "navigate") paused = false;
+  const cacheKey = url.pathname;
   const epoch = generation;
-  const network = fetch(event.request);
-  event.waitUntil(
-    network
-      .then((response) => {
-        if (!response.ok || paused || epoch !== generation) return;
-        const copy = response.clone();
-        const write = (async () => {
-          const cache = await caches.open(CACHE);
-          if (!paused && epoch === generation)
-            await cache.put(event.request, copy);
-        })();
-        writes.add(write);
-        return write.finally(() => writes.delete(write));
-      })
-      .catch(() => {}),
-  );
+  const refresh = async () => {
+    const response = await fetch(event.request);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!paused && epoch === generation) {
+      const copy = response.clone();
+      const write = (async () => {
+        const cache = await caches.open(CACHE);
+        if (!paused && epoch === generation) await cache.put(cacheKey, copy);
+      })();
+      writes.add(write);
+      void write.finally(() => writes.delete(write));
+    }
+    return response;
+  };
+  // Keep runtime config & navigations fresh; serve static shell assets stale-while-revalidate.
+  if (cacheKey === "/client-config.json" || event.request.mode === "navigate") {
+    event.respondWith(
+      refresh().catch(async () => {
+        const cached = await caches.match(cacheKey);
+        return cached || Response.error();
+      }),
+    );
+    return;
+  }
   event.respondWith(
-    network.catch(() =>
-      caches
-        .match(url.pathname)
-        .then((response) => response || Response.error()),
-    ),
+    (async () => {
+      const cached = await caches.match(cacheKey);
+      const network = refresh();
+      if (cached) {
+        event.waitUntil(network.catch(() => {}));
+        return cached;
+      }
+      try {
+        return await network;
+      } catch {
+        return Response.error();
+      }
+    })(),
   );
 });

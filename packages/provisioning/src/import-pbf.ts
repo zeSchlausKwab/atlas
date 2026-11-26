@@ -55,7 +55,7 @@ export async function importPbf(
         writtenBytes: 0,
       }),
   );
-  if (process.env.ATLAS_PREPARATION_STORE !== "off") {
+  if (selection.aiScene || process.env.ATLAS_PREPARATION_STORE !== "off") {
     const info = await stat(downloaded.path);
     return importCachedPbf(
       {

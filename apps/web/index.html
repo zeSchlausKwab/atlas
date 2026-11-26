@@ -4,13 +4,14 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta name="theme-color" content="#f3f1e9" />
+    <link rel="icon" type="image/svg+xml" href="/atlas-meridian.svg" />
     <title>Atlas — a geographic format experiment</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <header class="masthead">
       <a class="brand" href="/" aria-label="Atlas home"
-        ><span class="brand-mark" aria-hidden="true">◭</span> atlas<span
+        ><img class="brand-mark" src="/atlas-meridian.svg" alt="" width="40" height="40" /> atlas<span
           class="brand-dot"
           >.</span
         ></a
@@ -737,8 +738,8 @@
                     streets</label
                   ><label
                     ><input id="world-queries" type="checkbox" /> Peak
-                    queries</label
-                  >
+                    queries</label>
+                    <label><input id="world-ai-scene" type="checkbox" /> AI scene</label>
                 </div>
                 <p class="search-scope">
                   Uses your selected map layers, street names and POIs from
@@ -1193,6 +1194,7 @@
                     aria-label="Enable feature extraction"
                     checked
                 /></label>
+                <label class="capability"><span><strong>AI scene</strong><small>Look up bridges, islands and mapped water relationships</small></span><input type="checkbox" data-purpose="ai-scene" aria-label="Enable AI scene queries" checked /></label>
                 <p class="search-scope">
                   Turning a tool off keeps already downloaded bytes in memory.
                   Map geometry, street names and POIs load independently in
@@ -1314,12 +1316,14 @@
             ><label><input id="offline" type="checkbox" /> Cache only</label>
           </div>
           <div id="cache-legend" class="cache-legend" hidden>
+            <label>Inspect tile detail <select id="cache-depth" aria-label="Cache inspection depth">
+              <option value="0">Current zoom</option><option value="1">1 level deeper</option>
+              <option value="2" selected>2 levels deeper</option><option value="3">3 levels deeper</option>
+            </select></label> <span id="cache-detail-zoom"></span><br>
             <span class="cache-ramp" aria-hidden="true"></span
             ><span>0% → 100% cached</span>
             <p>
-              Selected geometry at this zoom · memory or disk.<br />? unknown
-              directory · ∅ no blocks. Labels and routing excluded; memory may
-              not survive reload.
+              Blue shows cached display geometry in memory or on disk. Dashed cells have incomplete directory information. ∅ means no geometry. Inspection stops at each map’s available detail and does not download tiles.
             </p>
           </div>
         </div>
@@ -1400,6 +1404,7 @@
           <div>
             <dt>Source geometry</dt>
             <dd id="bytes-features">0 KB</dd>
+            <dt>AI scene</dt><dd id="bytes-ai-scene">0 KB</dd>
           </div>
         </dl>
         <details class="map-layer-bytes">

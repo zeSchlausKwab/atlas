@@ -19,7 +19,10 @@ bun run build:client
 bun run demo:regional-scene
 ```
 
-Open [the local regional map](http://127.0.0.1:5186/). It loads the archive and opens Chat. Choose a postcard, imagine a ferry festival, compare the evidence for three kinds of travel, or enter a prompt of your own. Map tools run on this device. Browser chat uses the usual DeepSeek proxy and its existing `DS_API_KEY` configuration. The preview binds to loopback and serves the single selected archive by byte range. Set `PORT` or pass a different prepared archive as needed.
+Open [the local regional map](http://127.0.0.1:5186/). It loads the archive and opens Chat. Choose a postcard, imagine a ferry festival, compare the evidence for three kinds of travel, or enter a prompt of your own. Map tools run on this device by default. Check **Run tools on server** to prepare and query the same archive on its host. Browser chat uses the usual DeepSeek proxy and its existing `DS_API_KEY` configuration. The preview binds to loopback and serves the single selected archive by byte range. Set `PORT` or pass a different prepared archive as needed.
+
+To serve a separate archive over a private tunnel, run `bun experiments/regional-scene/archive-host.ts /path/to/danube-lake-scene.atlas` on the map host. It binds to loopback on port 25189. Forward that port to local port 5190 and open the client with `source=http://127.0.0.1:5190/danube-lake-scene.atlas`. Both the archive and its sibling `/danube-lake-scene/api/chat_tools` travel through the tunnel. The client on port 5186 can execute operations against that snapshot. Set `ATLAS_PREVIEW_ORIGINS` to a comma-separated list of exact client origins when using a different port. A standalone bundle also needs the matching routing WASM at `ATLAS_ROUTING_WASM`.
+
 
 The chat tools discover the optional family, read a directory or one area, and convert chosen IDs into an ordinary geometry result for drawing. Feature-data permissions apply. Each area carries its own evidence and unknowns. The map renderer reads its usual tiles independently of the scene.
 
@@ -49,3 +52,20 @@ A local DeepSeek-R1-Distill-Qwen-14B Q4_K_M trial chose Großes Gänsehäufel (w
 
 Geographic data © OpenStreetMap contributors, ODbL 1.0. [OpenStreetMap attribution](https://www.openstreetmap.org/copyright)
 
+
+## Automatic regional AI scene
+
+Choose **Prepare → Search & queries → AI scene** to include the optional bridge, island and water index in a PBF build. The standard display preset leaves it off. It can be prepared by itself. The host, browser acquisition and offline export can select this family independently. Clients read its pages on demand. Chat can discover evidence with `scene_find` and pass the OSM IDs to `scene_sketch`, then draw the returned geometry with `map_draw`.
+
+The pass filters the compiler’s actual OSM PBF with Osmium, resolves ways and multipolygons, and indexes water candidates by their bounding boxes. It tests the source geometry before recording a relationship. Bridge crossings describe intersections in plan view. An island polygon needs a shared shoreline segment, and an island mapped as a point needs a point within the mapped water. Each anchor retains up to 16 linked water objects and reports the total number of matches. A single bridge can have separate road, tram and deck objects. Access rights, clearance, depth and current need additional evidence.
+
+To extend an existing regional build, supply its exact compiler-input PBF. The helper checks the PBF fingerprint and writes a new archive. An optional raster ID can be excluded during assembly.
+
+```sh
+bun experiments/regional-scene/add-ai-scene.ts danube-lake-full.atlas region.osm.pbf danube-lake-scene.atlas --omit-raster alps-satellite
+bun test tests/automatic-scene.test.ts
+```
+
+The Vienna–Bratislava–Neusiedler See experiment produced 13,330 bridge objects and 143 island or islet objects. The AI blocks contributed 2,469,141 compressed payload bytes. The original archive supplied the vector layers, labels, analytical data and relief. The demo excludes satellite imagery.
+
+Try “Find Franzensburg-Insel in the AI scene. Draw the island and the water it touches, cite their OSM IDs and explain how the map supports that connection.” A second prompt is “Find a named bridge around Bratislava with mapped water evidence. Draw the bridge and the waterway separately, and tell me what the geometry tells you about crossing it.”

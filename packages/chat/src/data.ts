@@ -1,3 +1,4 @@
+import { measureStreets, streetAnchor, roadBounds } from "./street-pattern";
 import { objectSpecs, objectOperation } from "../../objects/src/tools";
 import { boundarySpecs, boundaryOperation } from "../../boundaries/src/tools";
 import Ajv from "ajv";
@@ -12,7 +13,7 @@ import type {
   MultiPolygon,
 } from "geojson";
 import { AtlasReader } from "../../format/src/reader";
-import { AtlasWorkspace } from "../../workspace/src/index";
+import { AtlasWorkspace, WorkspaceError } from "../../workspace/src/index";
 import { workspaceTools } from "../../workspace/src/tools";
 import { AtlasGeocoder, rankLocations } from "../../geocoding/src/index";
 import { normalize, type Location } from "../../geocoding/src/model";
@@ -44,11 +45,18 @@ import {
   sceneDrawing,
   sceneSummary,
 } from "../../scene/src/regional";
+import {
+  autoDrawing,
+  findAnchors,
+  hasAutoScene,
+  sceneScope,
+} from "../../scene/src/automatic";
 export class ChatDataRuntime {
   private readonly fields = new Map<
     string,
     { field: SampledField; meta: ResultMeta }
   >();
+  private roadStudy?: { key: string; workspace: string; result: string };
   readonly recipes = new AnalysisRecipes();
   private validators = new Map(
     [...analysisSpecs, ...boundarySpecs, ...objectSpecs].map(
@@ -121,6 +129,79 @@ export class ChatDataRuntime {
       },
     );
   }
+  async searchCandidates(
+    input: {
+      query: string;
+      limit?: number;
+      tag?: { key: string; value: string };
+    },
+    signal: AbortSignal,
+  ) {
+    const matches = new Map<string, Location>();
+    const sourceMatchCounts: Array<{
+      snapshot: string;
+      total: number;
+      returned: number;
+    }> = [];
+    const searched: string[] = [],
+      omitted: string[] = [];
+    for (let i = 0; i < this.readers.length; i++) {
+      signal.throwIfAborted();
+      const reader = this.readers[i]!,
+        m = reader.index.manifest;
+      if (!m.capabilities.includes("location-search")) {
+        omitted.push(m.snapshot);
+        continue;
+      }
+      searched.push(m.snapshot);
+      const found = await this.geocoders[i]!.search(
+        input.query,
+        input.limit ?? 8,
+        input.tag ? { tag: input.tag } : undefined,
+      );
+      sourceMatchCounts.push({
+        snapshot: m.snapshot,
+        total: found.total,
+        returned: found.matches.length,
+      });
+      for (const r of found.matches) {
+        const old = matches.get(r.id);
+        if (old && canonical(old) !== canonical(r))
+          throw new Error("Overlapping search sources disagree on " + r.id);
+        matches.set(r.id, r);
+      }
+    }
+    if (!searched.length) throw new Error("Selected maps have no search data");
+    // Rank the union, rather than filling the final page from the first map.
+    const rows = rankLocations(
+      [...matches.values()].map((record) => ({
+        record,
+        names: [record.name, ...record.aliases].map(normalize),
+        context: normalize(record.context ?? ""),
+      })),
+      normalize(input.query),
+    )
+      .slice(0, input.limit ?? 8)
+      .map(({ record: r }) => ({
+        id: r.id,
+        name: r.name,
+        coordinates: r.coordinates,
+        kind: r.kind,
+        category: r.category,
+        address: r.address ?? null,
+        context: r.context ?? null,
+        tags: r.tags ?? {},
+      }));
+    return {
+      rows,
+      searched,
+      omitted,
+      sourceMatchCounts,
+      truncated:
+        matches.size > rows.length ||
+        sourceMatchCounts.some((s) => s.total > s.returned),
+    };
+  }
   async invoke(
     name: string,
     input: any,
@@ -149,7 +230,110 @@ export class ChatDataRuntime {
     const start = performance.now(),
       before = this.bytesRead;
     let value: any;
-    if (name === "scene_read" || name === "scene_geometry") {
+    if (name === "street_pattern") {
+      const selected = this.results.get(input.result);
+      const candidate = selected.collection.features.find(
+        (f) => f.id === input.id,
+      );
+      if (
+        selected.meta.operation !== "search" ||
+        candidate?.geometry.type !== "Point"
+      )
+        throw Error(
+          "Choose an exact candidate ID from an indexed place search.",
+        );
+      const point = candidate.geometry.coordinates as [number, number];
+      const radius = input.radiusMeters;
+      if (!Number.isInteger(radius) || radius < 50 || radius > 2000)
+        throw Error("Choose a radius from 50 to 2000 metres.");
+      const bounds = roadBounds(point, radius + 100);
+      const key = JSON.stringify(bounds);
+      let roads;
+      if (this.roadStudy?.key === key) {
+        try {
+          roads = this.workspace.snapshot(this.roadStudy.result);
+        } catch (e) {
+          if (!(e instanceof WorkspaceError && e.code === "expired_reference"))
+            throw e;
+        }
+      }
+      const reused = !!roads;
+      if (!roads) {
+        if (this.roadStudy) {
+          this.workspace.release(this.roadStudy.workspace);
+          this.roadStudy = undefined;
+        }
+        const prepared = await this.workspace.prepare(
+          { bounds, families: ["roads"], geometry: true },
+          signal,
+          progress,
+        );
+        try {
+          const query = this.workspace.query({ workspace: prepared.workspace });
+          roads = this.workspace.snapshot(query.result);
+          this.roadStudy = {
+            key,
+            workspace: prepared.workspace,
+            result: query.result,
+          };
+        } catch (e) {
+          this.workspace.release(prepared.workspace);
+          throw e;
+        }
+      }
+      signal.throwIfAborted();
+      const anchor = streetAnchor(
+        roads.rows,
+        point,
+        candidate.properties?.name ?? "",
+      );
+      const measured = measureStreets(
+        roads.rows,
+        anchor.center,
+        radius,
+        input.includeFootways === true,
+      );
+      value = this.results.save(measured.collection, {
+        operation: name,
+        snapshots: roads.meta.snapshots,
+        scope: "retained road centerlines within the study circle",
+        radiusMeters: radius,
+        includeFootways: input.includeFootways === true,
+        anchor: { ...anchor, searchId: candidate.id },
+        workspaceReused: reused,
+        summary: measured.summary,
+        style: measured.style,
+        legend: measured.legend,
+        method:
+          "Length in metres, clipped to a local metric circle. Bearings clockwise from north modulo 180°. Sector assignment uses clipped segment midpoints. Paired grid strength ranges from 0 to 1; mixed below 0.45. Each reported axis share is length within about 15 degrees.",
+      });
+    } else if (name === "scene_find" || name === "scene_sketch") {
+      const sources = this.readers.filter(
+        (r) =>
+          hasAutoScene(r.index.manifest) &&
+          (!input.dataset || input.dataset === r.index.manifest.snapshot),
+      );
+      if (sources.length !== 1)
+        throw Error("Choose one map with an AI scene by dataset snapshot.");
+      const r = sources[0]!,
+        snapshot = r.index.manifest.snapshot;
+      if (name === "scene_find")
+        value = {
+          snapshot,
+          scope: sceneScope,
+          ...(await findAnchors(r, input, signal)),
+        };
+      else {
+        const fc = await autoDrawing(r, input.page, input.id, input.waterIds);
+        signal.throwIfAborted();
+        value = this.results.save(fc, {
+          operation: name,
+          snapshot,
+          source: r.index.manifest.source.sha256,
+          ids: fc.features.map((f) => f.id),
+        });
+      }
+    } else if (name === "scene_read" || name === "scene_geometry") {
       const sources = this.readers.filter(
         (r) =>
           hasRegion(r.index.manifest) &&
@@ -548,62 +732,8 @@ export class ChatDataRuntime {
         ...located.meta,
       };
     } else if (name === "search") {
-      const matches = new Map<string, Location>();
-      const sourceMatchCounts: Array<{
-        snapshot: string;
-        total: number;
-        returned: number;
-      }> = [];
-      const searched: string[] = [],
-        omitted: string[] = [];
-      for (let i = 0; i < this.readers.length; i++) {
-        signal.throwIfAborted();
-        const reader = this.readers[i]!,
-          m = reader.index.manifest;
-        if (!m.capabilities.includes("location-search")) {
-          omitted.push(m.snapshot);
-          continue;
-        }
-        searched.push(m.snapshot);
-        const found = await this.geocoders[i]!.search(
-          input.query,
-          input.limit ?? 8,
-          input.tag ? { tag: input.tag } : undefined,
-        );
-        sourceMatchCounts.push({
-          snapshot: m.snapshot,
-          total: found.total,
-          returned: found.matches.length,
-        });
-        for (const r of found.matches) {
-          const old = matches.get(r.id);
-          if (old && canonical(old) !== canonical(r))
-            throw new Error("Overlapping search sources disagree on " + r.id);
-          matches.set(r.id, r);
-        }
-      }
-      if (!searched.length)
-        throw new Error("Selected maps have no search data");
-      // Rank the union, rather than filling the final page from the first map.
-      const rows = rankLocations(
-        [...matches.values()].map((record) => ({
-          record,
-          names: [record.name, ...record.aliases].map(normalize),
-          context: normalize(record.context ?? ""),
-        })),
-        normalize(input.query),
-      )
-        .slice(0, input.limit ?? 8)
-        .map(({ record: r }) => ({
-          id: r.id,
-          name: r.name,
-          coordinates: r.coordinates,
-          kind: r.kind,
-          category: r.category,
-          address: r.address ?? null,
-          context: r.context ?? null,
-          tags: r.tags ?? {},
-        }));
+      const { rows, searched, omitted, sourceMatchCounts, truncated } =
+        await this.searchCandidates(input, signal);
       const fc: FeatureCollection = {
         type: "FeatureCollection",
         features: rows.map((r) => ({
@@ -624,9 +754,7 @@ export class ChatDataRuntime {
         }),
         matches: rows,
         sourceMatchCounts,
-        truncated:
-          matches.size > rows.length ||
-          sourceMatchCounts.some((s) => s.total > s.returned),
+        truncated,
         note: "Candidates ranked across all selected maps, independent of the viewport. Points and their bounds are not place boundaries. Use place_geometry for retained footprints. Candidates may be truncated by source indexes.",
       };
     } else if (name === "reverse") {
@@ -681,6 +809,7 @@ export class ChatDataRuntime {
   clear() {
     this.recipes.clear();
     this.fields.clear();
+    this.roadStudy = undefined;
     this.workspace.clear();
     this.results.clear();
   }

@@ -59,6 +59,7 @@ export async function copyArchiveBlocks(
   writer: StreamWriter,
   signal: AbortSignal,
   progress: (bytes: number) => void = () => {},
+  include: (block: Block) => boolean = () => true,
 ) {
   const file = await open(path, "r");
   let reader: AtlasReader | undefined;
@@ -79,7 +80,7 @@ export async function copyArchiveBlocks(
     const insert = order.query("INSERT INTO blocks VALUES (?,?)");
     for await (const block of reader.iterateBlocks()) {
       signal.throwIfAborted();
-      insert.run(block.offset, JSON.stringify(block));
+      if (include(block)) insert.run(block.offset, JSON.stringify(block));
     }
     order.run("COMMIT");
     let bytes = 0,

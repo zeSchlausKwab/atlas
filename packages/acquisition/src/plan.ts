@@ -62,6 +62,7 @@ const supported = (id: string) =>
     "addresses",
     "query",
     "features",
+    "ai-scene",
     "objects",
     "boundaries",
   ].includes(id);

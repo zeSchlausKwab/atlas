@@ -1,3 +1,5 @@
+import { captureMapFrame } from "./screenshot";
+import { cacheDetailView } from "./cache-coverage";
 import { BorderOverlay } from "./borders";
 import { coverageOf, polygonsOf } from "./composition-plan";
 import { RasterPlane, type RasterLayerViews } from "./raster";
@@ -53,6 +55,7 @@ export interface MapOptions {
   cacheBudgets?: { meshes?: number; labels?: number };
 }
 export interface MapStats {
+  cacheZooms?: number[];
   zoom: number;
   tiles: number;
   wanted: number;
@@ -126,12 +129,15 @@ export class AtlasMap {
     this.invalidate();
   }
   grid = false;
+  private cacheDepth = 2;
   private cacheView = false;
   private storedKeys: ReadonlySet<string> = new Set();
   setCacheView(
     enabled: boolean,
     storedKeys: ReadonlySet<string> = this.storedKeys,
+    depth = this.cacheDepth,
   ) {
+    this.cacheDepth = depth;
     this.cacheView = enabled;
     this.storedKeys = storedKeys;
     this.invalidate();
@@ -522,6 +528,10 @@ export class AtlasMap {
       labels: this.labels.memory,
     };
   }
+  captureScreenshot() {
+    if (this.dead) throw new Error("The map is no longer available.");
+    return captureMapFrame(this.canvas, this.overlay, this.style.background, () => this.update());
+  }
   invalidate() {
     if (!this.frame && !this.dead)
       this.frame = requestAnimationFrame(() => {
@@ -557,8 +567,9 @@ export class AtlasMap {
       this.scene.shading,
     );
     this.lastDraw = performance.now() - start;
-    this.drawOverlay(width, height, ratio, state.view);
-    this.onStats({
+    const cacheZooms = this.drawOverlay(width, height, ratio, state.view);
+    const stats: MapStats = {
+      cacheZooms,
       zoom: this.zoom,
       tiles: state.tiles + this.raster.stats.tiles,
       wanted: state.wanted + this.raster.stats.wanted,
@@ -572,7 +583,9 @@ export class AtlasMap {
         this.raster.stats.loading +
         (this.borders?.loading ?? 0),
       labels: this.labelStats,
-    });
+    };
+    this.onStats(stats);
+    return stats;
   }
   private visiblePlaces(): Place[] {
     if (!this.placeNames) return [];
@@ -595,11 +608,20 @@ export class AtlasMap {
     const ctx = this.overlay.getContext("2d")!;
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
     ctx.clearRect(0, 0, width, height);
+    const cacheZooms: number[] = [];
     const frame = {
+      inspectedZoom: (zoom: number) => cacheZooms.push(zoom),
       ctx,
       camera: this.camera,
       style: this.style,
       view,
+      cacheDetail: () =>
+        cacheDetailView(
+          view,
+          this.cacheDepth,
+          this.reader.index.manifest.maxZoom,
+          this.reader,
+        ),
       resident: (key: string) => this.tiles.has(key),
       cached: (key: string) =>
         this.storedKeys.has(key) ||
@@ -646,6 +668,7 @@ export class AtlasMap {
     }
     this.overlays.draw(frame);
     this.labelStats = frame.labelStats;
+    return cacheZooms;
   }
   destroy() {
     if (this.picker) this.endPicking(this.picker.owner);

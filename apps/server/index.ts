@@ -60,12 +60,14 @@ const access = adminAccess(
   process.env.ATLAS_ADMIN_ORIGINS,
   process.env.ATLAS_ADMIN_SUBNETS,
 );
+let onPolicyChange: (() => void) | undefined;
 const policy = await hostPolicy(
   host,
   process.env.ATLAS_HOST_POLICY
     ? resolve(root, process.env.ATLAS_HOST_POLICY)
     : resolve(dataDir, "host-policy.json"),
   () => {
+    onPolicyChange?.();
     void cvm?.sendToolListChanged().catch(console.error);
   },
   access,
@@ -99,8 +101,13 @@ const library = new HostedLibrary(preparations, (reader) => {
     }),
   );
   for (const p of plugins) child.registry.register(p.plugin, p.implementation);
+  for (const id of engine.registry.disabledIds)
+    if (child.registry.describe(id)) child.registry.setEnabled(id, false);
   return child;
 });
+onPolicyChange = () => {
+  void library.applyPolicy(engine.registry.disabledIds).catch(console.error);
+};
 
 const discovery = await MapDiscovery.open(
   resolve(dataDir, "hashtree"),
@@ -191,19 +198,21 @@ const server = Bun.serve<{
   async fetch(request, bunServer) {
     const remoteAddress = bunServer.requestIP(request)?.address;
     // The upload route authenticates before consuming its larger body. Other routes retain the old bound.
+    const pathname = new URL(request.url).pathname;
     if (
       request.body &&
-      new URL(request.url).pathname !== "/admin/preparations/image" &&
-      !new URL(request.url).pathname.startsWith("/admin/imports")
+      pathname !== "/admin/preparations/image" &&
+      !pathname.startsWith("/admin/imports")
     ) {
+      const limit =
+        pathname === "/admin/views"
+          ? 160 * 1024
+          : /(?:^|\/)api\/(?:members\/m[0-9]{1,3}\/)?chat_tools$/.test(pathname)
+            ? 2 * 1024 * 1024
+            : 16384;
       try {
         request = new Request(request, {
-          body: await limitedBody(
-            request,
-            new URL(request.url).pathname === "/admin/views"
-              ? 160 * 1024
-              : 16384,
-          ),
+          body: await limitedBody(request, limit),
         });
       } catch {
         return Response.json({ error: "Request too large" }, { status: 413 });

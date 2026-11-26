@@ -25,6 +25,7 @@ const captions: Record<string, string> = {
   routing: "Routing & isochrones",
   search: "Search & geocoding",
   queries: "Queries",
+  "ai-scene": "AI scene",
   features: "Feature extraction & analysis",
 };
 export async function startViews() {

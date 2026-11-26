@@ -1,16 +1,15 @@
 import { resolve } from "node:path";
 import { clientHandler } from "../../apps/web/server";
-import { servePackage } from "../../apps/server/ranges";
-import { AtlasReader, FileSource } from "../../packages/format/src/reader";
+import { regionalArchive } from "./archive-host";
 import { hasRegion } from "../../packages/scene/src/regional";
+import { hasAutoScene } from "../../packages/scene/src/automatic";
 
 const path = process.argv[2] ?? "data/regional-scene/danube-lake.atlas";
-const file = Bun.file(resolve(path)),
-  reader = await new AtlasReader(new FileSource(file)).open();
-if (!hasRegion(reader.index.manifest))
+const archive = await regionalArchive(path, "/region.atlas", new Set());
+if (!hasRegion(archive.manifest) && !hasAutoScene(archive.manifest)) {
+  await archive.close();
   throw Error("Choose the prepared regional archive");
-const etag = '"' + reader.index.manifest.snapshot + '"';
-reader.dispose();
+}
 const root = resolve(process.env.ATLAS_CLIENT_DIR ?? "dist/client");
 if (!(await Bun.file(resolve(root, "main.js")).exists()))
   throw Error("Run bun run build:client first");
@@ -21,8 +20,8 @@ const server = Bun.serve({
   idleTimeout: 0,
   async fetch(request) {
     const url = new URL(request.url);
-    if (url.pathname === "/region.atlas")
-      return servePackage(request, file, etag);
+    const resource = archive.fetch(request);
+    if (resource) return resource;
     if (url.pathname === "/client-config.json")
       return Response.json({ transport: "http" });
     if (url.pathname === "/" && !url.searchParams.has("source")) {
@@ -33,4 +32,10 @@ const server = Bun.serve({
     return client(request);
   },
 });
+for (const signal of ["SIGINT", "SIGTERM"] as const)
+  process.once(signal, async () => {
+    await server.stop(true);
+    await archive.close();
+    process.exit(0);
+  });
 console.log("Regional Atlas preview", server.url.href);

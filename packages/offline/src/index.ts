@@ -1,3 +1,4 @@
+import { sceneDependencies, writeSceneExcerpt } from "../../scene/src/select";
 import { selectedPeaks } from "../../format/src/peaks";
 import { selectedPlaces } from "../../labels/src/place-pages";
 import { selectedSearch } from "../../geocoding/src/selection";
@@ -45,6 +46,7 @@ export interface Selection {
   routing: boolean;
   search: boolean;
   queries?: boolean;
+  aiScene?: boolean;
   name: string;
   layers?: MapLayer[];
   placeNames?: boolean;
@@ -133,7 +135,7 @@ export async function plan(reader: AtlasReader, s: Selection) {
       else seen.add(key);
     }
   }
-  if (!tiles.length && !labelBlocks.length)
+  if (!tiles.length && !labelBlocks.length && !s.aiScene)
     throw new Error(
       "No selected map data intersects this area. Enable a layer or choose another area.",
     );
@@ -143,6 +145,14 @@ export async function plan(reader: AtlasReader, s: Selection) {
       (s.routing && b.key === "routing/walking") ||
       (s.search && b.key.startsWith("search/")),
   );
+  if (s.aiScene)
+    extra.push(
+      ...(await sceneDependencies(
+        reader,
+        s.polygon,
+        new AbortController().signal,
+      )),
+    );
   return {
     tiles,
     labelBlocks,
@@ -241,7 +251,14 @@ export async function extract(
     JSON.parse(new TextDecoder().decode(await reader.block(key)));
   const encode = (value: unknown) =>
     new TextEncoder().encode(JSON.stringify(value));
-  const capabilities = ["vector-rendering"];
+  const capabilities = selection.tiles.length ? ["vector-rendering"] : [];
+  if (s.aiScene) {
+    progress("Packing AI scene evidence…");
+    await writeSceneExcerpt(reader, s.polygon, new AbortController().signal, {
+      add,
+    });
+    capabilities.push("ai-scene");
+  }
   if (
     m.capabilities.includes("building-heights") &&
     buildingHeights.tagged +
@@ -400,6 +417,8 @@ export async function extract(
   const manifest: Omit<Manifest, "snapshot"> = {
     ...m,
     name: s.name.trim() || "My offline world",
+    rasters: undefined,
+    families: m.families || s.aiScene ? [] : undefined,
     bounds: bounds(s.polygon),
     minZoom: s.minZoom,
     maxZoom: s.maxZoom,
