@@ -4,6 +4,7 @@ import {
   type Plugin,
 } from "../../../packages/operations/src/registry";
 import { AtlasFeatures } from "../../../packages/features/src/index";
+import { sha256 } from "../../../packages/format/src/index";
 import type { AtlasReader } from "../../../packages/format/src/reader";
 let sequence = 0;
 const pending = new Map<
@@ -43,11 +44,7 @@ self.onmessage = async ({ data: m }) => {
         "Plugin code is unavailable; open this tool online once before using it offline.",
       );
     const bytes = await response.arrayBuffer();
-    const digest = [
-      ...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
-    ]
-      .map((x) => x.toString(16).padStart(2, "0"))
-      .join("");
+    const digest = await sha256(new Uint8Array(bytes));
     if (digest !== asset.implementation)
       throw new Error("Plugin code fingerprint mismatch");
     const url = URL.createObjectURL(
