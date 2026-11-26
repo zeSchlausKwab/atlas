@@ -1,14 +1,27 @@
-import { adminAccess, ADMIN_DENIED, type AdminAccess } from "./admin-access";
+import {
+  adminAccess,
+  ADMIN_DENIED,
+  isSameOriginMutation,
+  unauthorizedResponse,
+  type AdminAccess,
+} from "./admin-access";
 import { rename, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { OperationHost } from "../../packages/operations/src/host";
+
+export interface HostPolicyHandler {
+  (request: Request, remoteAddress: string | undefined): Promise<Response>;
+  disabledIds(): string[];
+}
+
 export async function hostPolicy(
-  host: OperationHost,
+  host: OperationHost | undefined,
   path: string,
   onChange = () => {},
   access: AdminAccess = adminAccess(),
-) {
-  const registry = host.engine.registry;
+): Promise<HostPolicyHandler> {
+  const registry = host?.engine.registry;
+  const disabledSet = new Set<string>();
   if (await Bun.file(path).exists()) {
     const stored = await Bun.file(path).json();
     if (
@@ -16,25 +29,40 @@ export async function hostPolicy(
       !stored.disabled.every((id: unknown) => typeof id === "string")
     )
       throw new Error("Invalid host policy file");
-    for (const id of stored.disabled)
-      if (registry.describe(id)) registry.setEnabled(id, false);
+    for (const id of stored.disabled) {
+      disabledSet.add(id);
+      if (registry?.describe(id)) registry.setEnabled(id, false);
+    }
   }
   let tail = Promise.resolve();
-  return async (request: Request, remoteAddress: string | undefined) => {
-    const url = new URL(request.url);
+  const handler = async (
+    request: Request,
+    remoteAddress: string | undefined,
+  ) => {
     if (!access(request, remoteAddress))
-      return new Response(ADMIN_DENIED, { status: 403 });
+      return unauthorizedResponse(access, request, remoteAddress, ADMIN_DENIED);
     if (request.method === "GET")
-      return Response.json(host.catalog(), {
-        headers: { "Cache-Control": "no-store" },
-      });
+      return Response.json(
+        host
+          ? host.catalog()
+          : {
+              snapshot: "",
+              coverage: { completeness: "empty" },
+              plugins: [],
+            },
+        {
+          headers: { "Cache-Control": "no-store" },
+        },
+      );
     if (request.method !== "POST")
       return new Response("Use POST", { status: 405 });
     if (
-      request.headers.get("Origin") !== url.origin ||
+      !isSameOriginMutation(access, request) ||
       request.headers.get("Content-Type") !== "application/json"
     )
       return new Response("Same-origin JSON request required", { status: 403 });
+    if (!host || !registry)
+      return new Response("No base map loaded", { status: 404 });
     let body: any;
     try {
       body = await request.json();
@@ -57,6 +85,8 @@ export async function hostPolicy(
       );
       await rename(`${path}.tmp`, path);
       registry.setEnabled(body.id, body.enabled);
+      disabledSet.clear();
+      for (const id of disabled) disabledSet.add(id);
       onChange();
     });
     tail = work.catch(() => {});
@@ -67,4 +97,7 @@ export async function hostPolicy(
       return new Response("Could not persist host policy", { status: 500 });
     }
   };
+  handler.disabledIds = () =>
+    registry ? registry.disabledIds : [...disabledSet].sort();
+  return handler;
 }

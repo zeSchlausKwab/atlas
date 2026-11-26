@@ -1,6 +1,8 @@
 import { fipsStatusView } from "../../shared/fips-status-view";
 export { fipsStatusView } from "../../shared/fips-status-view";
 import { updateClientDiscovery } from "./client-link";
+import { patchKeyedList, setText } from "./host-dom";
+import { reportHostError } from "./host-toast";
 interface FipsStatus {
   version: 2;
   state: "connected" | "connecting" | "stopped" | "failed";
@@ -103,20 +105,27 @@ export function startFips() {
       `FIPS ${s.settings.enabled ? "enabled" : "off"} · HTTP map delivery ${s.settings.httpEnabled ? "enabled" : "off"}. Administration stays on this local/LAN address.`,
     );
     const list = el("maps");
-    list.replaceChildren();
-    for (const map of s.maps) {
-      const item = document.createElement("details"),
-        summary = document.createElement("summary"),
-        info = document.createElement("p"),
-        root = document.createElement("code");
-      summary.textContent = `${map.name} · ${byteSize(map.bytes)}`;
-      info.textContent = map.relayErrors.length
-        ? `Discovery relay delivery pending: ${map.relayErrors.join("; ")}`
-        : (map.publication ?? "Published");
-      root.textContent = map.root;
-      item.append(summary, info, root);
-      list.append(item);
-    }
+    patchKeyedList(list, s.maps, {
+      key: (map) => map.id,
+      create: () => {
+        const item = document.createElement("details"),
+          summary = document.createElement("summary"),
+          info = document.createElement("p"),
+          root = document.createElement("code");
+        item.append(summary, info, root);
+        return item;
+      },
+      update: (item, map) => {
+        setText(item.querySelector("summary"), `${map.name} · ${byteSize(map.bytes)}`);
+        setText(
+          item.querySelector("p"),
+          map.relayErrors.length
+            ? `Discovery relay delivery pending: ${map.relayErrors.join("; ")}`
+            : (map.publication ?? "Published"),
+        );
+        setText(item.querySelector("code"), map.root);
+      },
+    });
     text(
       "json",
       JSON.stringify(
@@ -180,7 +189,10 @@ export function startFips() {
       snapshot = value;
       paint();
     } catch (error) {
-      if (!closed) text("message", String(error));
+      if (!closed) {
+        text("message", String(error));
+        reportHostError(error, "FIPS status");
+      }
     } finally {
       pending = undefined;
       refresh.disabled = false;
@@ -225,6 +237,7 @@ export function startFips() {
       );
     } catch (error) {
       text("settings-status", String(error));
+      reportHostError(error, "FIPS settings");
     } finally {
       save.disabled = false;
     }

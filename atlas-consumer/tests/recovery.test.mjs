@@ -219,18 +219,21 @@ test('closed renderer and withdrawn source callbacks cannot alter recovery UI', 
 });
 
 test('renderer retry keeps camera and retained sessions while clearing transfer failures', () => {
-  const { CompositionMap } = moduleOf(rendererSource, { require: () => ({}) });
+  const { CompositionMap } = moduleOf(rendererSource, {
+    require: specifier => (specifier === './base-map' ? { BaseMap: class {} } : {}),
+  });
   const map = Object.create(CompositionMap.prototype), retried = [];
   const reader = { offline: true, cache: new Map([['tile', 'decoded']]) };
-  const session = { source: { reader }, placesFailed: true,
+  const session = { source: { reader },
     scheduler: { retry: () => retried.push('tiles') }, raster: { retry: () => retried.push('raster') },
-    labels: { retry: () => retried.push('labels') }, placesView: { retry: () => retried.push('places') } };
+    labels: { retry: () => retried.push('labels') }, borders: { retry: () => retried.push('borders') },
+    placesView: { retry: () => retried.push('places') } };
   Object.assign(map, { sessions: new Map([['one', session]]), center: [0.2, 0.3], zoom: 14,
     invalidate: () => retried.push('invalidate') });
   map.setOffline(false);
-  assert.deepEqual(retried, ['tiles', 'raster', 'labels', 'places', 'invalidate']);
+  assert.deepEqual(retried, ['tiles', 'raster', 'labels', 'borders', 'places', 'invalidate']);
   assert.equal(reader.offline, false); assert.equal(reader.cache.get('tile'), 'decoded');
-  assert.deepEqual(map.center, [0.2, 0.3]); assert.equal(map.zoom, 14); assert.equal(session.placesFailed, false);
+  assert.deepEqual(map.center, [0.2, 0.3]); assert.equal(map.zoom, 14);
 });
 
 test('partial discovery selects and fits usable maps, shows ready UI, and retains its refresh warning', async () => {

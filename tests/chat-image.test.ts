@@ -10,7 +10,7 @@ import type { WireMessage } from "../packages/chat/src/protocol";
 
 const png =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
-test("image pixels reach the model and follow-ups, stay out of exports and clear with a new chat", async () => {
+test("image pixels reach the initial model round, strip on follow-ups, stay out of exports and clear with a new chat", async () => {
   const history: WireMessage[][] = [];
   const session = new AtlasAgentSession(
     {
@@ -30,7 +30,8 @@ test("image pixels reach the model and follow-ups, stay out of exports and clear
     { type: "image_url", image_url: { url: png, detail: "high" } },
   ];
   expect(history[0]![1]!.content).toEqual(expected);
-  expect(history[1]![1]!.content).toEqual(expected);
+  expect(history[1]![1]!.content).toBe("Read the plan");
+  expect(JSON.stringify(history[1])).not.toContain("iVBOR");
   expect(JSON.stringify(session.exportConversation())).not.toContain("iVBOR");
   session.clear();
   await session.send("Hello");

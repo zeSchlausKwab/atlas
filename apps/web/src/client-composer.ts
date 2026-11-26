@@ -62,6 +62,77 @@ const colors = [
   "#426db0",
   "#628738",
 ];
+export const STARTUP_RELAY_TIMEOUT_MS = 4_000;
+export const STARTUP_RELAY_GRACE_MS = 350;
+const SAVE_DEBOUNCE_MS = 250;
+
+/** Run relay startup tasks in parallel with a short grace window after the first
+ * relay reaches EOSE so slow or unreachable relays never block startup for 15 s. */
+export async function awaitParallelRelays<T>(
+  tasks: Array<() => Promise<T>>,
+  options: { graceMs?: number; timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<{ fulfilled: T[]; errors: string[]; timedOut: boolean }> {
+  if (!tasks.length) return { fulfilled: [], errors: [], timedOut: false };
+  const graceMs = options.graceMs ?? STARTUP_RELAY_GRACE_MS;
+  const timeoutMs = options.timeoutMs ?? STARTUP_RELAY_TIMEOUT_MS;
+  const fulfilled: T[] = [];
+  const errors: string[] = [];
+  let remaining = tasks.length;
+  let settled = false;
+  let timedOut = false;
+
+  await new Promise<void>((resolve) => {
+    let overallTimer: ReturnType<typeof setTimeout> | undefined;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (viaTimeout = false) => {
+      if (settled) return;
+      settled = true;
+      if (viaTimeout && remaining > 0) timedOut = true;
+      clearTimeout(overallTimer);
+      clearTimeout(graceTimer);
+      options.signal?.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    const onAbort = () => finish(false);
+    if (options.signal?.aborted) {
+      finish(false);
+      return;
+    }
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    overallTimer = setTimeout(() => finish(true), timeoutMs);
+    for (const task of tasks) {
+      Promise.resolve()
+        .then(task)
+        .then(
+          (value) => {
+            fulfilled.push(value);
+            remaining--;
+            if (remaining === 0) finish(false);
+            else if (!graceTimer)
+              graceTimer = setTimeout(() => finish(false), graceMs);
+          },
+          (err) => {
+            errors.push(String(err));
+            remaining--;
+            if (remaining === 0) finish(false);
+          },
+        );
+    }
+  });
+  return { fulfilled, errors, timedOut };
+}
+
+interface CardRefs {
+  signature: string;
+  check: HTMLInputElement;
+  up: HTMLButtonElement;
+  down: HTMLButtonElement;
+  layers: Map<MapLayer, HTMLInputElement>;
+  boundaries?: HTMLInputElement;
+  labels?: HTMLInputElement;
+  rasters: Map<string, { toggle: HTMLInputElement; dial: HTMLInputElement }>;
+}
+
 interface Entry {
   offer: MapOffer;
   enabled: boolean;
@@ -79,6 +150,7 @@ interface Entry {
   error?: string;
   card?: HTMLElement;
   status?: HTMLElement;
+  cardRefs?: CardRefs;
 }
 interface SavedSource {
   root?: string;
@@ -188,9 +260,14 @@ export async function createComposer(
     }
   };
   document.addEventListener("atlas-view-change", onPresentationChange);
+  let saveTimer: ReturnType<typeof setTimeout> | undefined;
+  let pendingCamera = false;
   const watches: Array<{ relay: string; author: string; close: () => void }> =
     [];
   const stop = () => {
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+    pendingCamera = false;
     document.removeEventListener("atlas-view-change", onPresentationChange);
     for (const w of watches) w.close();
     for (const e of entries)
@@ -310,15 +387,15 @@ export async function createComposer(
     select.disabled = !sources.length;
     document.getElementById("source-scope-hint")!.textContent = sources.length
       ? "Search, queries, extraction, offline exports and server tools use this source. Client routes and isochrones use all compatible selected maps."
-      : "Select a map in Client composer to enable tools.";
+      : "Select a map in Map → Sources to enable tools.";
     document.getElementById("tool-panels")!.inert = !sources.length;
     if (focused()) map.reader = focused()!;
   }
   function message(value: string) {
     el("message").textContent = value;
   }
-  function save(withCamera = false) {
-    if (options.local || applying) return;
+  function writeSavedUrl(withCamera: boolean) {
+    if (options.local || applying || paused) return;
     const value: Recipe = {
       version: 1,
       toolSource: focusId,
@@ -353,7 +430,26 @@ export async function createComposer(
     fragment.set("view", JSON.stringify(value));
     link.hash = fragment.toString();
     history.replaceState(null, "", link.href);
+  }
+  function save(withCamera = false, immediate = false) {
+    if (options.local || applying) return;
     refreshViewState();
+    if (immediate) {
+      clearTimeout(saveTimer);
+      saveTimer = undefined;
+      const includeCamera = withCamera || pendingCamera;
+      pendingCamera = false;
+      writeSavedUrl(includeCamera);
+      return;
+    }
+    pendingCamera = pendingCamera || withCamera;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      saveTimer = undefined;
+      const includeCamera = pendingCamera;
+      pendingCamera = false;
+      writeSavedUrl(includeCamera);
+    }, SAVE_DEBOUNCE_MS);
   }
   function status(entry: Entry) {
     if (!entry.status) return;
@@ -514,224 +610,333 @@ export async function createComposer(
     if (on) await subscribe(entry);
     return true;
   }
-  function buildCards() {
-    el("sources").replaceChildren();
-    entries.forEach((entry, index) => {
-      const m = displayManifest(entry),
-        card = text("article", "", "composition-card"),
-        heading = text("div", "", "composition-card-heading"),
-        label = document.createElement("label"),
-        check = document.createElement("input"),
-        up = text("button", "↑") as HTMLButtonElement;
-      entry.card = card;
-      card.style.setProperty("--source-color", entry.color);
-      card.setAttribute("aria-label", m.name);
-      check.type = "checkbox";
-      check.checked = entry.enabled;
-      check.setAttribute("aria-label", `Use ${m.name}`);
-      check.onchange = async () => {
-        if (!(await enable(entry, check.checked)))
-          check.checked = entry.enabled;
-      };
-      label.append(check, text("span", m.name));
-      up.setAttribute("aria-label", `Raise priority of ${m.name}`);
-      up.disabled = index === 0;
-      up.onclick = () => {
-        entries.splice(index, 1);
-        entries.splice(index - 1, 0, entry);
+  function cardSignature(entry: Entry, m: ReturnType<typeof displayManifest>) {
+    return [
+      m.name,
+      entry.offer.url,
+      entry.offer.bytes,
+      m.snapshot,
+      m.minZoom,
+      m.maxZoom,
+      (m.tileLayers ?? []).join(","),
+      m.capabilities.join(","),
+      (m.rasters ?? []).map((r) => `${r.id}:${r.name}`).join(","),
+    ].join("|");
+  }
+  function createCard(entry: Entry, m: ReturnType<typeof displayManifest>, sig: string) {
+    const wasDetailsOpen =
+      entry.card?.querySelector<HTMLDetailsElement>("details")?.open ?? false;
+    const card = text("article", "", "composition-card"),
+      heading = text("div", "", "composition-card-heading"),
+      label = document.createElement("label"),
+      check = document.createElement("input"),
+      controls = text("div", "", "composition-priority-buttons"),
+      up = text("button", "↑") as HTMLButtonElement,
+      down = text("button", "↓") as HTMLButtonElement;
+    card.style.setProperty("--source-color", entry.color);
+    card.setAttribute("aria-label", m.name);
+    check.type = "checkbox";
+    check.checked = entry.enabled;
+    check.setAttribute("aria-label", `Use ${m.name}`);
+    check.onchange = async () => {
+      if (!(await enable(entry, check.checked))) check.checked = entry.enabled;
+    };
+    label.append(check, text("span", m.name));
+    up.type = "button";
+    up.setAttribute("aria-label", `Raise priority of ${m.name}`);
+    up.onclick = () => {
+      const i = entries.indexOf(entry);
+      if (i <= 0) return;
+      entries.splice(i, 1);
+      entries.splice(i - 1, 0, entry);
+      sync();
+      save();
+      buildCards();
+      (up.disabled ? down : up).focus();
+    };
+    down.type = "button";
+    down.setAttribute("aria-label", `Lower priority of ${m.name}`);
+    down.onclick = () => {
+      const i = entries.indexOf(entry);
+      if (i < 0 || i >= entries.length - 1) return;
+      entries.splice(i, 1);
+      entries.splice(i + 1, 0, entry);
+      sync();
+      save();
+      buildCards();
+      (down.disabled ? up : down).focus();
+    };
+    controls.append(up, down);
+    heading.append(label, controls);
+    entry.status = text("p", "", "source-status");
+    card.append(
+      heading,
+      text(
+        "p",
+        `${entry.offer.url.startsWith("htree:") ? "Content root " + entry.offer.hashtree!.root.slice(0, 12) + "…" : new URL(entry.offer.url).host} · z${m.minZoom}–${m.maxZoom} · ${size(entry.offer.bytes)} file`,
+        "quiet",
+      ),
+      entry.status,
+    );
+    card.append(
+      text(
+        "p",
+        entry.local
+          ? "Local file · self-contained"
+          : `Hashtree · ${entry.offer.hashtree!.root.slice(0, 16)}…`,
+        "quiet",
+      ),
+    );
+    const layers = document.createElement("fieldset");
+    layers.className = "composition-layers";
+    layers.append(text("legend", "Display layers from this source"));
+    const layerInputs = new Map<MapLayer, HTMLInputElement>();
+    for (const layer of MAP_LAYERS) {
+      if (!m.tileLayers?.includes(layer)) continue;
+      const row = document.createElement("label"),
+        input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = entry.layers.includes(layer);
+      input.onchange = () => {
+        entry.layers = input.checked
+          ? [...entry.layers, layer]
+          : entry.layers.filter((l) => l !== layer);
         sync();
         save();
-        buildCards();
       };
-      heading.append(label, up);
-      entry.status = text("p", "", "source-status");
-      card.append(
-        heading,
-        text(
-          "p",
-          `${entry.offer.url.startsWith("htree:") ? "Content root " + entry.offer.hashtree!.root.slice(0, 12) + "…" : new URL(entry.offer.url).host} · z${m.minZoom}–${m.maxZoom} · ${size(entry.offer.bytes)} file`,
-          "quiet",
-        ),
-        entry.status,
+      layerInputs.set(layer, input);
+      row.append(
+        input,
+        text("span", layer[0]!.toUpperCase() + layer.slice(1)),
       );
-      card.append(
-        text(
-          "p",
-          entry.local
-            ? "Local file · self-contained"
-            : `Hashtree · ${entry.offer.hashtree!.root.slice(0, 16)}…`,
-          "quiet",
-        ),
-      );
-      const layers = document.createElement("fieldset");
-      layers.className = "composition-layers";
-      layers.append(text("legend", "Display layers from this source"));
-      for (const layer of MAP_LAYERS) {
-        if (!m.tileLayers?.includes(layer)) continue;
-        const row = document.createElement("label"),
-          input = document.createElement("input");
-        input.type = "checkbox";
-        input.checked = entry.layers.includes(layer);
-        input.onchange = () => {
-          entry.layers = input.checked
-            ? [...entry.layers, layer]
-            : entry.layers.filter((l) => l !== layer);
-          sync();
-          save();
-        };
-        row.append(
-          input,
-          text("span", layer[0]!.toUpperCase() + layer.slice(1)),
-        );
-        layers.append(row);
-      }
-      if (m.capabilities.includes("boundary-rendering")) {
-        const row = document.createElement("label"),
-          input = document.createElement("input");
-        input.type = "checkbox";
-        input.checked = entry.boundaries !== false;
-        input.onchange = () => {
-          entry.boundaries = input.checked;
-          sync();
-          save();
-        };
-        row.append(input, text("span", "Administrative borders"));
-        layers.append(row);
-        layers.append(
-          text(
-            "small",
-            "Countries first; regions and local areas appear as you zoom in. Dashed lines show smaller administrative areas.",
-            "quiet",
-          ),
-        );
-      } else if (m.capabilities.includes("administrative-boundaries")) {
-        layers.append(
-          text(
-            "small",
-            "Administrative polygons are available to analysis tools. This archive needs a border display amendment to draw them automatically.",
-            "quiet",
-          ),
-        );
-      }
-      if (m.capabilities.includes("map-labels")) {
-        const row = document.createElement("label"),
-          input = document.createElement("input");
-        input.type = "checkbox";
-        input.checked = entry.labels;
-        input.onchange = () => {
-          entry.labels = input.checked;
-          sync();
-          save();
-        };
-        row.append(input, text("span", "Labels"));
-        layers.append(row);
-      }
-      for (const raster of m.rasters ?? []) {
-        const state = entry.rasterLayers![raster.id]!,
-          row = text("div", "", "composer-raster"),
-          toggle = document.createElement("input"),
-          label = text("label", ""),
-          dialLabel = text("label", "Opacity", "composer-raster-opacity"),
-          dial = document.createElement("input");
-        toggle.type = "checkbox";
-        toggle.checked = state.enabled;
-        label.append(toggle, document.createTextNode(raster.name));
-        dial.setAttribute("aria-label", `${raster.name} opacity`);
-        dial.type = "range";
-        dial.min = "0";
-        dial.max = "1";
-        dial.step = "0.05";
-        dial.value = String(state.opacity);
-        dial.disabled = !state.enabled;
-        toggle.onchange = () => {
-          state.enabled = toggle.checked;
-          dial.disabled = !state.enabled;
-          sync();
-          save();
-        };
-        dial.oninput = () => {
-          state.opacity = Number(dial.value);
-          sync();
-          save();
-        };
-        dialLabel.append(dial);
-        row.append(label, dialLabel);
-        layers.append(row);
-      }
-      card.append(
-        layers,
-        text(
-          "p",
-          "These switches control display reads. Search, routing and analysis use the independent on-demand choices in Layers & data.",
-          "quiet",
-        ),
-      );
-      const links = text("div", "", "host-actions"),
-        fit = text("button", "Go to map") as HTMLButtonElement;
-      fit.onclick = async () => {
-        if (!entry.enabled) {
-          if (!(await enable(entry, true))) return;
-          check.checked = true;
-        }
-        await subscribe(entry);
-        map.fit(
-          active()
-            .filter(
-              (s) =>
-                s.id === entry.offer.url ||
-                s.id.startsWith(`${entry.offer.url}#member=`),
-            )
-            .map((s) => s.id),
-        );
+      layers.append(row);
+    }
+    let boundariesInput: HTMLInputElement | undefined;
+    if (m.capabilities.includes("boundary-rendering")) {
+      const row = document.createElement("label"),
+        input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = entry.boundaries !== false;
+      input.onchange = () => {
+        entry.boundaries = input.checked;
+        sync();
+        save();
       };
-      links.append(fit);
-      for (const [label, path] of entry.local
-        ? []
-        : [
-            [
-              "Open this map only ↗",
-              sourceLink(entry.offer.url, entry.offer.api, entry.offer.id),
-            ],
-            ...(/^https?:/.test(entry.offer.url)
-              ? [["Atlas file ↗", entry.offer.url]]
-              : []),
-            ...(entry.offer.api && delivery.transport === "http"
-              ? [["Capabilities ↗", `${entry.offer.api}/capabilities`]]
-              : []),
-          ]) {
-        const a = document.createElement("a");
-        a.textContent = label!;
-        a.href = path!;
-        a.target = "_blank";
-        a.rel = "noopener";
-        links.append(a);
+      boundariesInput = input;
+      row.append(input, text("span", "Administrative borders"));
+      layers.append(row);
+      layers.append(
+        text(
+          "small",
+          "Countries first; regions and local areas appear as you zoom in. Dashed lines show smaller administrative areas.",
+          "quiet",
+        ),
+      );
+    } else if (m.capabilities.includes("administrative-boundaries")) {
+      layers.append(
+        text(
+          "small",
+          "Administrative polygons are available to analysis tools. This archive needs a border display amendment to draw them automatically.",
+          "quiet",
+        ),
+      );
+    }
+    let labelsInput: HTMLInputElement | undefined;
+    if (m.capabilities.includes("map-labels")) {
+      const row = document.createElement("label"),
+        input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = entry.labels;
+      input.onchange = () => {
+        entry.labels = input.checked;
+        sync();
+        save();
+      };
+      labelsInput = input;
+      row.append(input, text("span", "Labels"));
+      layers.append(row);
+    }
+    const rasterRefs = new Map<
+      string,
+      { toggle: HTMLInputElement; dial: HTMLInputElement }
+    >();
+    for (const raster of m.rasters ?? []) {
+      const state = (entry.rasterLayers![raster.id] ??= {
+          enabled: true,
+          opacity: entry.rasterOpacity ?? 0.6,
+        }),
+        row = text("div", "", "composer-raster"),
+        toggle = document.createElement("input"),
+        rasterLabel = text("label", ""),
+        dialLabel = text("label", "Opacity", "composer-raster-opacity"),
+        dial = document.createElement("input");
+      toggle.type = "checkbox";
+      toggle.checked = state.enabled;
+      rasterLabel.append(toggle, document.createTextNode(raster.name));
+      dial.setAttribute("aria-label", `${raster.name} opacity`);
+      dial.type = "range";
+      dial.min = "0";
+      dial.max = "1";
+      dial.step = "0.05";
+      dial.value = String(state.opacity);
+      dial.disabled = !state.enabled;
+      toggle.onchange = () => {
+        const current = (entry.rasterLayers![raster.id] ??= {
+          enabled: toggle.checked,
+          opacity: Number(dial.value),
+        });
+        current.enabled = toggle.checked;
+        dial.disabled = !current.enabled;
+        sync();
+        save();
+      };
+      dial.oninput = () => {
+        const current = (entry.rasterLayers![raster.id] ??= {
+          enabled: toggle.checked,
+          opacity: Number(dial.value),
+        });
+        current.opacity = Number(dial.value);
+        sync();
+        save();
+      };
+      dialLabel.append(dial);
+      row.append(rasterLabel, dialLabel);
+      layers.append(row);
+      rasterRefs.set(raster.id, { toggle, dial });
+    }
+    card.append(
+      layers,
+      text(
+        "p",
+        "These switches control display reads. Search, routing and analysis use the independent on-demand choices in Map → Layers & data.",
+        "quiet",
+      ),
+    );
+    const links = text("div", "", "host-actions"),
+      fit = text("button", "Go to map") as HTMLButtonElement;
+    fit.type = "button";
+    fit.onclick = async () => {
+      if (!entry.enabled) {
+        if (!(await enable(entry, true))) return;
+        check.checked = true;
       }
-      const details = document.createElement("details");
+      await subscribe(entry);
+      map.fit(
+        active()
+          .filter(
+            (s) =>
+              s.id === entry.offer.url ||
+              s.id.startsWith(`${entry.offer.url}#member=`),
+          )
+          .map((s) => s.id),
+      );
+    };
+    links.append(fit);
+    for (const [linkLabel, path] of entry.local
+      ? []
+      : [
+          [
+            "Open this map only ↗",
+            sourceLink(entry.offer.url, entry.offer.api, entry.offer.id),
+          ],
+          ...(/^https?:/.test(entry.offer.url)
+            ? [["Atlas file ↗", entry.offer.url]]
+            : []),
+          ...(entry.offer.api && delivery.transport === "http"
+            ? [["Capabilities ↗", `${entry.offer.api}/capabilities`]]
+            : []),
+        ]) {
+      const a = document.createElement("a");
+      a.textContent = linkLabel!;
+      a.href = path!;
+      a.target = "_blank";
+      a.rel = "noopener";
+      links.append(a);
+    }
+    const details = document.createElement("details");
+    details.open = wasDetailsOpen;
+    details.append(
+      text("summary", "Capabilities & identity"),
+      text("p", m.capabilities.join(" · "), "quiet"),
+      text("p", `Snapshot ${m.snapshot}`, "quiet"),
+    );
+    if (m.transport) {
+      const f = m.transport.federation;
       details.append(
-        text("summary", "Capabilities & identity"),
-        text("p", m.capabilities.join(" · "), "quiet"),
-        text("p", `Snapshot ${m.snapshot}`, "quiet"),
+        text(
+          "p",
+          f
+            ? `OSM revision ${f.sourceRevision} · ${f.contract} · ${Object.keys(m.transport.profiles).join(", ")}`
+            : "Legacy routing · requires the same compiled graph",
+          "quiet",
+        ),
       );
-      if (m.transport) {
-        const f = m.transport.federation;
-        details.append(
-          text(
-            "p",
-            f
-              ? `OSM revision ${f.sourceRevision} · ${f.contract} · ${Object.keys(m.transport.profiles).join(", ")}`
-              : "Legacy routing · requires the same compiled graph",
-            "quiet",
-          ),
-        );
+    }
+    if (m.selection)
+      details.append(
+        text("p", `Derived from ${m.selection.parentSnapshot}`, "quiet"),
+      );
+    card.append(details, links);
+    entry.card = card;
+    entry.cardRefs = {
+      signature: sig,
+      check,
+      up,
+      down,
+      layers: layerInputs,
+      boundaries: boundariesInput,
+      labels: labelsInput,
+      rasters: rasterRefs,
+    };
+  }
+  function buildCards() {
+    const container = el("sources");
+    const activeEl = document.activeElement as HTMLElement | null;
+    const activeSet = new Set<HTMLElement>();
+    entries.forEach((entry, index) => {
+      const m = displayManifest(entry);
+      const sig = cardSignature(entry, m);
+      if (!entry.card || entry.cardRefs?.signature !== sig) {
+        const previous = entry.card;
+        createCard(entry, m, sig);
+        if (previous && previous.parentElement === container) {
+          container.replaceChild(entry.card!, previous);
+        }
       }
-      if (m.selection)
-        details.append(
-          text("p", `Derived from ${m.selection.parentSnapshot}`, "quiet"),
-        );
-      card.append(details, links);
-      el("sources").append(card);
+      const card = entry.card!;
+      const refs = entry.cardRefs!;
+      card.style.setProperty("--source-color", entry.color);
+      refs.check.checked = entry.enabled;
+      refs.up.disabled = index === 0;
+      refs.down.disabled = index === entries.length - 1;
+      for (const [layer, input] of refs.layers)
+        input.checked = entry.layers.includes(layer);
+      if (refs.boundaries) refs.boundaries.checked = entry.boundaries !== false;
+      if (refs.labels) refs.labels.checked = entry.labels;
+      for (const [rasterId, ctrl] of refs.rasters) {
+        const state = entry.rasterLayers?.[rasterId];
+        if (!state) continue;
+        ctrl.toggle.checked = state.enabled;
+        ctrl.dial.disabled = !state.enabled;
+        if (Number(ctrl.dial.value) !== state.opacity)
+          ctrl.dial.value = String(state.opacity);
+      }
+      activeSet.add(card);
+      const currentAtIndex = container.children[index];
+      if (currentAtIndex !== card)
+        container.insertBefore(card, currentAtIndex ?? null);
       status(entry);
     });
+    for (const child of [...container.children]) {
+      if (!activeSet.has(child as HTMLElement)) child.remove();
+    }
+    if (
+      activeEl &&
+      container.contains(activeEl) &&
+      document.activeElement !== activeEl
+    ) {
+      activeEl.focus();
+    }
   }
   function addOffer(offer: MapOffer, initial = false) {
     if (!offer.hashtree) return;
@@ -828,7 +1033,11 @@ export async function createComposer(
       color: colors[entries.length % colors.length]!,
     });
   }
-  async function listen(relay: string, author: string) {
+  async function listen(
+    relay: string,
+    author: string,
+    timeoutMs = 15_000,
+  ) {
     const previous = watches.findIndex(
       (w) => w.relay === relay && w.author === author,
     );
@@ -987,7 +1196,7 @@ export async function createComposer(
                   "Discovery is taking longer than expected; the relay remains connected for late offers.",
                 ),
               ),
-            15_000,
+            timeoutMs,
           );
         }),
       ]);
@@ -995,7 +1204,11 @@ export async function createComposer(
       clearTimeout(deadline);
     }
   }
-  async function discover(url: string, initial = false) {
+  async function discover(
+    url: string,
+    initial = false,
+    collectRelays?: Array<{ relay: string; author: string }>,
+  ) {
     url = new URL("/discovery", httpUrl(url, location.href)).href;
     const response = await fetch(url, {
       cache: "no-store",
@@ -1022,7 +1235,13 @@ export async function createComposer(
     el<HTMLInputElement>("publisher").value = info.pubkey;
     // The HTTP response already contains signed offers. Direct inspection must
     // not wait for a WebSocket relay; peer discovery remains a FIPS concern.
-    if (delivery.transport === "fips") await listen(info.relay, info.pubkey);
+    if (delivery.transport === "fips") {
+      if (collectRelays) {
+        if (info.relay) collectRelays.push({ relay: info.relay, author: info.pubkey });
+      } else {
+        await listen(info.relay, info.pubkey, STARTUP_RELAY_TIMEOUT_MS);
+      }
+    }
   }
 
   const hash = new URLSearchParams(location.hash.slice(1)).get("view");
@@ -1152,39 +1371,53 @@ export async function createComposer(
     });
   }
 
-  for (const url of new Set(
-    options.local
-      ? []
-      : [
-          ...(options.catalog ? [options.catalog] : []),
-          ...(recipe?.catalogs ?? []),
-        ],
-  )) {
-    try {
-      await discover(url, true);
-    } catch (e) {
-      failures.push(String(e));
-    }
+  const discoveredRelays: Array<{ relay: string; author: string }> = [];
+  const startupCatalogs = [
+    ...new Set(
+      options.local
+        ? []
+        : [
+            ...(options.catalog ? [options.catalog] : []),
+            ...(recipe?.catalogs ?? []),
+          ],
+    ),
+  ];
+  const catalogResults = await Promise.allSettled(
+    startupCatalogs.map((url) => discover(url, true, discoveredRelays)),
+  );
+  for (const result of catalogResults) {
+    if (result.status === "rejected") failures.push(String(result.reason));
   }
-  for (const d of [
+  const startupRelays = [
     ...(options.discovery?.relays.map((relay) => ({
       relay,
       author: options.discovery!.publisher,
     })) ?? []),
     ...(recipe?.discovery ?? []),
+    ...discoveredRelays,
   ]
     .filter(
       (d, i, all) =>
         all.findIndex((x) => x.relay === d.relay && x.author === d.author) ===
         i,
     )
-    .slice(0, 8)) {
-    try {
-      await listen(d.relay, d.author);
-    } catch (e) {
-      failures.push(String(e));
-    }
+    .slice(0, 8);
+  const relayStartup = await awaitParallelRelays(
+    startupRelays.map(
+      (d) => () => listen(d.relay, d.author, STARTUP_RELAY_TIMEOUT_MS),
+    ),
+    {
+      graceMs: STARTUP_RELAY_GRACE_MS,
+      timeoutMs: STARTUP_RELAY_TIMEOUT_MS,
+      signal: options.signal,
+    },
+  );
+  if (relayStartup.timedOut && !relayStartup.fulfilled.length) {
+    failures.push(
+      "Discovery is taking longer than expected; the relay remains connected for late offers.",
+    );
   }
+  failures.push(...relayStartup.errors);
   options.signal.throwIfAborted();
   if (
     !recipe &&
@@ -1277,7 +1510,7 @@ export async function createComposer(
     c.zoom >= 0 &&
     c.zoom <= 20 &&
     c.pitch >= 0 &&
-    c.pitch <= 60
+    c.pitch <= 65
   ) {
     map.center = c.center;
     map.zoom = c.zoom;
@@ -1323,7 +1556,7 @@ export async function createComposer(
       message("Share the .atlas file to reopen this local composition.");
       return;
     }
-    save(true);
+    save(true, true);
     try {
       await navigator.clipboard.writeText(location.href);
       message(
@@ -1410,7 +1643,7 @@ export async function createComposer(
       picker.value = id;
       buildCards();
       applying = false;
-      save(true);
+      save(true, true);
       message(
         "Publisher view applied. Tools remain on demand; nothing is bulk-downloaded.",
       );
@@ -1434,7 +1667,7 @@ export async function createComposer(
     active,
     focused,
     updateStatus: () => entries.forEach(status),
-    save: () => save(true),
+    save: () => save(true, true),
     destroy() {
       options.signal.removeEventListener("abort", stop);
       stop();

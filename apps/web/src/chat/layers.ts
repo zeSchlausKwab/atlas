@@ -1,6 +1,9 @@
-import type { Feature, FeatureCollection, Position } from "geojson";
+import type { Feature, FeatureCollection, Geometry, Position } from "geojson";
 import { project } from "../../../../packages/format/src/index";
-import { worldProjector } from "../../../../packages/renderer/src/camera";
+import {
+  cameraBounds,
+  worldProjector,
+} from "../../../../packages/renderer/src/camera";
 import type { WorkspaceMap } from "../../../../packages/renderer/src/workspace-map";
 import {
   validateDrawing,
@@ -13,6 +16,7 @@ import {
   type DrawingStyle,
   type LegendEntry,
 } from "../../../../packages/chat/src/drawing-style";
+
 export interface InspectedFeature {
   id?: string | number;
   layer: string;
@@ -33,11 +37,105 @@ export interface ChatLayer {
   provenance?: Record<string, unknown>;
   bounds: [number, number, number, number] | null;
 }
+
+interface ProjectedChatGeometry {
+  bounds: [number, number, number, number];
+  area: boolean;
+  point: boolean;
+  dots: Float64Array;
+  rings: Array<{ points: Float64Array; closed: boolean }>;
+}
+
+function projectChatFeature(g: Geometry): ProjectedChatGeometry {
+  let minX = Infinity,
+    minY = Infinity,
+    maxX = -Infinity,
+    maxY = -Infinity;
+  const dotList: number[] = [];
+  const rings: Array<{ points: Float64Array; closed: boolean }> = [];
+  let area = false,
+    point = false;
+
+  const include = (wx: number, wy: number) => {
+    if (wx < minX) minX = wx;
+    if (wy < minY) minY = wy;
+    if (wx > maxX) maxX = wx;
+    if (wy > maxY) maxY = wy;
+  };
+  const addDot = (p: Position) => {
+    const [wx, wy] = project(p[0]!, p[1]!);
+    include(wx, wy);
+    dotList.push(wx, wy);
+    point = true;
+  };
+  const addRing = (coords: Position[], closed: boolean) => {
+    const points = new Float64Array(coords.length * 2);
+    for (let i = 0; i < coords.length; i++) {
+      const [wx, wy] = project(coords[i]![0]!, coords[i]![1]!);
+      points[i * 2] = wx;
+      points[i * 2 + 1] = wy;
+      include(wx, wy);
+    }
+    rings.push({ points, closed });
+  };
+
+  switch (g.type) {
+    case "Point":
+      addDot(g.coordinates);
+      break;
+    case "MultiPoint":
+      for (const p of g.coordinates) addDot(p);
+      break;
+    case "LineString":
+      addRing(g.coordinates, false);
+      break;
+    case "MultiLineString":
+      for (const line of g.coordinates) addRing(line, false);
+      break;
+    case "Polygon":
+      area = true;
+      for (const r of g.coordinates) addRing(r, true);
+      break;
+    case "MultiPolygon":
+      area = true;
+      for (const poly of g.coordinates)
+        for (const r of poly) addRing(r, true);
+      break;
+  }
+
+  return {
+    bounds: [minX, minY, maxX, maxY],
+    area,
+    point,
+    dots: Float64Array.from(dotList),
+    rings,
+  };
+}
+
+function layerWorldBounds(
+  bounds: ChatLayer["bounds"],
+): [number, number, number, number] | null {
+  if (!bounds) return null;
+  const nw = project(bounds[0], bounds[3]);
+  const se = project(bounds[2], bounds[1]);
+  return [
+    Math.min(nw[0], se[0]),
+    Math.min(nw[1], se[1]),
+    Math.max(nw[0], se[0]),
+    Math.max(nw[1], se[1]),
+  ];
+}
+
 export class ChatLayers {
   private values: ChatLayer[] = [];
   private remove: () => void;
   private listeners = new Set<() => void>();
   private cachedKey = "";
+  private projectedFeatures = new WeakMap<Feature, ProjectedChatGeometry>();
+  private layerMercatorBounds = new WeakMap<
+    ChatLayer,
+    [number, number, number, number] | null
+  >();
   private paths: Array<{
     layer: ChatLayer;
     feature: Feature;
@@ -58,95 +156,91 @@ export class ChatLayers {
     radius: number;
     labelColor: string;
   }> = [];
+
+  private getProjected(feature: Feature): ProjectedChatGeometry {
+    let cached = this.projectedFeatures.get(feature);
+    if (!cached) {
+      cached = projectChatFeature(feature.geometry);
+      this.projectedFeatures.set(feature, cached);
+    }
+    return cached;
+  }
+
+  private getLayerWorldBounds(layer: ChatLayer) {
+    if (!this.layerMercatorBounds.has(layer)) {
+      this.layerMercatorBounds.set(layer, layerWorldBounds(layer.bounds));
+    }
+    return this.layerMercatorBounds.get(layer) ?? null;
+  }
+
   constructor(readonly map: WorkspaceMap) {
     this.remove = map.overlays.add({
       id: "chat-results",
       order: 48,
       draw: (frame) => {
         const { camera, ctx } = frame;
-        const key = JSON.stringify(camera);
+        const key = `${camera.center[0]}|${camera.center[1]}|${camera.zoom}|${camera.width}|${camera.height}|${camera.pitch}|${camera.bearing}`;
         if (key !== this.cachedKey) {
           this.cachedKey = key;
           this.paths = [];
           this.labels = [];
           const occupied = new LabelGrid();
           const screen = worldProjector(camera);
-          const xy = (p: Position) => screen(project(p[0]!, p[1]!));
-          const line = (
-            path: Path2D,
-            positions: Position[],
-            close = false,
-            visit?: (x: number, y: number) => void,
-          ) => {
-            positions.forEach((p, i) => {
-              const [x, y] = xy(p);
-              visit?.(x, y);
-              if (i) path.lineTo(x, y);
-              else path.moveTo(x, y);
-            });
-            if (close) path.closePath();
-          };
-          for (const layer of this.values)
+          // Pad viewport bounds so markers/strokes near edges aren't prematurely culled.
+          const view = cameraBounds(camera, 24);
+          for (const layer of this.values) {
+            const lb = this.getLayerWorldBounds(layer);
+            if (
+              lb &&
+              (lb[2] < view[0] ||
+                lb[0] > view[2] ||
+                lb[3] < view[1] ||
+                lb[1] > view[3])
+            ) {
+              continue;
+            }
             for (const f of layer.collection.features) {
+              const proj = this.getProjected(f);
+              if (
+                !Number.isFinite(proj.bounds[0]) ||
+                proj.bounds[2] < view[0] ||
+                proj.bounds[0] > view[2] ||
+                proj.bounds[3] < view[1] ||
+                proj.bounds[1] > view[3]
+              ) {
+                continue;
+              }
               const visual = featureStyle(f, layer.color, layer.style);
-              const path = new Path2D(),
-                g = f.geometry;
+              const path = new Path2D();
               const anchors: Array<[number, number]> = [];
               const extent = [Infinity, Infinity, -Infinity, -Infinity];
-              const outline = (p: Position[], close = false) => {
-                line(
-                  path,
-                  p,
-                  close,
-                  visual.label
-                    ? (x, y) => {
-                        extent[0] = Math.min(extent[0]!, x);
-                        extent[1] = Math.min(extent[1]!, y);
-                        extent[2] = Math.max(extent[2]!, x);
-                        extent[3] = Math.max(extent[3]!, y);
-                      }
-                    : undefined,
-                );
-              };
-              let area = false,
-                point = false;
-              const dot = (p: Position) => {
-                const [x, y] = xy(p);
+              for (let i = 0; i < proj.dots.length; i += 2) {
+                const [x, y] = screen([proj.dots[i]!, proj.dots[i + 1]!]);
                 anchors.push([x, y]);
                 path.moveTo(x + visual.radius, y);
                 path.arc(x, y, visual.radius, 0, Math.PI * 2);
-                point = true;
-              };
-              switch (g.type) {
-                case "Point":
-                  dot(g.coordinates);
-                  break;
-                case "MultiPoint":
-                  g.coordinates.forEach(dot);
-                  break;
-                case "LineString":
-                  outline(g.coordinates);
-                  break;
-                case "MultiLineString":
-                  g.coordinates.forEach((p) => outline(p));
-                  break;
-                case "Polygon":
-                  area = true;
-                  g.coordinates.forEach((p) => outline(p, true));
-                  break;
-                case "MultiPolygon":
-                  area = true;
-                  g.coordinates.forEach((p) =>
-                    p.forEach((r) => outline(r, true)),
-                  );
-                  break;
+              }
+              for (const ring of proj.rings) {
+                const pts = ring.points;
+                for (let i = 0; i < pts.length; i += 2) {
+                  const [x, y] = screen([pts[i]!, pts[i + 1]!]);
+                  if (visual.label) {
+                    if (x < extent[0]!) extent[0] = x;
+                    if (y < extent[1]!) extent[1] = y;
+                    if (x > extent[2]!) extent[2] = x;
+                    if (y > extent[3]!) extent[3] = y;
+                  }
+                  if (i) path.lineTo(x, y);
+                  else path.moveTo(x, y);
+                }
+                if (ring.closed) path.closePath();
               }
               this.paths.push({
                 layer,
                 feature: f,
                 path,
-                area,
-                point,
+                area: proj.area,
+                point: proj.point,
                 color: visual.color,
               });
               if (visual.label) {
@@ -157,15 +251,15 @@ export class ChatLayers {
                   ]);
                 const size = layer.style.labelSize ?? 12;
                 ctx.font = `600 ${size}px "Avenir Next", sans-serif`;
-                const badge = point && layer.style.labelPlacement === "center";
+                const badge =
+                  proj.point && layer.style.labelPlacement === "center";
+                const textWidth = ctx.measureText(visual.label).width;
                 const radius = Math.max(
                   visual.radius,
                   size * 0.7,
-                  ctx.measureText(visual.label).width / 2 + 5,
+                  textWidth / 2 + 5,
                 );
-                const halfWidth = badge
-                  ? radius
-                  : ctx.measureText(visual.label).width / 2 + 4;
+                const halfWidth = badge ? radius : textWidth / 2 + 4;
                 const halfHeight = badge ? radius : size * 0.65 + 3;
                 for (const [ax, ay] of anchors) {
                   if (
@@ -176,7 +270,8 @@ export class ChatLayers {
                   )
                     continue;
                   const baseY =
-                    ay - (point && !badge ? visual.radius + halfHeight + 5 : 0);
+                    ay -
+                    (proj.point && !badge ? visual.radius + halfHeight + 5 : 0);
                   // Nearby tour stops keep their real coordinates; labels may move with leader lines.
                   const place = occupied.place(
                     ax,
@@ -204,6 +299,7 @@ export class ChatLayers {
                 }
               }
             }
+          }
         }
         ctx.lineJoin = "round";
         ctx.lineCap = "round";
@@ -388,12 +484,12 @@ export class ChatLayers {
 
 /** Screen-space label collision lookup, independent of the number of source objects. */
 class LabelGrid {
-  private cells = new Map<string, Array<[number, number, number, number]>>();
+  private cells = new Map<number, Array<[number, number, number, number]>>();
   private keys(b: [number, number, number, number]) {
-    const out: string[] = [];
+    const out: number[] = [];
     for (let x = Math.floor(b[0] / 64); x <= Math.floor(b[2] / 64); x++)
       for (let y = Math.floor(b[1] / 64); y <= Math.floor(b[3] / 64); y++)
-        out.push(`${x}/${y}`);
+        out.push((y + 0x4000) * 0x8000 + (x + 0x4000));
     return out;
   }
   place(

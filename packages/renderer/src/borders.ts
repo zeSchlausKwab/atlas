@@ -13,7 +13,7 @@ import {
 import type { Bounds } from "../../features/src/index";
 import { overlaps } from "../../features/src/pages";
 import { project, unproject } from "../../format/src/index";
-import { worldToScreen, type Camera } from "./camera";
+import { cameraBounds, worldProjector, type Camera } from "./camera";
 import type { MapStyle } from "./style";
 
 /** Clip display strokes in the same Mercator plane used by the canvas. */
@@ -63,13 +63,46 @@ export function clipBorderLines(lines: [number, number][][], box: Bounds) {
   return output;
 }
 
+interface ProjectedLine {
+  points: Float64Array;
+  bounds: [number, number, number, number];
+}
+interface ProjectedBorder {
+  level: number;
+  bounds: [number, number, number, number];
+  lines: ProjectedLine[];
+}
+
+function lineWorldBounds(points: Float64Array): [number, number, number, number] {
+  let minX = Infinity,
+    minY = Infinity,
+    maxX = -Infinity,
+    maxY = -Infinity;
+  for (let i = 0; i < points.length; i += 2) {
+    const x = points[i]!;
+    const y = points[i + 1]!;
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  }
+  return [minX, minY, maxX, maxY];
+}
+
+function boxesOverlap(
+  a: readonly [number, number, number, number],
+  b: readonly [number, number, number, number],
+) {
+  return a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1];
+}
+
 /** Display reads only: no scan of exact boundary metadata or analysis polygons. */
 export class BorderOverlay {
   private catalog?: BorderCatalog;
   private cache = new Map<
     string,
     {
-      borders: Array<{ level: number; lines: Float64Array[] }>;
+      borders: ProjectedBorder[];
       bytes: number;
     }
   >();
@@ -82,6 +115,7 @@ export class BorderOverlay {
   private budget = 24 * 1024 ** 2;
   private detailZoom = -1;
   private window?: Bounds;
+  private lastView?: Bounds;
   private generation = 0;
   get loading() {
     return this.pending.size + Number(this.opening);
@@ -121,12 +155,8 @@ export class BorderOverlay {
         });
     }
     if (!this.catalog) return;
-    // Stored outlines also support close inspection. Keep only screen-scale
-    // detail in the live canvas cache; otherwise regional views retain millions
-    // of invisible sub-pixel vertices. Rebuild from verified blocks when zooming.
+    this.lastView = view;
     const detailZoom = Math.ceil(zoom) - 1;
-    // A 4K desktop exposes far more geometry than a phone at the same zoom.
-    // Keep an explicit bound, scaled to the actual Mercator viewport in pixels.
     const worldPixels = 256 * 2 ** zoom;
     const pixelArea =
       (view[2] - view[0]) * (view[3] - view[1]) * worldPixels ** 2;
@@ -191,31 +221,44 @@ export class BorderOverlay {
           const nw = unproject(window[0], window[1]),
             se = unproject(window[2], window[3]);
           const bounds: Bounds = [nw[0], se[1], se[0], nw[1]];
-          const borders = stored
+          const borders: ProjectedBorder[] = stored
             .filter((border) => overlaps(border.bbox, bounds))
-            .map((border) => ({
-              level: border.level,
-              lines: clipBorderLines(
+            .map((border) => {
+              const lines: ProjectedLine[] = clipBorderLines(
                 border.lines.flatMap((line) =>
                   simplifyBorder(line, detailZoom),
                 ),
                 window,
               ).map((line) => {
-                // Typed world coordinates avoid one JS array object per vertex
-                // and repeated geographic projection on every draw frame.
                 const points = new Float64Array(line.length * 2);
                 line.forEach((p, i) => points.set(project(...p), i * 2));
-                return points;
-              }),
-            }))
+                return { points, bounds: lineWorldBounds(points) };
+              });
+              let minX = Infinity,
+                minY = Infinity,
+                maxX = -Infinity,
+                maxY = -Infinity;
+              for (const l of lines) {
+                if (l.bounds[0] < minX) minX = l.bounds[0];
+                if (l.bounds[1] < minY) minY = l.bounds[1];
+                if (l.bounds[2] > maxX) maxX = l.bounds[2];
+                if (l.bounds[3] > maxY) maxY = l.bounds[3];
+              }
+              return {
+                level: border.level,
+                bounds: [minX, minY, maxX, maxY] as [number, number, number, number],
+                lines,
+              };
+            })
             .filter((border) => border.lines.length > 0);
-          // Budget decoded coordinates conservatively; never evict a visible page
-          // and refetch it every frame. Report an explicit limit instead.
           const size = borders.reduce(
             (n, border) =>
               n +
               256 +
-              border.lines.reduce((m, line) => m + 128 + line.byteLength, 0),
+              border.lines.reduce(
+                (m, line) => m + 128 + line.points.byteLength,
+                0,
+              ),
             0,
           );
           for (const [old, entry] of this.cache) {
@@ -251,17 +294,26 @@ export class BorderOverlay {
     ctx.save();
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
+    const toScreen = worldProjector(camera);
+    const cullView = this.lastView ?? cameraBounds(camera, 8);
     // Fine areas first, country outlines above them. Rings are stroked, never filled.
     const borders = [...this.wanted.keys()]
       .flatMap((k) => this.cache.get(k)?.borders ?? [])
+      .filter((b) => boxesOverlap(b.bounds, cullView))
       .sort((a, b) => b.level - a.level);
     for (const b of borders) {
       ctx.beginPath();
-      for (const line of b.lines)
-        for (let i = 0; i < line.length; i += 2) {
-          const [x, y] = worldToScreen([line[i]!, line[i + 1]!], camera);
+      let drewAny = false;
+      for (const line of b.lines) {
+        if (!boxesOverlap(line.bounds, cullView)) continue;
+        drewAny = true;
+        const pts = line.points;
+        for (let i = 0; i < pts.length; i += 2) {
+          const [x, y] = toScreen([pts[i]!, pts[i + 1]!]);
           i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
         }
+      }
+      if (!drewAny) continue;
       const country = b.level <= 2;
       ctx.setLineDash(country ? [] : b.level <= 4 ? [6, 4] : [2, 3]);
       ctx.globalAlpha = country ? 0.9 : 0.65;

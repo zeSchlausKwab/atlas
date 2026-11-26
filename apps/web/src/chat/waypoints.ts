@@ -9,7 +9,10 @@ import type {
 import type { ChatSheet } from "./spreadsheet";
 
 export type SpatialUpdate = { point: Position } | { line: Position[] };
-export type WaypointProgress = (message: string, update?: SpatialUpdate) => void;
+export type WaypointProgress = (
+  message: string,
+  update?: SpatialUpdate,
+) => void;
 
 export interface AddressInput {
   key?: string;
@@ -22,6 +25,7 @@ export interface AddressInput {
 export type AddressColumns = Partial<
   Record<Exclude<keyof AddressInput, "row">, string>
 > & { address: string };
+
 export function addressesFromSheet(
   sheet: ChatSheet,
   columns: AddressColumns,
@@ -47,12 +51,37 @@ const canonical = (s = "") =>
     .replaceAll("ß", "ss")
     .replace(/[.,\s]+/gu, " ")
     .trim();
+
 type Candidate = Pick<Location, "id" | "kind" | "coordinates"> & {
   address?: Location["address"] | null;
 };
-type Search = (
-  query: string,
-) => Promise<{ matches: Candidate[]; truncated: boolean }>;
+type SearchResult = { matches: Candidate[]; truncated: boolean };
+type Search = (query: string) => Promise<SearchResult>;
+
+export const DEFAULT_GEOCODE_CONCURRENCY = 6;
+export const DEFAULT_ROUTE_CONCURRENCY = 4;
+
+async function runPool<T>(
+  count: number,
+  concurrency: number,
+  signal: AbortSignal,
+  worker: (index: number) => Promise<T>,
+): Promise<T[]> {
+  const results = new Array<T>(count);
+  let next = 0;
+  const width = Math.max(1, Math.min(Math.floor(concurrency), count));
+  await Promise.all(
+    Array.from({ length: width }, async () => {
+      while (next < count) {
+        signal.throwIfAborted();
+        const index = next++;
+        results[index] = await worker(index);
+      }
+    }),
+  );
+  signal.throwIfAborted();
+  return results;
+}
 
 export async function geocodeAddresses(
   items: AddressInput[],
@@ -61,9 +90,153 @@ export async function geocodeAddresses(
   signal: AbortSignal,
   progress: WaypointProgress,
   batchId: string = crypto.randomUUID(),
+  concurrency: number = DEFAULT_GEOCODE_CONCURRENCY,
 ) {
   if (!items.length || items.length > 500)
     throw Error("Choose 1–500 address records.");
+  signal.throwIfAborted();
+
+  // Deduplicate in-flight and completed queries by canonical string so duplicates never repeat I/O.
+  const cache = new Map<string, Promise<SearchResult>>();
+  const lookup = (query: string) => {
+    const key = canonical(query);
+    let pending = cache.get(key);
+    if (!pending) {
+      pending = search(query);
+      cache.set(key, pending);
+    }
+    return pending;
+  };
+
+  let checked = 0;
+  let matchedCount = 0;
+  type ItemOutcome =
+    | { kind: "match"; feature: Feature<Point> }
+    | {
+        kind: "exception";
+        entry: { key: string; row?: number; address: string; reason: string };
+      };
+
+  const outcomes = await runPool<ItemOutcome>(
+    items.length,
+    concurrency,
+    signal,
+    async (index) => {
+      signal.throwIfAborted();
+      const item = items[index]!;
+      const street = [item.address, item.houseNumber]
+        .filter(Boolean)
+        .join(" ")
+        .replace(/\s+/gu, " ")
+        .trim();
+      const key = item.key?.trim() || String(item.row ?? index + 1);
+      const receipt = { key, row: item.row, address: street };
+      if (
+        item.houseNumber !== undefined &&
+        !item.houseNumber.trim() &&
+        !/\p{N}/u.test(street)
+      ) {
+        checked++;
+        return {
+          kind: "exception",
+          entry: { ...receipt, reason: "Missing house number" },
+        };
+      }
+      const query = [street, item.postcode, item.city]
+        .filter(Boolean)
+        .join(" ")
+        .trim();
+      if (
+        !item.address.trim() ||
+        !street ||
+        query.length < 2 ||
+        query.length > 120
+      ) {
+        checked++;
+        return {
+          kind: "exception",
+          entry: { ...receipt, reason: "Incomplete or overlong address" },
+        };
+      }
+      progress("Looking up address " + (index + 1) + " of " + items.length);
+      const found = await lookup(query);
+      signal.throwIfAborted();
+      checked++;
+
+      const hits = found.matches.filter(
+        ({ address: a }) =>
+          a?.houseNumber &&
+          canonical([a.street ?? a.place, a.houseNumber].join(" ")) ===
+            canonical(street) &&
+          (!item.postcode ||
+            canonical(a.postcode) === canonical(item.postcode)) &&
+          (!item.city || canonical(a.city) === canonical(item.city)),
+      );
+      if (found.truncated || !hits.length) {
+        return {
+          kind: "exception",
+          entry: {
+            ...receipt,
+            reason: found.truncated
+              ? "Incomplete candidate list"
+              : "No exact address match",
+          },
+        };
+      }
+      const identity = (h: Candidate) => [
+        h.address?.country,
+        h.address?.postcode,
+        h.address?.city,
+      ];
+      // Missing context on a record is common. Conflicting known values denote different sites.
+      const conflict = [0, 1, 2].some(
+        (i) =>
+          new Set(hits.map((h) => canonical(identity(h)[i])).filter(Boolean))
+            .size > 1,
+      );
+      let spread = 0;
+      for (let i = 0; i < hits.length; i++)
+        for (let j = 0; j < i; j++)
+          spread = Math.max(
+            spread,
+            meters(hits[i]!.coordinates, hits[j]!.coordinates),
+          );
+      if (conflict || spread > tolerance) {
+        return {
+          kind: "exception",
+          entry: { ...receipt, reason: "Multiple locations for this address" },
+        };
+      }
+      // Prefer an explicit address point, then a stable source ID. Never invent a midpoint.
+      const candidate = [...hits].sort(
+        (a, b) =>
+          Number(b.kind === "address") - Number(a.kind === "address") ||
+          a.id.localeCompare(b.id),
+      )[0]!;
+      matchedCount++;
+      progress(
+        `Matched ${matchedCount} · ${checked}/${items.length} addresses checked`,
+        { point: candidate.coordinates },
+      );
+      return {
+        kind: "match",
+        feature: {
+          type: "Feature",
+          id: batchId + ":" + (item.row ?? index + 1),
+          geometry: { type: "Point", coordinates: candidate.coordinates },
+          properties: {
+            ...receipt,
+            postcode: candidate.address?.postcode,
+            city: candidate.address?.city,
+            sourceId: candidate.id,
+            candidateCount: hits.length,
+            spreadMeters: Math.round(spread),
+          },
+        },
+      };
+    },
+  );
+
   const collection: FeatureCollection<Point> = {
     type: "FeatureCollection",
     features: [],
@@ -74,108 +247,9 @@ export async function geocodeAddresses(
     address: string;
     reason: string;
   }[] = [];
-  const cache = new Map<string, Awaited<ReturnType<Search>>>();
-  for (const [index, item] of items.entries()) {
-    signal.throwIfAborted();
-    const street = [item.address, item.houseNumber]
-      .filter(Boolean)
-      .join(" ")
-      .replace(/\s+/gu, " ")
-      .trim();
-    const key = item.key?.trim() || String(item.row ?? index + 1);
-    const receipt = { key, row: item.row, address: street };
-    if (
-      item.houseNumber !== undefined &&
-      !item.houseNumber.trim() &&
-      !/\p{N}/u.test(street)
-    ) {
-      exceptions.push({ ...receipt, reason: "Missing house number" });
-      continue;
-    }
-    const query = [street, item.postcode, item.city]
-      .filter(Boolean)
-      .join(" ")
-      .trim();
-    if (
-      !item.address.trim() ||
-      !street ||
-      query.length < 2 ||
-      query.length > 120
-    ) {
-      exceptions.push({ ...receipt, reason: "Incomplete or overlong address" });
-      continue;
-    }
-    progress("Looking up address " + (index + 1) + " of " + items.length);
-    const cacheKey = canonical(query);
-    let found = cache.get(cacheKey);
-    if (!found) {
-      found = await search(query);
-      signal.throwIfAborted();
-      cache.set(cacheKey, found);
-    }
-    const hits = found.matches.filter(
-      ({ address: a }) =>
-        a?.houseNumber &&
-        canonical([a.street ?? a.place, a.houseNumber].join(" ")) ===
-          canonical(street) &&
-        (!item.postcode ||
-          canonical(a.postcode) === canonical(item.postcode)) &&
-        (!item.city || canonical(a.city) === canonical(item.city)),
-    );
-    if (found.truncated || !hits.length) {
-      exceptions.push({
-        ...receipt,
-        reason: found.truncated
-          ? "Incomplete candidate list"
-          : "No exact address match",
-      });
-      continue;
-    }
-    const identity = (h: Candidate) => [
-      h.address?.country,
-      h.address?.postcode,
-      h.address?.city,
-    ];
-    // Missing context on a record is common. Conflicting known values denote different sites.
-    const conflict = [0, 1, 2].some(
-      (i) =>
-        new Set(hits.map((h) => canonical(identity(h)[i])).filter(Boolean))
-          .size > 1,
-    );
-    let spread = 0;
-    for (let i = 0; i < hits.length; i++)
-      for (let j = 0; j < i; j++)
-        spread = Math.max(
-          spread,
-          meters(hits[i]!.coordinates, hits[j]!.coordinates),
-        );
-    if (conflict || spread > tolerance) {
-      exceptions.push({
-        ...receipt,
-        reason: "Multiple locations for this address",
-      });
-      continue;
-    }
-    // Prefer an explicit address point, then a stable source ID. Never invent a midpoint.
-    const candidate = hits.sort(
-      (a, b) =>
-        Number(b.kind === "address") - Number(a.kind === "address") ||
-        a.id.localeCompare(b.id),
-    )[0]!;
-    progress(`Matched ${collection.features.length + 1} · ${index + 1}/${items.length} addresses checked`, { point: candidate.coordinates });
-    collection.features.push({
-      type: "Feature",
-      id: batchId + ":" + (item.row ?? index + 1),
-      geometry: { type: "Point", coordinates: candidate.coordinates },
-      properties: {
-        ...receipt,
-        postcode: candidate.address?.postcode,
-        city: candidate.address?.city,
-        sourceId: candidate.id,
-        candidateCount: hits.length,
-        spreadMeters: Math.round(spread),
-      },
-    });
+  for (const outcome of outcomes) {
+    if (outcome.kind === "match") collection.features.push(outcome.feature);
+    else exceptions.push(outcome.entry);
   }
   return {
     collection,
@@ -193,6 +267,7 @@ export async function routeWaypoints(
   signal: AbortSignal,
   progress: WaypointProgress,
   order?: number[],
+  concurrency: number = DEFAULT_ROUTE_CONCURRENCY,
 ) {
   if (order) {
     if (
@@ -222,53 +297,96 @@ export async function routeWaypoints(
     )
   )
     throw Error("Use an ordered result of 2–100 geographic point features.");
+  signal.throwIfAborted();
+
   const stops = points.features as Feature<Point>[];
-  const lines: Feature[] = [];
-  const missing: { from: number; to: number; reason: string }[] = [];
-  let routedMeters = 0,
-    estimatedSeconds: number | null = 0,
-    routedLegs = 0,
-    maxSnapMeters = 0;
   const legCount = closed ? stops.length : stops.length - 1;
-  for (let i = 0; i < legCount; i++) {
-    signal.throwIfAborted();
-    const next = (i + 1) % stops.length;
-    const a = stops[i]!.geometry.coordinates as Position,
-      b = stops[next]!.geometry.coordinates as Position;
-    progress("Routing leg " + (i + 1) + " of " + legCount);
-    if (a[0] === b[0] && a[1] === b[1]) {
-      routedLegs++;
-      continue;
-    }
-    const leg = await route(a, b);
-    signal.throwIfAborted();
-    if (leg.status !== "found") {
-      missing.push({ from: i + 1, to: next + 1, reason: leg.status });
-      continue;
-    }
-    routedLegs++;
-    routedMeters += leg.meters;
-    estimatedSeconds =
-      estimatedSeconds === null || leg.seconds === undefined
-        ? null
-        : estimatedSeconds + leg.seconds;
-    maxSnapMeters = Math.max(
-      maxSnapMeters,
-      leg.start.distanceMeters,
-      leg.end.distanceMeters,
-    );
-    progress(`Measured ${routedLegs}/${legCount} legs · ${(routedMeters / 1000).toFixed(1)} km`, { line: leg.coordinates });
-    lines.push({
-      type: "Feature",
-      geometry: { type: "LineString", coordinates: leg.coordinates },
-      properties: {
-        from: i + 1,
-        to: next + 1,
+  let completedLegs = 0;
+  let runningMeters = 0;
+
+  type LegOutcome =
+    | { kind: "zero" }
+    | { kind: "missing"; from: number; to: number; reason: string }
+    | {
+        kind: "found";
+        feature: Feature;
+        meters: number;
+        seconds?: number;
+        maxSnap: number;
+      };
+
+  const outcomes = await runPool<LegOutcome>(
+    legCount,
+    concurrency,
+    signal,
+    async (i) => {
+      signal.throwIfAborted();
+      const next = (i + 1) % stops.length;
+      const a = stops[i]!.geometry.coordinates as Position;
+      const b = stops[next]!.geometry.coordinates as Position;
+      progress("Routing leg " + (i + 1) + " of " + legCount);
+      if (a[0] === b[0] && a[1] === b[1]) {
+        completedLegs++;
+        return { kind: "zero" };
+      }
+      const leg = await route(a, b);
+      signal.throwIfAborted();
+      if (leg.status !== "found") {
+        return { kind: "missing", from: i + 1, to: next + 1, reason: leg.status };
+      }
+      completedLegs++;
+      runningMeters += leg.meters;
+      progress(
+        `Measured ${completedLegs}/${legCount} legs · ${(runningMeters / 1000).toFixed(1)} km`,
+        { line: leg.coordinates },
+      );
+      return {
+        kind: "found",
         meters: leg.meters,
         seconds: leg.seconds,
-      },
-    });
+        maxSnap: Math.max(leg.start.distanceMeters, leg.end.distanceMeters),
+        feature: {
+          type: "Feature",
+          geometry: { type: "LineString", coordinates: leg.coordinates },
+          properties: {
+            from: i + 1,
+            to: next + 1,
+            meters: leg.meters,
+            seconds: leg.seconds,
+          },
+        },
+      };
+    },
+  );
+
+  const lines: Feature[] = [];
+  const missing: { from: number; to: number; reason: string }[] = [];
+  let routedMeters = 0;
+  let estimatedSeconds: number | null = 0;
+  let routedLegs = 0;
+  let maxSnapMeters = 0;
+
+  for (const outcome of outcomes) {
+    if (outcome.kind === "zero") {
+      routedLegs++;
+    } else if (outcome.kind === "missing") {
+      missing.push({
+        from: outcome.from,
+        to: outcome.to,
+        reason: outcome.reason,
+      });
+    } else {
+      routedLegs++;
+      routedMeters += outcome.meters;
+      estimatedSeconds =
+        estimatedSeconds === null || outcome.seconds === undefined
+          ? null
+          : estimatedSeconds + outcome.seconds;
+      maxSnapMeters = Math.max(maxSnapMeters, outcome.maxSnap);
+      lines.push(outcome.feature);
+    }
   }
+
   const collection: FeatureCollection = {
     type: "FeatureCollection",
     features: [

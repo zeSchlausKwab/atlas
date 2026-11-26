@@ -24,6 +24,14 @@ export function parseRange(
     ? [start, end]
     : null;
 }
+
+export interface ServePackageOptions {
+  /** Public map reads default to CORS-enabled (`"*"`). Pass `false` or `null` for private admin routes. */
+  cors?: boolean;
+  /** Optional explicit allowed origin for admin/restricted CORS responses. */
+  allowOrigin?: string | null;
+}
+
 export function servePackage(
   request: Request,
   file: {
@@ -31,20 +39,47 @@ export function servePackage(
     slice(start: number, end: number): Blob | ReadableStream<Uint8Array>;
   },
   etag: string,
+  options: ServePackageOptions = {},
 ): Response {
   const headers = new Headers({
     "Content-Type": "application/vnd.atlas",
     "Accept-Ranges": "bytes",
     ETag: etag,
     "Cache-Control": "no-cache",
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-    "Access-Control-Allow-Headers": "Range, If-Match, If-Range",
-    "Access-Control-Expose-Headers":
-      "Content-Range, Content-Length, ETag, Accept-Ranges",
   });
+  const isPublicCors = options.cors !== false && options.allowOrigin !== null;
+  const explicitOrigin =
+    typeof options.allowOrigin === "string" && options.allowOrigin.length > 0
+      ? options.allowOrigin
+      : null;
+  if (isPublicCors) {
+    const origin = explicitOrigin ?? "*";
+    headers.set("Access-Control-Allow-Origin", origin);
+    headers.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+    headers.set("Access-Control-Allow-Headers", "Range, If-Match, If-Range");
+    headers.set(
+      "Access-Control-Expose-Headers",
+      "Content-Range, Content-Length, ETag, Accept-Ranges",
+    );
+    if (origin !== "*") headers.append("Vary", "Origin");
+  } else {
+    headers.set("Cache-Control", "private, no-store");
+    headers.append("Vary", "Origin");
+    if (explicitOrigin && explicitOrigin !== "*") {
+      headers.set("Access-Control-Allow-Origin", explicitOrigin);
+      headers.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+      headers.set("Access-Control-Allow-Headers", "Range, If-Match, If-Range");
+      headers.set(
+        "Access-Control-Expose-Headers",
+        "Content-Range, Content-Length, ETag, Accept-Ranges",
+      );
+    }
+  }
   if (request.method === "OPTIONS")
-    return new Response(null, { status: 204, headers });
+    return new Response(null, {
+      status: isPublicCors || explicitOrigin ? 204 : 403,
+      headers,
+    });
   if (!["GET", "HEAD"].includes(request.method))
     return new Response("Method not allowed", {
       status: 405,

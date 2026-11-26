@@ -58,6 +58,7 @@ async function setup(large = false) {
     adminAccess(),
     () => local,
     uploads,
+    { allowPrivatePeers: true },
   );
   const host = await publishedHost(path, dir + "/publisher");
   const call = (action = "", body?: unknown, origin = "http://localhost") =>
@@ -95,6 +96,7 @@ async function setup(large = false) {
         adminAccess(),
         () => local,
         uploads,
+        { allowPrivatePeers: true },
       );
     },
     close: async () => {

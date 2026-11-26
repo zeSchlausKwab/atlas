@@ -119,7 +119,7 @@ export function AttachmentPicker({
                   ? image.width +
                     " × " +
                     image.height +
-                    " · Sent to DeepSeek with your message"
+                    " · Sent to model with your message"
                   : ""}
           </span>{" "}
           <button type="button" disabled={disabled} onClick={remove}>

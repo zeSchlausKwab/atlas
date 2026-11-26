@@ -35,9 +35,39 @@
         ><a href="#federation">Coverage & peers</a
         ><a href="#operations">Operations</a>
       </nav>
-      <p id="host-access" class="host-source-note" role="status">
-        Checking administration access…
-      </p>
+      <div id="host-access-bar" class="host-access-bar">
+        <p id="host-access" class="host-source-note" role="status">
+          Checking administration access…
+        </p>
+        <button id="host-auth-signout" type="button" hidden>Sign out</button>
+      </div>
+      <section
+        id="host-auth-panel"
+        class="host-auth-panel"
+        aria-labelledby="host-auth-title"
+        hidden
+      >
+        <h2 id="host-auth-title">Administrator sign-in required</h2>
+        <p class="quiet">
+          Enter the server administration token (<code>ATLAS_ADMIN_TOKEN</code>)
+          to start an authenticated session cookie.
+        </p>
+        <form id="host-auth-form" class="host-auth-form">
+          <label class="host-field" for="host-auth-token"
+            ><span>Admin token</span
+            ><input
+              id="host-auth-token"
+              type="password"
+              autocomplete="current-password"
+              required
+              placeholder="Paste server admin token"
+          /></label>
+          <button id="host-auth-submit" class="host-primary" type="submit">
+            Sign in
+          </button>
+        </form>
+        <p id="host-auth-error" class="host-auth-error" role="alert"></p>
+      </section>
       <section id="storage" class="workspace-storage">
         <div class="storage-route" aria-label="Storage layout">
           <article class="storage-place storage-maps">

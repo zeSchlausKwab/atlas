@@ -2,6 +2,7 @@ import { hostActivity } from "./host-workbench";
 import type { ArchiveUpload } from "../../server/archive-uploads";
 import { storageRequest } from "./host-storage";
 import { storageSize } from "./host-budget";
+import { reportHostError } from "./host-toast";
 type Upload = ArchiveUpload & { chunkBytes: number };
 type Row = {
   file?: File;
@@ -102,6 +103,7 @@ export async function startImports() {
           } catch (error) {
             row.message = String(error);
             row.error = true;
+            reportHostError(error, "Discard upload");
             render();
           }
         };
@@ -201,6 +203,7 @@ export async function startImports() {
       row.message = abort.signal.aborted
         ? "Paused. Resume from the server’s last saved chunk."
         : String(error);
+      if (row.error) reportHostError(error, "Archive upload");
       row.progress = row.upload?.offset ?? 0;
       return false;
     } finally {
@@ -212,7 +215,9 @@ export async function startImports() {
   picker.onchange = () => {
     for (const file of picker.files ?? []) {
       if (!/\.(atlas|mbtiles)$/i.test(file.name)) {
-        status.textContent = `Unsupported file: ${file.name}. Use Atlas or raster MBTiles; images have their own upload form below.`;
+        const msg = `Unsupported file: ${file.name}. Use Atlas or raster MBTiles; images have their own upload form below.`;
+        status.textContent = msg;
+        reportHostError(msg, "File import");
         continue;
       }
       const existing = rows.find(
@@ -258,9 +263,10 @@ export async function startImports() {
       })),
     );
     status.textContent =
-      "Select several files to upload in order. Preparation runs on the server, one job at a time.";
+      "Select several files to upload in order. Fast archive imports run concurrently with long PBF builds on the server.";
   } catch (error) {
     status.textContent = `Could not load saved uploads: ${String(error)}`;
+    reportHostError(error, "Saved uploads");
   }
   render();
 }

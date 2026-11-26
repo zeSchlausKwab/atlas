@@ -7,7 +7,12 @@ import type {
   FipsRpcRequest,
   FipsRpcResponse,
 } from "../../packages/fips/src/rpc";
-import type { AdminAccess } from "./admin-access";
+import {
+  ADMIN_DENIED,
+  isSameOriginMutation,
+  unauthorizedResponse,
+  type AdminAccess,
+} from "./admin-access";
 import type { MapDiscovery } from "./discovery";
 
 export interface FipsHostingSettings {
@@ -245,11 +250,11 @@ export class FipsHosting {
       });
     if (path !== "/admin/fips") return;
     if (!this.access(request, peer))
-      return Response.json({ error: "Administration denied" }, { status: 403 });
+      return unauthorizedResponse(this.access, request, peer, ADMIN_DENIED, true);
     if (request.method === "GET") return Response.json(this.status());
     if (
       request.method !== "POST" ||
-      request.headers.get("Origin") !== new URL(request.url).origin ||
+      !isSameOriginMutation(this.access, request) ||
       request.headers.get("Content-Type") !== "application/json"
     )
       return Response.json(
@@ -285,11 +290,11 @@ export class FipsHosting {
 /** The RPC service never proxies arbitrary URLs or exposes admin/file endpoints. */
 export function mapRpcHandler(
   discovery: MapDiscovery,
-  route: (request: Request) => Promise<Response | undefined>,
+  route: (request: Request, remoteAddress?: string) => Promise<Response | undefined>,
 ) {
   return async (
     rpc: FipsRpcRequest,
-    _peer: string,
+    peer: string,
     signal: AbortSignal,
   ): Promise<FipsRpcResponse> => {
     signal.throwIfAborted();
@@ -314,7 +319,7 @@ export function mapRpcHandler(
           : {}),
       },
     );
-    const response = await route(request);
+    const response = await route(request, `fips:${peer}`);
     if (!response)
       return { status: 404, body: { error: "Unknown map operation" } };
     const headers = Object.fromEntries(response.headers);

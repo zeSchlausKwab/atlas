@@ -1,5 +1,6 @@
 import { hostActivity } from "./host-workbench";
 import { storageRequest } from "./host-storage";
+import { reportHostError } from "./host-toast";
 import type { CoverageRequest } from "../../../packages/coverage/src/index";
 import type { Federation } from "../../server/federation";
 type State = ReturnType<Federation["view"]>;
@@ -46,7 +47,10 @@ export function createAreaAcquisitions(
   let familyKey = "",
     jobsKey = "";
   const run = (fn: () => Promise<void>) => {
-    void fn().catch((e) => (el("status").textContent = String(e)));
+    void fn().catch((e) => {
+      el("status").textContent = String(e);
+      reportHostError(e, "Area acquisition");
+    });
   };
   const post = (action: string, body: unknown) =>
     storageRequest("/admin/federation/area-" + action, body);

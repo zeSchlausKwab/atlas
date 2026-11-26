@@ -43,7 +43,14 @@ export async function storageRequest(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(value),
     });
-    return { r, data: await r.json() };
+    const text = await r.text();
+    let data: any = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { error: text || `HTTP ${r.status}` };
+    }
+    return { r, data };
   }
   let { r, data } = await send(payload);
   if (r.status === 409 && data.storageWarning) {
@@ -53,6 +60,9 @@ export async function storageRequest(
       );
     ({ r, data } = await send({ ...payload, allowStorageRisk: true }));
   }
-  if (!r.ok) throw new Error(data.error ?? "Request failed");
+  if (r.status === 401) {
+    document.dispatchEvent(new Event("atlas-admin-auth-required"));
+  }
+  if (!r.ok) throw new Error(data.error ?? `Request failed (HTTP ${r.status})`);
   return data;
 }

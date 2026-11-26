@@ -1,5 +1,8 @@
 import { regionalSource, regionalSources } from "./regional-sources";
-import type { SourceLocation } from "./source-location";
+import {
+  resolveAllowedSourcePath,
+  type SourceLocation,
+} from "./source-location";
 import { readdir, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { SourceJob } from "../../packages/provisioning/src/source-cache";
@@ -16,14 +19,19 @@ export async function verifiedSource(
   const external: SourceLocation | undefined = (await externalFile.exists())
     ? await externalFile.json()
     : undefined;
-  if (external) path = external.path;
+  let statTarget = path;
+  if (external) {
+    const validated = await resolveAllowedSourcePath(directory, external.path);
+    path = validated.displayPath;
+    statTarget = validated.canonical;
+  }
   const job = (await Bun.file(
     resolve(directory, `${id}.json`),
   ).json()) as SourceJob;
   const receipt = await Bun.file(
     resolve(directory, `${id}.osm.pbf.source.json`),
   ).json();
-  const file = await stat(path);
+  const file = await stat(statTarget);
   if (
     job.id !== id ||
     job.state !== "ready" ||

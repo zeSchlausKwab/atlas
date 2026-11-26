@@ -15,7 +15,11 @@ import {
   type Event,
 } from "nostr-tools/pure";
 import { toHex, fromHex } from "@hashtree/core";
-import { buildTreeIndex, IndexedTree } from "../../packages/hashtree/src/build";
+import {
+  buildTreeIndex,
+  IndexedTree,
+  type TreeIndex,
+} from "../../packages/hashtree/src/build";
 import {
   mapAnnouncement,
   publishAnnouncement,
@@ -27,17 +31,33 @@ import {
   viewAnnouncement,
   parseViewAnnouncement,
 } from "../../packages/views/src/announcement";
-import type { AdminAccess } from "./admin-access";
+import {
+  ADMIN_DENIED,
+  isSameOriginMutation,
+  unauthorizedResponse,
+  type AdminAccess,
+} from "./admin-access";
 import type { FipsProvider } from "../../packages/hashtree/src/source";
+
 export interface DiscoveryDelivery {
   origin: string;
   httpEnabled: boolean;
   fips: FipsProvider[];
   relays: string[];
 }
-export type DiscoveryPeer = ServerWebSocket<{
+export interface DiscoveryPeerData {
   subscriptions: Map<string, Record<string, unknown>[]>;
-}>;
+  remoteAddress?: string;
+}
+export type DiscoveryPeer = ServerWebSocket<DiscoveryPeerData>;
+
+export interface DiscoveryRateLimitOptions {
+  maxGlobalConnections?: number;
+  maxConnectionsPerIp?: number;
+  maxMessagesPerWindow?: number;
+  messageWindowMs?: number;
+}
+
 interface Publication {
   id: string;
   state: "indexing" | "ready" | "failed";
@@ -57,15 +77,103 @@ interface RelayWork {
   controller: AbortController;
   finish: (errors: string[]) => Promise<void>;
 }
+
+function normalizeWsIp(remoteAddress?: string): string {
+  if (!remoteAddress) return "unknown";
+  return remoteAddress.replace(/^::ffff:/i, "");
+}
+
+function parseLimit(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+/** Run `buildTreeIndex` off the main HTTP event loop in a dedicated Worker thread. */
+function buildTreeIndexOffThread(
+  path: string,
+  output: string,
+  options: {
+    signal?: AbortSignal;
+    progress?: (bytes: number, total: number) => void;
+  },
+): Promise<TreeIndex> {
+  if (typeof Worker === "undefined") {
+    return buildTreeIndex(path, output, options);
+  }
+  return new Promise<TreeIndex>((resolvePromise, rejectPromise) => {
+    if (options.signal?.aborted) {
+      rejectPromise(options.signal.reason ?? new Error("Aborted"));
+      return;
+    }
+    const worker = new Worker(
+      new URL("./tree-index-worker.ts", import.meta.url).href,
+    );
+    let settled = false;
+    const cleanup = () => {
+      options.signal?.removeEventListener("abort", onAbort);
+      try {
+        worker.terminate();
+      } catch {}
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      try {
+        worker.postMessage({ type: "cancel" });
+      } catch {}
+      cleanup();
+      rejectPromise(
+        options.signal?.reason ?? new Error("Hashtree indexing aborted"),
+      );
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    worker.onmessage = (event: MessageEvent<any>) => {
+      if (settled) return;
+      const msg = event.data;
+      if (msg?.type === "progress") {
+        options.progress?.(msg.completed, msg.total);
+      } else if (msg?.type === "done") {
+        settled = true;
+        cleanup();
+        resolvePromise(msg.info as TreeIndex);
+      } else if (msg?.type === "error") {
+        settled = true;
+        cleanup();
+        rejectPromise(new Error(String(msg.error ?? "Tree indexing failed")));
+      }
+    };
+    worker.onerror = (event: ErrorEvent) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectPromise(
+        new Error(event.message || "Hashtree index worker crashed"),
+      );
+    };
+    worker.postMessage({ type: "start", path, output });
+  });
+}
+
 /** This host's read-only Nostr relay. It never accepts or forwards third-party events. */
 export class MapDiscovery {
   readonly jobs = new Map<string, Publication>();
   readonly views = new Map<string, Event>();
+  onChange?: (reason: string, immediate?: boolean) => void;
   private viewRevisions = new Map<string, Event>();
   private defaultView?: string;
   private viewWrites: Promise<unknown> = Promise.resolve();
   private indexes = new Map<string, IndexedTree>();
   private peers = new Set<DiscoveryPeer>();
+  private connectionsByIp = new Map<string, number>();
+  private messageRatesByIp = new Map<
+    string,
+    { windowStart: number; count: number; violations: number }
+  >();
+  private maxGlobalConnections: number;
+  private maxConnectionsPerIp: number;
+  private maxMessagesPerWindow: number;
+  private messageWindowMs: number;
   private pending?: Promise<void>;
   private automatic?: ReturnType<typeof setInterval>;
   private automaticBusy = false;
@@ -219,6 +327,7 @@ export class MapDiscovery {
         ? "Published locally; discovery relay delivery will retry."
         : "Published with the current delivery settings.";
       await this.save(job);
+      this.onChange?.("relay", true);
     });
   }
   private announceWithdrawal(id: string, event: Event) {
@@ -394,7 +503,19 @@ export class MapDiscovery {
     private access: AdminAccess,
     private maps: () => Array<{ id: string; path: string; offer: MapOffer }>,
     private publishRelay: typeof publishAnnouncement,
-  ) {}
+    rateLimits: DiscoveryRateLimitOptions = {},
+  ) {
+    this.maxGlobalConnections =
+      rateLimits.maxGlobalConnections ??
+      parseLimit(process.env.ATLAS_NOSTR_MAX_CONNS, 128);
+    this.maxConnectionsPerIp =
+      rateLimits.maxConnectionsPerIp ??
+      parseLimit(process.env.ATLAS_NOSTR_MAX_CONNS_PER_IP, 8);
+    this.maxMessagesPerWindow =
+      rateLimits.maxMessagesPerWindow ??
+      parseLimit(process.env.ATLAS_NOSTR_MAX_MSGS_PER_10S, 60);
+    this.messageWindowMs = rateLimits.messageWindowMs ?? 10_000;
+  }
   get pubkey() {
     return getPublicKey(this.key);
   }
@@ -402,7 +523,10 @@ export class MapDiscovery {
     directory: string,
     access: AdminAccess,
     maps: () => Array<{ id: string; path: string; offer: MapOffer }>,
-    options: { publishRelay?: typeof publishAnnouncement } = {},
+    options: {
+      publishRelay?: typeof publishAnnouncement;
+      rateLimits?: DiscoveryRateLimitOptions;
+    } = {},
   ) {
     await mkdir(directory, { recursive: true });
     const keyPath = join(directory, "host-key");
@@ -420,6 +544,7 @@ export class MapDiscovery {
       access,
       maps,
       options.publishRelay ?? publishAnnouncement,
+      options.rateLimits,
     );
     for (const name of await readdir(directory)) {
       if (!/^(demo|[a-f0-9-]{36})\.json$/.test(name)) continue;
@@ -439,8 +564,6 @@ export class MapDiscovery {
             throw e;
           }
           d.indexes.set(index.info.root, index);
-          // A stopped host can have a valid index without a publishable offer.
-          // The delivery controller republishes it after loading settings.
           if (job.event) {
             job.event = mapAnnouncement(
               job.offer,
@@ -597,6 +720,7 @@ export class MapDiscovery {
     }
     this.broadcast(event);
     if (publish) this.announceView(event);
+    this.onChange?.("view", true);
     return event;
   }
   offer(id: string) {
@@ -623,14 +747,16 @@ export class MapDiscovery {
       message: "Indexing map bytes…",
     };
     this.jobs.set(id, job);
+    this.onChange?.("publish-start", true);
     this.pending = (async () => {
       try {
         await this.save(job);
         const path = join(this.directory, `${id}.sqlite`);
-        const info = await buildTreeIndex(m.path, path, {
+        const info = await buildTreeIndexOffThread(m.path, path, {
           signal: this.abort.signal,
           progress: (bytes) => {
             job.completed = bytes;
+            this.onChange?.("publish-progress", false);
           },
         });
         await this.updateAnnouncements(async () => {
@@ -647,6 +773,7 @@ export class MapDiscovery {
               providers: [],
             },
           };
+          job.completed = info.bytes;
           job.state = "ready";
           const offer = this.offerFor(job, origin);
           if (offer) {
@@ -660,11 +787,13 @@ export class MapDiscovery {
           } else
             job.message = "Indexed; enable a delivery transport to publish.";
           await this.save(job);
+          this.onChange?.("publish-ready", true);
         });
       } catch (e) {
         job.state = "failed";
         job.message = String(e);
         await this.save(job);
+        this.onChange?.("publish-failed", true);
       }
     })().finally(() => {
       this.pending = undefined;
@@ -691,7 +820,46 @@ export class MapDiscovery {
       }
       await rm(join(this.directory, `${id}.json`), { force: true });
       await rm(join(this.directory, `${id}.sqlite`), { force: true });
+      this.onChange?.("remove", true);
     });
+  }
+  /** Validate Origin and per-IP connection quota BEFORE upgrading `/nostr` to WebSocket. */
+  validateUpgrade(
+    request: Request,
+    remoteAddress: string | undefined,
+    allowedOrigins: Set<string>,
+  ): Response | null {
+    const url = new URL(request.url);
+    const origin = request.headers.get("Origin");
+    if (origin !== null) {
+      let parsedOrigin: string;
+      try {
+        const parsed = new URL(origin);
+        if (!["http:", "https:"].includes(parsed.protocol))
+          return new Response("WebSocket origin not allowed", { status: 403 });
+        parsedOrigin = parsed.origin;
+      } catch {
+        return new Response("Invalid WebSocket Origin", { status: 403 });
+      }
+      if (
+        parsedOrigin !== url.origin &&
+        !allowedOrigins.has("*") &&
+        !allowedOrigins.has(parsedOrigin)
+      ) {
+        return new Response("WebSocket origin not allowed", { status: 403 });
+      }
+    }
+    if (this.peers.size >= this.maxGlobalConnections) {
+      return new Response("Relay connection limit", { status: 429 });
+    }
+    const ip = normalizeWsIp(remoteAddress);
+    const current = this.connectionsByIp.get(ip) ?? 0;
+    if (current >= this.maxConnectionsPerIp) {
+      return new Response("Too many WebSocket connections from this IP", {
+        status: 429,
+      });
+    }
+    return null;
   }
   async handle(request: Request, peer?: string): Promise<Response | undefined> {
     const u = new URL(request.url);
@@ -718,10 +886,7 @@ export class MapDiscovery {
     }
     if (u.pathname === "/admin/views") {
       if (!this.access(request, peer))
-        return Response.json(
-          { error: "Administration denied" },
-          { status: 403 },
-        );
+        return unauthorizedResponse(this.access, request, peer, ADMIN_DENIED, true);
       if (request.method === "GET")
         return Response.json({
           ...this.viewCatalog(),
@@ -731,7 +896,7 @@ export class MapDiscovery {
         });
       if (
         request.method !== "POST" ||
-        request.headers.get("Origin") !== u.origin ||
+        !isSameOriginMutation(this.access, request) ||
         request.headers.get("Content-Type") !== "application/json"
       )
         return Response.json(
@@ -789,7 +954,7 @@ export class MapDiscovery {
     }
     if (!u.pathname.startsWith("/admin/discovery")) return;
     if (!this.access(request, peer))
-      return Response.json({ error: "Administration denied" }, { status: 403 });
+      return unauthorizedResponse(this.access, request, peer, ADMIN_DENIED, true);
     if (request.method === "GET")
       return Response.json({
         pubkey: this.pubkey,
@@ -797,7 +962,7 @@ export class MapDiscovery {
       });
     if (
       request.method !== "POST" ||
-      request.headers.get("Origin") !== u.origin ||
+      !isSameOriginMutation(this.access, request) ||
       request.headers.get("Content-Type") !== "application/json"
     )
       return Response.json(
@@ -847,21 +1012,61 @@ export class MapDiscovery {
       for (const [sub, filters] of ws.data.subscriptions)
         this.send(ws, sub, filters, e);
   }
+  private consumeMessageQuota(ip: string): "ok" | "throttle" | "disconnect" {
+    const now = Date.now();
+    let bucket = this.messageRatesByIp.get(ip);
+    if (!bucket || now - bucket.windowStart >= this.messageWindowMs) {
+      bucket = { windowStart: now, count: 0, violations: 0 };
+      this.messageRatesByIp.set(ip, bucket);
+      if (this.messageRatesByIp.size > 2048) {
+        for (const [k, v] of this.messageRatesByIp) {
+          if (now - v.windowStart >= this.messageWindowMs)
+            this.messageRatesByIp.delete(k);
+        }
+      }
+    }
+    bucket.count++;
+    if (bucket.count <= this.maxMessagesPerWindow) return "ok";
+    bucket.violations++;
+    return bucket.violations > this.maxMessagesPerWindow
+      ? "disconnect"
+      : "throttle";
+  }
   readonly websocket = {
     maxPayloadLength: 8192,
     idleTimeout: 120,
     sendPings: true,
     open: (ws: DiscoveryPeer) => {
-      if (this.peers.size >= 128) {
+      const ip = normalizeWsIp(ws.data?.remoteAddress);
+      const ipCount = this.connectionsByIp.get(ip) ?? 0;
+      if (
+        this.peers.size >= this.maxGlobalConnections ||
+        ipCount >= this.maxConnectionsPerIp
+      ) {
         ws.close(1013, "Relay connection limit");
         return;
       }
       this.peers.add(ws);
+      this.connectionsByIp.set(ip, ipCount + 1);
     },
     close: (ws: DiscoveryPeer) => {
-      this.peers.delete(ws);
+      if (!this.peers.delete(ws)) return;
+      const ip = normalizeWsIp(ws.data?.remoteAddress);
+      const next = (this.connectionsByIp.get(ip) ?? 1) - 1;
+      if (next <= 0) this.connectionsByIp.delete(ip);
+      else this.connectionsByIp.set(ip, next);
     },
     message: (ws: DiscoveryPeer, raw: string | Buffer) => {
+      const ip = normalizeWsIp(ws.data?.remoteAddress);
+      const quota = this.consumeMessageQuota(ip);
+      if (quota === "disconnect") {
+        ws.close(1008, "Rate limit exceeded");
+        return;
+      }
+      if (quota === "throttle") {
+        ws.send(JSON.stringify(["NOTICE", "rate-limited: too many messages"]));
+        return;
+      }
       try {
         const [type, sub, ...filters] = JSON.parse(String(raw));
         if (type === "EVENT") {
@@ -915,6 +1120,8 @@ export class MapDiscovery {
     await this.viewWrites;
     await this.announcementWrites;
     for (const p of this.peers) p.close();
+    this.peers.clear();
+    this.connectionsByIp.clear();
     for (const i of this.indexes.values()) i.close();
   }
 }

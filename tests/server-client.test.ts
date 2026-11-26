@@ -146,7 +146,12 @@ test("separate HTTP apps: client serves only its shell, backend exposes data and
     expect((await fetch(serverUrl + path)).status).toBe(404);
   expect((await fetch(serverUrl + "/host")).status).toBe(200);
   expect((await fetch(serverUrl + "/host.js")).status).toBe(200);
-  const catalog = await (await fetch(serverUrl + "/catalog")).json();
+  let catalog = await (await fetch(serverUrl + "/catalog")).json();
+  const catalogDeadline = Date.now() + 5000;
+  while (!catalog.maps?.length && Date.now() < catalogDeadline) {
+    await Bun.sleep(25);
+    catalog = await (await fetch(serverUrl + "/catalog")).json();
+  }
   expect(new URL(catalog.maps[0].url, serverUrl).origin).toBe(
     new URL(serverUrl).origin,
   );

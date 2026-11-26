@@ -2,10 +2,10 @@ import type { PreparationJob } from "../../server/preparations";
 import type { CompilerObservation } from "../../../packages/provisioning/src/compiler-observation";
 import { approximateDuration } from "../../../packages/provisioning/src/compiler-progress";
 import { storageSize } from "./host-budget";
-
 import type { CompilerPassCounter } from "../../../packages/provisioning/src/compiler-pass-history";
 
 type Stage = { label: string; state: "done" | "active" | "pending" };
+
 /** Keep the running work in view; queue order is FIFO, not reverse creation time. */
 export function orderBuildJobs<
   T extends Pick<PreparationJob, "state" | "createdAt">,
@@ -28,66 +28,241 @@ export function orderBuildJobs<
         : 0),
   );
 }
-/** Ordered compiler passes, even when an old worker only sends text counters. */
-function inferredStages(job: PreparationJob): Stage[] {
-  if (!job.cachedSource) return [];
-  const s = job.selection,
-    p = job.progress;
-  const semantic =
-    s.featureKinds.length ||
-    s.search ||
-    s.reverse ||
-    s.placeNames ||
-    s.streetNames ||
-    s.pois ||
-    s.peaks;
-  const names = [
-    "PBF extraction",
-    ...(s.profiles.length ? ["Routing graphs"] : []),
-    ...(semantic || s.layers.length ? ["Source geometry"] : []),
-    ...(semantic ? ["Search, labels & features"] : []),
-    ...(s.layers.length ? ["Display tiles"] : []),
-    "Assembly & verification",
-  ];
-  const detail = `${p.stage ?? ""} ${p.message}`.toLowerCase();
-  let label: string | undefined;
-  if (
-    ["planning", "downloading", "extracting"].includes(p.phase) ||
-    /saved extraction|ocean source|ocean input|sea polygons/.test(detail)
-  )
-    label = names[0];
-  else if (
-    /semantic|search|labels|source objects|object-|tag.value|named street|location/.test(
-      detail,
-    )
-  )
-    label = "Search, labels & features";
-  else if (/display|tiling|tile|building heights/.test(detail))
-    label = "Display tiles";
-  else if (
-    /source.*(?:sqlite|geometry|nodes|ways|relations)|source-/.test(detail)
-  )
-    label = "Source geometry";
-  else if (/routing|graph|transport|partitioning|restriction/.test(detail))
-    label = "Routing graphs";
-  else if (
-    /assembly|final|packing|verifying|indexing/.test(`${p.phase} ${detail}`)
-  )
-    label = "Assembly & verification";
-  const active = label ? names.indexOf(label) : -1;
-  // Unknown text must not falsely mark earlier stages complete.
+
+function stagesWithActive(names: string[], activeIndex: number): Stage[] {
   return names.map((label, i) => ({
     label,
     state:
-      active < 0
+      activeIndex < 0
         ? "pending"
-        : i < active
+        : i < activeIndex
           ? "done"
-          : i === active
+          : i === activeIndex
             ? "active"
             : "pending",
   }));
 }
+
+/** Ordered stage pipeline across ALL job types (cached PBF, Geofabrik, imagery, archives, amendments, compositions). */
+function inferredStages(job: PreparationJob): Stage[] {
+  const p = job.progress;
+  const detail = `${p.stage ?? ""} ${p.message}`.toLowerCase();
+
+  if (job.cachedSource) {
+    const s = job.selection;
+    const semantic =
+      s.featureKinds.length ||
+      s.search ||
+      s.reverse ||
+      s.placeNames ||
+      s.streetNames ||
+      s.pois ||
+      s.peaks;
+    const names = [
+      "PBF extraction",
+      ...(s.profiles.length ? ["Routing graphs"] : []),
+      ...(semantic || s.layers.length ? ["Source geometry"] : []),
+      ...(semantic ? ["Search, labels & features"] : []),
+      ...(s.layers.length ? ["Display tiles"] : []),
+      "Assembly & verification",
+    ];
+    let label: string | undefined;
+    if (
+      ["planning", "downloading", "extracting"].includes(p.phase) ||
+      /saved extraction|ocean source|ocean input|sea polygons/.test(detail)
+    )
+      label = names[0];
+    else if (
+      /semantic|search|labels|source objects|object-|tag.value|named street|location/.test(
+        detail,
+      )
+    )
+      label = "Search, labels & features";
+    else if (/display|tiling|tile|building heights/.test(detail))
+      label = "Display tiles";
+    else if (
+      /source.*(?:sqlite|geometry|nodes|ways|relations)|source-/.test(detail)
+    )
+      label = "Source geometry";
+    else if (/routing|graph|transport|partitioning|restriction/.test(detail))
+      label = "Routing graphs";
+    else if (
+      /assembly|final|packing|verifying|indexing|publish-copy/.test(
+        `${p.phase} ${detail}`,
+      )
+    )
+      label = "Assembly & verification";
+    return stagesWithActive(names, label ? names.indexOf(label) : -1);
+  }
+
+  if (job.sourcePlan) {
+    const names = [
+      "Downloading regional PBF",
+      "Extracting & compiling",
+      "Packing archive",
+      "Verifying archive",
+    ];
+    const active =
+      p.phase === "downloading" || /download|reusing pinned/.test(detail)
+        ? 0
+        : p.phase === "extracting" || p.phase === "compiling"
+          ? 1
+          : p.phase === "packing" || p.phase === "indexing"
+            ? 2
+            : p.phase === "verifying"
+              ? 3
+              : 0;
+    return stagesWithActive(names, active);
+  }
+
+  if (job.imageImport) {
+    const names = [
+      "Decoding image",
+      "Building image tiles",
+      "Packing imagery archive",
+      "Verifying archive",
+    ];
+    const active =
+      p.phase === "planning"
+        ? 0
+        : p.phase === "compiling" || /image-tiles|tile/.test(detail)
+          ? 1
+          : p.phase === "packing" || p.phase === "indexing"
+            ? 2
+            : p.phase === "verifying"
+              ? 3
+              : 0;
+    return stagesWithActive(names, active);
+  }
+
+  if (job.archiveImport) {
+    if (job.archiveImport.format === "mbtiles") {
+      const names = [
+        "Fingerprinting source",
+        "Importing raster tiles",
+        "Packing tile directory",
+        "Writing Atlas archive",
+        "Verifying archive",
+      ];
+      const active =
+        p.stage === "fingerprint" || p.stage === "opening" || p.phase === "planning"
+          ? 0
+          : p.stage === "tiles" || p.phase === "compiling"
+            ? 1
+            : p.stage === "directory"
+              ? 2
+              : p.stage === "payload" || p.phase === "packing"
+                ? 3
+                : p.phase === "verifying"
+                  ? 4
+                  : 0;
+      return stagesWithActive(names, active);
+    }
+    const names = [
+      "Inspecting archive",
+      "Verifying block checksums",
+      "Registering map",
+    ];
+    const active =
+      p.stage === "opening" || p.phase === "planning"
+        ? 0
+        : p.stage === "blocks"
+          ? 1
+          : p.stage === "published" || p.stage === "verifying"
+            ? 2
+            : 1;
+    return stagesWithActive(names, active);
+  }
+
+  if (job.amendment || job.rasterAmendment || job.capabilityChange) {
+    const names = [
+      "Planning amendment",
+      ...(job.capabilityChange?.sourceKind === "download"
+        ? ["Downloading pinned PBF"]
+        : []),
+      "Copying & building data",
+      "Finalizing archive",
+      "Verifying archive",
+    ];
+    const hasDownload = job.capabilityChange?.sourceKind === "download";
+    const offset = hasDownload ? 1 : 0;
+    const active =
+      p.phase === "planning"
+        ? 0
+        : hasDownload && p.phase === "downloading"
+          ? 1
+          : p.phase === "compiling" || p.phase === "extracting"
+            ? 1 + offset
+            : p.phase === "packing" || p.phase === "indexing"
+              ? 2 + offset
+              : p.phase === "verifying"
+                ? 3 + offset
+                : 0;
+    return stagesWithActive(names, active);
+  }
+
+  if (job.compositionExport) {
+    const names = [
+      "Opening member maps",
+      "Packing composition",
+      "Verifying archive",
+    ];
+    const active =
+      p.stage === "opening-members" || p.phase === "planning"
+        ? 0
+        : p.phase === "packing"
+          ? 1
+          : 2;
+    return stagesWithActive(names, active);
+  }
+
+  if (job.naturalEarth) {
+    const names = [
+      "Downloading Natural Earth",
+      "Building overview",
+      "Packing archive",
+      "Verifying archive",
+    ];
+    const active =
+      p.phase === "downloading" || p.phase === "planning"
+        ? 0
+        : p.phase === "compiling" || p.phase === "extracting"
+          ? 1
+          : p.phase === "packing"
+            ? 2
+            : 3;
+    return stagesWithActive(names, active);
+  }
+
+  return [];
+}
+
+const STAGE_LABELS: Record<string, string> = {
+  "download-pbf": "Downloading regional PBF",
+  download: "Downloading source",
+  extract: "Extracting area",
+  "image-tiles": "Building image tiles",
+  fingerprint: "Fingerprinting source",
+  tiles: "Importing raster tiles",
+  directory: "Packing tile directory",
+  payload: "Writing Atlas archive",
+  blocks: "Verifying block checksums",
+  "opening-members": "Opening member maps",
+  "publish-copy": "Copying & verifying on map disk",
+  finalizing: "Finalizing archive footer",
+  packing: "Packing archive",
+  indexing: "Indexing archive",
+  verifying: "Verifying archive",
+};
+
+export function stageDisplayLabel(
+  stage: string | undefined,
+  phase: PreparationJob["progress"]["phase"],
+): string {
+  if (stage && STAGE_LABELS[stage]) return STAGE_LABELS[stage]!;
+  return phase.charAt(0).toUpperCase() + phase.slice(1);
+}
+
 export function buildProgressModel(
   job: PreparationJob,
   view?: CompilerObservation,
@@ -103,9 +278,28 @@ export function buildProgressModel(
   const total = p.total > 0 ? p.total : undefined;
   const percent =
     p.stagePercent ?? (total ? (100 * p.completed) / total : undefined);
+  const clampedPercent =
+    percent !== undefined && Number.isFinite(percent)
+      ? Math.min(100, Math.max(0, percent))
+      : undefined;
   const elapsed = p.elapsedSeconds;
   const eta = p.etaSeconds;
   const active = stages.findIndex((s) => s.state === "active");
+  const overallPercent =
+    stages.length > 0 && active >= 0
+      ? Math.min(
+          100,
+          Math.max(
+            0,
+            ((active + (clampedPercent !== undefined ? clampedPercent / 100 : 0)) /
+              stages.length) *
+              100,
+          ),
+        )
+      : clampedPercent;
+  const stageLabel =
+    active >= 0 ? stages[active]!.label : stageDisplayLabel(p.stage, p.phase);
+
   return {
     stages,
     previousPasses: previousPasses
@@ -122,12 +316,10 @@ export function buildProgressModel(
     step:
       active >= 0
         ? `Step ${active + 1} of ${stages.length}`
-        : p.phase.charAt(0).toUpperCase() + p.phase.slice(1),
-    title: active >= 0 ? stages[active].label : p.phase,
-    percent:
-      percent !== undefined && Number.isFinite(percent)
-        ? Math.min(100, Math.max(0, percent))
-        : undefined,
+        : stageDisplayLabel(p.stage, p.phase),
+    title: stageLabel,
+    percent: clampedPercent,
+    overallPercent,
     counter: total
       ? unit === "bytes"
         ? `${storageSize(p.completed)} / ${storageSize(total)}`
@@ -161,110 +353,216 @@ export function buildProgressModel(
         : undefined,
   };
 }
+
 const element = (tag: string, value: string, className = "") => {
   const e = document.createElement(tag);
   e.textContent = value;
   e.className = className;
   return e;
 };
+
 export function buildProgressPanel(
   job: PreparationJob,
   view?: CompilerObservation,
   previousPasses?: CompilerPassCounter[],
 ) {
-  const m = buildProgressModel(job, view, previousPasses),
-    panel = element("section", "", "build-progress-panel");
+  const panel = element("section", "", "build-progress-panel");
   panel.setAttribute("aria-label", `Build progress for ${job.name}`);
-  const heading = element("div", "", "build-progress-heading");
-  heading.append(
-    element("span", m.step),
-    element(
-      "strong",
-      m.percent === undefined ? "Working…" : `${m.percent.toFixed(1)}%`,
-    ),
-  );
-  panel.append(heading);
-  if (m.stages.length) {
-    const stages = element("ol", "", "build-stage-list");
-    stages.setAttribute("aria-label", "Preparation stages");
-    for (const stage of m.stages) {
-      const item = element(
-        "li",
-        `${stage.state === "done" ? "✓" : stage.state === "active" ? "●" : "○"} ${stage.label}`,
-      );
-      item.dataset.state = stage.state;
-      if (stage.state === "active") item.setAttribute("aria-current", "step");
-      stages.append(item);
-    }
-    panel.append(stages);
-  }
-  const bar = document.createElement("progress");
-  bar.max = 100;
-  if (m.percent !== undefined) bar.value = m.percent;
-  bar.setAttribute("aria-label", `Current pass for ${job.name}`);
-  panel.append(bar);
-  if (m.substep)
-    panel.append(element("p", m.substep, "build-progress-counter"));
-  panel.append(
-    element(
-      "p",
-      m.counter ?? "Item count not reported for this pass",
-      "build-progress-counter",
-    ),
-  );
-  if (m.previousPasses.length) {
-    const history = element("section", "", "build-pass-history");
-    history.setAttribute("aria-label", "Previous pass counts");
-    history.append(element("h4", "Previous pass counts"));
-    const rows = element("ul", "");
-    for (const pass of m.previousPasses) {
-      const row = element("li", "");
-      row.append(
-        element("span", `${pass.label} · ${pass.status}`),
-        element("strong", pass.counter),
-      );
-      rows.append(row);
-    }
-    history.append(rows);
-    panel.append(history);
-  }
-  const metrics = element("dl", "", "build-progress-metrics");
-  const metric = (label: string, value: string) => {
-    const item = element("div", "");
-    item.append(element("dt", label), element("dd", value));
-    metrics.append(item);
-  };
-  metric(
-    "This pass remaining",
-    m.eta
-      ? `≈ ${m.eta}`
-      : m.percent !== undefined
-        ? "Estimating…"
-        : "Total not reported yet",
-  );
-  if (m.elapsed) metric("This pass elapsed", m.elapsed);
-  else if (m.observed) metric("Observed this pass", m.observed);
-  metric(job.cachedSource ? "Saved stage data" : "Atlas written", m.saved);
-  if (m.checkpoint) metric("Last checkpoint", m.checkpoint);
-  if (m.staging) metric("Source payload · workspace", m.staging);
-  if (m.index) metric("Source index · local disk", m.index);
-  panel.append(
-    metrics,
-    element(
-      "p",
-      "Progress and ETA describe this pass, not the whole build.",
-      "build-progress-note",
-    ),
-  );
-  if (job.cachedSource)
-    panel.append(
-      element(
-        "p",
-        m.checkpoint
-          ? "Saved checkpoints can be reused; unfinished work may repeat after a stop."
-          : "Checkpoint details have not been reported for this step. Completed stages are kept when stopped.",
-        "build-progress-note",
-      ),
-    );
+  updateProgressPanel(panel, job, view, previousPasses);
   return panel;
+}
+
+/** Patch a build progress panel cleanly in place without replacing its host card or dropping focus. */
+export function updateProgressPanel(
+  panel: HTMLElement,
+  job: PreparationJob,
+  view?: CompilerObservation,
+  previousPasses?: CompilerPassCounter[],
+) {
+  const m = buildProgressModel(job, view, previousPasses);
+  panel.setAttribute("aria-label", `Build progress for ${job.name}`);
+
+  let heading = panel.querySelector<HTMLElement>(".build-progress-heading");
+  if (!heading) {
+    heading = element("div", "", "build-progress-heading");
+    heading.append(element("span", ""), element("strong", ""));
+    panel.append(heading);
+  }
+  heading.children[0]!.textContent = m.stages.length
+    ? `${m.step} · ${m.title}`
+    : m.step;
+  heading.children[1]!.textContent =
+    m.percent === undefined ? "Working…" : `${m.percent.toFixed(1)}%`;
+
+  let stagesList = panel.querySelector<HTMLOListElement>(".build-stage-list");
+  if (m.stages.length) {
+    if (!stagesList) {
+      stagesList = element("ol", "", "build-stage-list") as HTMLOListElement;
+      stagesList.setAttribute("aria-label", "Preparation stages");
+      heading.after(stagesList);
+    }
+    while (stagesList.children.length > m.stages.length)
+      stagesList.lastElementChild?.remove();
+    for (let i = 0; i < m.stages.length; i++) {
+      const stage = m.stages[i]!;
+      let item = stagesList.children[i] as HTMLLIElement | undefined;
+      if (!item) {
+        item = document.createElement("li");
+        stagesList.append(item);
+      }
+      const nextText = `${stage.state === "done" ? "✓" : stage.state === "active" ? "●" : "○"} ${stage.label}`;
+      if (item.textContent !== nextText) item.textContent = nextText;
+      if (item.dataset.state !== stage.state) item.dataset.state = stage.state;
+      if (stage.state === "active") item.setAttribute("aria-current", "step");
+      else item.removeAttribute("aria-current");
+    }
+  } else {
+    stagesList?.remove();
+  }
+
+  let bar = panel.querySelector<HTMLProgressElement>("progress");
+  if (!bar) {
+    bar = document.createElement("progress");
+    bar.max = 100;
+    bar.setAttribute("aria-label", `Current pass for ${job.name}`);
+    (stagesList ?? heading).after(bar);
+  }
+  if (m.percent !== undefined) bar.value = m.percent;
+  else bar.removeAttribute("value");
+
+  let substep = panel.querySelector<HTMLParagraphElement>(
+    ".build-progress-substep",
+  );
+  if (m.substep) {
+    if (!substep) {
+      substep = element(
+        "p",
+        "",
+        "build-progress-counter build-progress-substep",
+      ) as HTMLParagraphElement;
+      bar.after(substep);
+    }
+    if (substep.textContent !== m.substep) substep.textContent = m.substep;
+  } else {
+    substep?.remove();
+  }
+
+  let counter = panel.querySelector<HTMLParagraphElement>(
+    ".build-progress-main-counter",
+  );
+  if (!counter) {
+    counter = element(
+      "p",
+      "",
+      "build-progress-counter build-progress-main-counter",
+    ) as HTMLParagraphElement;
+    (substep ?? bar).after(counter);
+  }
+  const counterText = m.counter ?? "Item count not reported for this pass";
+  if (counter.textContent !== counterText) counter.textContent = counterText;
+
+  let history = panel.querySelector<HTMLElement>(".build-pass-history");
+  if (m.previousPasses.length) {
+    if (!history) {
+      history = element("section", "", "build-pass-history");
+      history.setAttribute("aria-label", "Previous pass counts");
+      history.append(element("h4", "Previous pass counts"), element("ul", ""));
+      counter.after(history);
+    }
+    const rows = history.querySelector("ul")!;
+    while (rows.children.length > m.previousPasses.length)
+      rows.lastElementChild?.remove();
+    for (let i = 0; i < m.previousPasses.length; i++) {
+      const pass = m.previousPasses[i]!;
+      let row = rows.children[i] as HTMLLIElement | undefined;
+      if (!row) {
+        row = document.createElement("li");
+        row.append(element("span", ""), element("strong", ""));
+        rows.append(row);
+      }
+      const left = `${pass.label} · ${pass.status}`;
+      if (row.children[0]!.textContent !== left)
+        row.children[0]!.textContent = left;
+      if (row.children[1]!.textContent !== pass.counter)
+        row.children[1]!.textContent = pass.counter;
+    }
+  } else {
+    history?.remove();
+  }
+
+  const metricPairs: Array<[string, string]> = [
+    [
+      "This pass remaining",
+      m.eta
+        ? `≈ ${m.eta}`
+        : m.percent !== undefined
+          ? "Estimating…"
+          : "Total not reported yet",
+    ],
+  ];
+  if (m.elapsed) metricPairs.push(["This pass elapsed", m.elapsed]);
+  else if (m.observed) metricPairs.push(["Observed this pass", m.observed]);
+  if (m.stages.length > 1 && m.overallPercent !== undefined)
+    metricPairs.push(["End-to-end estimate", `${m.overallPercent.toFixed(0)}%`]);
+  metricPairs.push([
+    job.cachedSource ? "Saved stage data" : "Atlas written",
+    m.saved,
+  ]);
+  if (m.checkpoint) metricPairs.push(["Last checkpoint", m.checkpoint]);
+  if (m.staging) metricPairs.push(["Source payload · workspace", m.staging]);
+  if (m.index) metricPairs.push(["Source index · local disk", m.index]);
+
+  let metrics = panel.querySelector<HTMLDListElement>(".build-progress-metrics");
+  if (!metrics) {
+    metrics = element("dl", "", "build-progress-metrics") as HTMLDListElement;
+    (history ?? counter).after(metrics);
+  }
+  while (metrics.children.length > metricPairs.length)
+    metrics.lastElementChild?.remove();
+  for (let i = 0; i < metricPairs.length; i++) {
+    const [label, value] = metricPairs[i]!;
+    let item = metrics.children[i] as HTMLDivElement | undefined;
+    if (!item) {
+      item = document.createElement("div");
+      item.append(element("dt", ""), element("dd", ""));
+      metrics.append(item);
+    }
+    if (item.children[0]!.textContent !== label)
+      item.children[0]!.textContent = label;
+    if (item.children[1]!.textContent !== value)
+      item.children[1]!.textContent = value;
+  }
+
+  let note = panel.querySelector<HTMLParagraphElement>(
+    ".build-progress-pass-note",
+  );
+  if (!note) {
+    note = element(
+      "p",
+      "Progress and ETA describe the current pass; stage progress reflects completed steps.",
+      "build-progress-note build-progress-pass-note",
+    ) as HTMLParagraphElement;
+    metrics.after(note);
+  }
+
+  let checkpointNote = panel.querySelector<HTMLParagraphElement>(
+    ".build-progress-checkpoint-note",
+  );
+  if (job.cachedSource) {
+    const cpText = m.checkpoint
+      ? "Saved checkpoints can be reused; unfinished work may repeat after a stop."
+      : "Checkpoint details have not been reported for this step. Completed stages are kept when stopped.";
+    if (!checkpointNote) {
+      checkpointNote = element(
+        "p",
+        cpText,
+        "build-progress-note build-progress-checkpoint-note",
+      ) as HTMLParagraphElement;
+      note.after(checkpointNote);
+    } else if (checkpointNote.textContent !== cpText) {
+      checkpointNote.textContent = cpText;
+    }
+  } else {
+    checkpointNote?.remove();
+  }
 }

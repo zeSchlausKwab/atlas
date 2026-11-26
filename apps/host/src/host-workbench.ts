@@ -1,4 +1,7 @@
 import { cartography, workbenchIcon } from "./host-cartography";
+import { patchKeyedList, setText } from "./host-dom";
+import { reportHostError } from "./host-toast";
+
 /** Navigation and activity are independent of the long-running host controllers. */
 type Activity = {
   id: string;
@@ -9,6 +12,7 @@ type Activity = {
   total?: number;
 };
 const groups = new Map<string, { target: string; items: Activity[] }>();
+const reportedFailures = new Set<string>();
 const busy = new Set([
   "running",
   "cancelling",
@@ -23,8 +27,41 @@ const busy = new Set([
 ]);
 const attention = new Set(["failed", "paused", "review"]);
 let paint = () => {};
+
+let currentTabId = "library";
+let currentHashId = "library";
+const tabListeners = new Set<(tabId: string, hashId: string) => void>();
+
+export function activeHostTab(): string {
+  return currentTabId;
+}
+
+export function onHostTabChange(
+  listener: (tabId: string, hashId: string) => void,
+): () => void {
+  tabListeners.add(listener);
+  return () => {
+    tabListeners.delete(listener);
+  };
+}
+
 export function hostActivity(group: string, target: string, items: Activity[]) {
   groups.set(group, { target, items });
+  for (const item of items) {
+    const key = `${group}:${item.id}:${item.message ?? ""}`;
+    if (item.state === "failed" && item.message) {
+      if (!reportedFailures.has(key)) {
+        reportedFailures.add(key);
+        reportHostError(`${item.name}: ${item.message}`, group);
+      }
+    } else if (item.state !== "failed") {
+      // Clear stale failure dedup keys when an item recovers/retries.
+      for (const existing of [...reportedFailures]) {
+        if (existing.startsWith(`${group}:${item.id}:`))
+          reportedFailures.delete(existing);
+      }
+    }
+  }
   paint();
 }
 export function showHostSection(id: string) {
@@ -163,8 +200,10 @@ export function startWorkbench() {
     content.append(panel);
     return { tab, button, panel };
   });
-  const access = document.getElementById("host-access")!;
-  main.append(nav, access, body);
+  const access = document.getElementById("host-access-bar") ?? document.getElementById("host-access")!;
+  const authPanel = document.getElementById("host-auth-panel");
+  if (authPanel) main.append(nav, access, authPanel, body);
+  else main.append(nav, access, body);
   body.append(content, rail);
   const toggle = rail.querySelector<HTMLButtonElement>(".activity-toggle")!;
   const compact = window.matchMedia("(max-width:1000px)");
@@ -191,6 +230,8 @@ export function startWorkbench() {
       panels.find(({ panel }) => target && panel.contains(target)) ??
       panels.find((p) => p.tab.id === id) ??
       panels[0]!;
+    currentTabId = found.tab.id;
+    currentHashId = id;
     for (const { panel, button } of panels) {
       const selected = panel === found.panel;
       panel.hidden = !selected;
@@ -202,6 +243,7 @@ export function startWorkbench() {
       rail.classList.add("expanded");
       toggle.setAttribute("aria-expanded", "true");
     }
+    for (const listener of tabListeners) listener(currentTabId, currentHashId);
     // Preview implementations observe resize; switching from display:none needs a fresh frame.
     requestAnimationFrame(() => {
       window.dispatchEvent(new Event("resize"));
@@ -233,7 +275,6 @@ export function startWorkbench() {
   };
   window.addEventListener("hashchange", () => activate());
   activate(true);
-  let key = "";
   paint = () => {
     const records = [...groups].flatMap(([group, value]) =>
       value.items.map((item) => ({ ...item, group, target: value.target })),
@@ -244,8 +285,8 @@ export function startWorkbench() {
       ).length,
       needs = records.filter((r) => attention.has(r.state)).length;
     const text = `${running} active · ${queued} queued${needs ? ` · ${needs} need attention` : ""}`;
-    document.getElementById("activity-count")!.textContent = text;
-    document.getElementById("activity-live")!.textContent = text;
+    setText(document.getElementById("activity-count"), text);
+    setText(document.getElementById("activity-live"), text);
     const items = records.filter(
       (r) =>
         r.group !== "Build" &&
@@ -253,35 +294,40 @@ export function startWorkbench() {
           r.state,
         ),
     );
-    const next = JSON.stringify(items);
-    if (next === key) return;
-    key = next;
     const feed = document.getElementById("activity-feed")!;
-    feed.replaceChildren();
-    for (const item of items) {
-      const card = document.createElement("article");
-      card.className = "activity-card";
-      card.dataset.state = item.state;
-      const kind = document.createElement("small");
-      kind.textContent = `${item.group} · ${item.state}`;
-      const name = document.createElement("strong");
-      name.textContent = item.name;
-      const message = document.createElement("p");
-      message.textContent = item.message ?? "";
-      const link = document.createElement("a");
-      link.href = `#${item.target}`;
-      link.textContent = "Details & controls →";
-      card.append(kind, name, message);
-      if (item.total) {
+    patchKeyedList(feed, items, {
+      key: (item) => `${item.group}:${item.id}`,
+      create: () => {
+        const card = document.createElement("article");
+        card.className = "activity-card";
+        const kind = document.createElement("small");
+        const name = document.createElement("strong");
+        const message = document.createElement("p");
         const meter = document.createElement("progress");
-        meter.max = item.total;
-        meter.value = item.completed ?? 0;
-        meter.setAttribute("aria-label", `${item.name} progress`);
-        card.append(meter);
-      }
-      card.append(link);
-      feed.append(card);
-    }
+        const link = document.createElement("a");
+        link.textContent = "Details & controls →";
+        card.append(kind, name, message, meter, link);
+        return card;
+      },
+      update: (card, item) => {
+        if (card.dataset.state !== item.state) card.dataset.state = item.state;
+        setText(card.querySelector("small"), `${item.group} · ${item.state}`);
+        setText(card.querySelector("strong"), item.name);
+        setText(card.querySelector("p"), item.message ?? "");
+        const meter = card.querySelector("progress")!;
+        if (item.total) {
+          meter.hidden = false;
+          meter.max = item.total;
+          meter.value = item.completed ?? 0;
+          meter.setAttribute("aria-label", `${item.name} progress`);
+        } else {
+          meter.hidden = true;
+        }
+        const link = card.querySelector("a")!;
+        const href = `#${item.target}`;
+        if (link.getAttribute("href") !== href) link.href = href;
+      },
+    });
   };
   paint();
 }

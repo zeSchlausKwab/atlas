@@ -8,7 +8,14 @@ import {
   truncate,
 } from "node:fs/promises";
 import { resolve } from "node:path";
-import { adminAccess, ADMIN_DENIED, type AdminAccess } from "./admin-access";
+import {
+  adminAccess,
+  ADMIN_DENIED,
+  isSameOriginMutation,
+  unauthorizedResponse,
+  type AdminAccess,
+} from "./admin-access";
+import type { AdminEventBus } from "./admin-events";
 import { limitedBody } from "./request-body";
 import { readStorage } from "./storage";
 import {
@@ -30,13 +37,19 @@ export interface ArchiveUpload extends ArchiveImport {
 const validId = (id: string) => /^[a-f0-9-]{36}$/.test(id);
 /** Durable, offset-acknowledged uploads. Paths are generated here, never supplied by clients. */
 export class ArchiveUploads {
+  onChange?: (reason: string, immediate?: boolean) => void;
   private records = new Map<string, ArchiveUpload>();
   private busy = new Set<string>();
+  private internalRequests = new WeakSet<Request>();
   private constructor(
     readonly directory: string,
     private preparations: Preparations,
     private access: AdminAccess,
   ) {}
+  setEventBus(bus: AdminEventBus) {
+    this.onChange = (reason, immediate) =>
+      bus.emit("uploads", { reason, immediate });
+  }
   static async open(
     directory: string,
     preparations: Preparations,
@@ -85,14 +98,36 @@ export class ArchiveUploads {
   private view(record: ArchiveUpload) {
     return { ...record, chunkBytes: UPLOAD_CHUNK_BYTES };
   }
+  /** Internal server-to-server dispatch (e.g., Federation mirror pipeline) bypassing HTTP admin cookies. */
+  async handleInternal(request: Request): Promise<Response> {
+    this.internalRequests.add(request);
+    try {
+      return await this.handle(request, "127.0.0.1");
+    } finally {
+      this.internalRequests.delete(request);
+    }
+  }
   async handle(request: Request, remote?: string): Promise<Response> {
+    if (!this.internalRequests.has(request)) {
+      if (!this.access(request, remote))
+        return unauthorizedResponse(
+          this.access,
+          request,
+          remote,
+          ADMIN_DENIED,
+          true,
+        );
+      if (
+        request.method !== "GET" &&
+        !isSameOriginMutation(this.access, request)
+      )
+        return Response.json({ error: ADMIN_DENIED }, { status: 403 });
+    }
+    return this.dispatch(request);
+  }
+  private async dispatch(request: Request): Promise<Response> {
     const url = new URL(request.url),
       tail = url.pathname.slice("/admin/imports".length);
-    if (
-      !this.access(request, remote) ||
-      (request.method !== "GET" && request.headers.get("Origin") !== url.origin)
-    )
-      return Response.json({ error: ADMIN_DENIED }, { status: 403 });
     let lock: string | undefined;
     try {
       if (tail === "" && request.method === "GET")
@@ -150,6 +185,7 @@ export class ArchiveUploads {
         await Bun.write(this.path(record.id), new Uint8Array());
         await this.save(record);
         this.records.set(record.id, record);
+        this.onChange?.("created", true);
         return Response.json(this.view(record), { status: 201 });
       }
       const match = /^\/([a-f0-9-]{36})(\/finish)?$/.exec(tail);
@@ -175,6 +211,7 @@ export class ArchiveUploads {
         await rm(resolve(this.directory, `${record.id}.json`), { force: true });
         this.records.delete(record.id);
         await rm(this.path(record.id), { force: true });
+        this.onChange?.("deleted", true);
         return Response.json({ deleted: true });
       }
       if (request.method === "PUT" && !match![2]) {
@@ -230,6 +267,7 @@ export class ArchiveUploads {
         } finally {
           await file.close();
         }
+        this.onChange?.("chunk", false);
         return Response.json(this.view(record));
       }
       if (request.method === "POST" && match![2]) {
@@ -244,6 +282,7 @@ export class ArchiveUploads {
         record.jobId = job.id;
         await this.save(record);
         await rm(this.path(record.id), { force: true });
+        this.onChange?.("finished", true);
         return Response.json({ jobId: job.id }, { status: 202 });
       }
       return Response.json({ error: "Method not allowed" }, { status: 405 });

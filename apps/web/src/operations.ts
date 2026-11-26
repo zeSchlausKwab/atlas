@@ -184,7 +184,7 @@ export class OperationSession {
   private check(op: Operation, mode = this.mode) {
     const p = purposes[op];
     if (p && !this.enabled.has(p))
-      throw new Error(`${p} is disabled in Data settings.`);
+      throw new Error(`${p} is disabled in Map → Layers & data.`);
     if (this.dead) throw new Error("Package closed");
     if (
       mode === "device" &&
@@ -348,7 +348,7 @@ export class OperationSession {
     for (const p of ["routing", "search", "queries"] as const)
       if (s[p] && !this.enabled.has(p))
         throw new Error(
-          `Enable ${p} in Data settings or remove it from this export.`,
+          `Enable ${p} in Map → Layers & data or remove it from this export.`,
         );
   }
   offline(s: Selection) {
@@ -420,13 +420,13 @@ export class OperationSession {
       throw new Error(`This tool does not support ${mode} execution.`);
     for (const purpose of d.purposes)
       if (!this.enabled.has(purpose as Capability))
-        throw new Error(`${purpose} is disabled in Data settings.`);
+        throw new Error(`${purpose} is disabled in Map → Layers & data.`);
     if (d.id === "workspace_prepare") {
       const families = (input as { families?: string[] })?.families ?? [];
       for (const family of families) {
         const purpose = family === "locations" ? "search" : "features";
         if (!this.enabled.has(purpose))
-          throw new Error(`${purpose} is disabled in Data settings.`);
+          throw new Error(`${purpose} is disabled in Map → Layers & data.`);
       }
     }
     if (!d.enabled || !d.available)

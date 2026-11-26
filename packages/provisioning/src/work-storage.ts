@@ -10,7 +10,8 @@ import {
   statfs,
   stat,
 } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { BUILD_DISK_FLOOR, checkStorageEstimate } from "./capacity";
 export type WorkPolicy = "map-disk" | "when-needed" | "always";
 export interface WorkLocation {
@@ -37,6 +38,60 @@ const marker = ".atlas-work-volume.json";
 const gib = 1024 ** 3;
 const decode = (s: string) =>
   s.replace(/\\([0-7]{3})/g, (_, n) => String.fromCharCode(parseInt(n, 8)));
+
+export function configuredWorkRoots(
+  mapsDirectory?: string,
+  explicitRoots?: string[],
+): string[] {
+  if (explicitRoots && explicitRoots.length) return explicitRoots;
+  const env = process.env.ATLAS_ALLOWED_WORK_ROOTS;
+  if (env !== undefined) {
+    return env
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  const uid = process.getuid?.() ?? 1000;
+  return [
+    ...(mapsDirectory ? [mapsDirectory, dirname(mapsDirectory)] : []),
+    "/mnt",
+    "/media",
+    "/Volumes",
+    "/run/media",
+    `/run/user/${uid}/gvfs`,
+    tmpdir(),
+    "/tmp",
+  ];
+}
+
+function withinRoot(target: string, root: string): boolean {
+  const cleanRoot = root.endsWith(sep) && root !== sep ? root.slice(0, -1) : root;
+  return target === cleanRoot || target.startsWith(cleanRoot === sep ? sep : cleanRoot + sep);
+}
+
+/** Canonicalize both target and configured roots via realpath to block symlink escapes and traversal. */
+export async function assertAllowedWorkPath(
+  canonicalTarget: string,
+  mapsDirectory?: string,
+  explicitRoots?: string[],
+): Promise<void> {
+  const rawRoots = configuredWorkRoots(mapsDirectory, explicitRoots);
+  if (!rawRoots.length)
+    throw Error(
+      "No allowed work-storage roots configured. Set ATLAS_ALLOWED_WORK_ROOTS to permit extra build disks.",
+    );
+  const canonicalRoots = await Promise.all(
+    rawRoots.map(async (r) => {
+      const abs = resolve(r);
+      return realpath(abs).catch(() => abs);
+    }),
+  );
+  if (!canonicalRoots.some((root) => withinRoot(canonicalTarget, root)))
+    throw Error(
+      "Working folder must be inside ATLAS_ALLOWED_WORK_ROOTS (symlinks outside allowed roots are rejected).",
+    );
+}
+
 export function mountType(path: string, mountinfo: string) {
   return (
     mountinfo
@@ -79,9 +134,15 @@ export async function workspaceSpace(path: string) {
     totalBytes: disk.blocks * disk.bsize,
   };
 }
-async function validateLocation(location: WorkLocation) {
-  if ((await realpath(location.root)) !== location.root)
+async function validateLocation(
+  location: WorkLocation,
+  mapsDirectory?: string,
+  explicitRoots?: string[],
+) {
+  const canonical = await realpath(location.root);
+  if (canonical !== location.root)
     throw Error("Working folder changed. Reconnect its original disk.");
+  await assertAllowedWorkPath(canonical, mapsDirectory, explicitRoots);
   const saved = await Bun.file(join(location.root, marker)).json();
   if (saved.id !== location.volumeId)
     throw Error(
@@ -104,23 +165,33 @@ function paths(w: BuildWorkspace) {
 export async function checkWorkspace(
   w: BuildWorkspace,
   floor = BUILD_DISK_FLOOR,
+  mapsDirectory?: string,
+  explicitRoots?: string[],
 ) {
   paths(w);
-  await validateLocation(w.location);
+  await validateLocation(w.location, mapsDirectory, explicitRoots);
   const external = await workspaceSpace(w.location.root);
   if (external.availableBytes < floor)
     throw Error(
       `Working disk has less than ${floor / gib} GiB free. Checkpoints are retained; reconnect or free space before resuming.`,
     );
 }
-export async function initializeWorkspace(w: BuildWorkspace) {
-  await checkWorkspace(w);
+export async function initializeWorkspace(
+  w: BuildWorkspace,
+  mapsDirectory?: string,
+  explicitRoots?: string[],
+) {
+  await checkWorkspace(w, BUILD_DISK_FLOOR, mapsDirectory, explicitRoots);
   await mkdir(w.work, { recursive: true });
   await mkdir(w.artifacts, { recursive: true });
 }
-export async function removeWorkspace(w: BuildWorkspace) {
+export async function removeWorkspace(
+  w: BuildWorkspace,
+  mapsDirectory?: string,
+  explicitRoots?: string[],
+) {
   const external = paths(w);
-  await validateLocation(w.location);
+  await validateLocation(w.location, mapsDirectory, explicitRoots);
   await rm(external, { recursive: true, force: true });
 }
 export function workspaceAdmission(
@@ -137,7 +208,10 @@ export function workspaceAdmission(
 }
 export class WorkStorage {
   private file: string;
-  constructor(readonly maps: string) {
+  constructor(
+    readonly maps: string,
+    readonly allowedRoots?: string[],
+  ) {
     this.file = join(maps, "work-storage.json");
   }
   async settings(): Promise<WorkSettings> {
@@ -160,11 +234,14 @@ export class WorkStorage {
         "Choose an absolute folder path on this server. Mount SMB shares before selecting them.",
       );
     const parent = await realpath(path); // Never recreate a missing mount point on the system disk.
+    await assertAllowedWorkPath(parent, this.maps, this.allowedRoots);
     const root = parent.endsWith("/atlas-workspaces")
       ? parent
       : join(parent, "atlas-workspaces");
     await mkdir(root, { recursive: true });
-    const probe = await mkdtemp(join(root, ".probe-"));
+    const canonicalRoot = await realpath(root);
+    await assertAllowedWorkPath(canonicalRoot, this.maps, this.allowedRoots);
+    const probe = await mkdtemp(join(canonicalRoot, ".probe-"));
     try {
       const bytes = crypto.getRandomValues(new Uint8Array(4096));
       const fd = await open(join(probe, "write"), "wx");
@@ -183,7 +260,7 @@ export class WorkStorage {
     } finally {
       await rm(probe, { recursive: true, force: true });
     }
-    const mark = join(root, marker);
+    const mark = join(canonicalRoot, marker);
     if (!(await Bun.file(mark).exists())) {
       try {
         const fd = await open(mark, "wx");
@@ -200,10 +277,9 @@ export class WorkStorage {
     const volumeId = (await Bun.file(mark).json()).id;
     if (typeof volumeId !== "string")
       throw Error("Invalid working-folder marker");
-    const canonical = await realpath(root),
-      kind = await locationKind(canonical);
+    const kind = await locationKind(canonicalRoot);
     return {
-      root: canonical,
+      root: canonicalRoot,
       kind,
       volumeId,
       label:
@@ -212,8 +288,8 @@ export class WorkStorage {
           : kind === "network"
             ? "NAS workspace"
             : "Extra disk",
-      ...(await workspaceSpace(root)),
-      sameDisk: (await stat(root)).dev === (await stat(this.maps)).dev,
+      ...(await workspaceSpace(canonicalRoot)),
+      sameDisk: (await stat(canonicalRoot)).dev === (await stat(this.maps)).dev,
     };
   }
   async save(value: { policy?: unknown; path?: unknown; label?: unknown }) {
@@ -226,7 +302,7 @@ export class WorkStorage {
     if (value.policy !== "map-disk" && !location)
       throw Error("Test and select a working folder first");
     if (location && value.policy !== "map-disk")
-      await validateLocation(location);
+      await validateLocation(location, this.maps, this.allowedRoots);
     const settings: WorkSettings = {
       version: 1,
       policy: value.policy as WorkPolicy,
@@ -254,7 +330,7 @@ export class WorkStorage {
       return;
     const location = settings.location;
     if (!location) throw Error("No extra working disk configured");
-    await validateLocation(location);
+    await validateLocation(location, this.maps, this.allowedRoots);
     const external = join(location.root, `${id}.work`);
     return {
       version: 1,
@@ -275,7 +351,7 @@ export class WorkStorage {
     primaryFree: number,
     override: boolean,
   ) {
-    await checkWorkspace(w);
+    await checkWorkspace(w, BUILD_DISK_FLOOR, this.maps, this.allowedRoots);
     const estimate = workspaceAdmission(needed, w.mode);
     checkStorageEstimate(estimate.local, primaryFree, override);
     checkStorageEstimate(
@@ -289,7 +365,7 @@ export class WorkStorage {
     let location: any;
     if (settings.location) {
       try {
-        await validateLocation(settings.location);
+        await validateLocation(settings.location, this.maps, this.allowedRoots);
         location = {
           ...settings.location,
           ...(await workspaceSpace(settings.location.root)),
@@ -311,12 +387,14 @@ export class WorkStorage {
     }> = [];
     const add = async (path: string, label: string) => {
       try {
-        if (!candidates.some((c) => c.path === path))
+        const canonical = await realpath(path);
+        await assertAllowedWorkPath(canonical, this.maps, this.allowedRoots);
+        if (!candidates.some((c) => c.path === canonical))
           candidates.push({
-            path,
+            path: canonical,
             label,
-            kind: await locationKind(path),
-            ...(await workspaceSpace(path)),
+            kind: await locationKind(canonical),
+            ...(await workspaceSpace(canonical)),
           });
       } catch {}
     };

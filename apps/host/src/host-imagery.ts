@@ -7,6 +7,7 @@ import {
 } from "../../../packages/raster/src/image-plan";
 import { confirmStorage } from "./host-storage";
 import { storageSize } from "./host-budget";
+import { reportHostError } from "./host-toast";
 const el = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(`imagery-${id}`) as T;
 const input = (id: string) => el<HTMLInputElement>(id);
@@ -107,7 +108,8 @@ export async function startImagery() {
   try {
     const response = await fetch("/admin/preparations");
     if (!response.ok) throw new Error("Could not read installed map");
-    setBounds((await response.json()).source.bounds);
+    const data = await response.json();
+    setBounds(data.source?.bounds ?? [16.3, 48.16, 16.44, 48.26]);
   } catch {
     setBounds([16.3, 48.16, 16.44, 48.26]);
   }
@@ -121,6 +123,7 @@ export async function startImagery() {
       section.open = true;
     };
   if (location.hash === "#imagery") section.open = true;
+  if (section.open && !preview) void showPreview();
   input("provider").onchange = () => void showPreview();
   el("rect").onclick = () => {
     corner = undefined;
@@ -193,7 +196,10 @@ export async function startImagery() {
       el("message").textContent =
         "Image ready. Check its placement, attribution and licence before uploading.";
     } catch (e) {
-      if (current === sequence) el("message").textContent = String(e);
+      if (current === sequence) {
+        el("message").textContent = String(e);
+        reportHostError(e, "Image file");
+      }
     } finally {
       bitmap?.close();
       if (current === sequence) {
@@ -266,6 +272,7 @@ export async function startImagery() {
       location.hash = "builds";
     } catch (e) {
       el("message").textContent = String(e);
+      reportHostError(e, "Image upload");
     } finally {
       busy = false;
       controls.forEach((c) => (c.disabled = false));

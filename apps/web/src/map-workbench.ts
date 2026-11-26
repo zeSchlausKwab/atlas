@@ -1,5 +1,186 @@
+const SIDEBAR_WIDTH_KEY = "atlas-sidebar-width-v1";
+const SIDEBAR_OPEN_KEY = "atlas-sidebar-open-v1";
+const MIN_SIDEBAR_WIDTH = 280;
+const MAX_SIDEBAR_WIDTH = 640;
+const NARROW_BREAKPOINT = 1023;
+const INSPECTOR_OVERLAY_BREAKPOINT = 1279;
+
+export function clampSidebarWidth(width: number, viewportWidth: number): number {
+  const max = Math.max(
+    MIN_SIDEBAR_WIDTH,
+    Math.min(MAX_SIDEBAR_WIDTH, Math.floor(viewportWidth * 0.55)),
+  );
+  return Math.max(MIN_SIDEBAR_WIDTH, Math.min(max, Math.round(width)));
+}
+
+/** Manages collapsible/resizable left workbench sidebar and toggleable right inspector
+ * drawer across every breakpoint (390px, 768px, 1280px, 1700px). */
+export function setupWorkbenchLayout() {
+  const body = document.body;
+  const toggleSidebar = document.getElementById("toggle-sidebar");
+  const closeSidebar = document.getElementById("close-sidebar");
+  const reopenSidebar =
+    document.getElementById("map-open-sidebar") ??
+    document.getElementById("reopen-sidebar");
+  const toggleInspector = document.getElementById("toggle-inspector");
+  const closeInspector = document.getElementById("close-inspector");
+  const resizer = document.getElementById("sidebar-resizer");
+  const backdrop = document.getElementById("drawer-backdrop");
+  const openComposer = document.getElementById("open-composer");
+
+  const isNarrow = () => window.innerWidth <= NARROW_BREAKPOINT;
+  const isInspectorOverlay = () =>
+    window.innerWidth <= INSPECTOR_OVERLAY_BREAKPOINT;
+
+  let sidebarWidth = 390;
+  try {
+    const savedWidth = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+    if (Number.isFinite(savedWidth) && savedWidth >= MIN_SIDEBAR_WIDTH) {
+      sidebarWidth = clampSidebarWidth(savedWidth, window.innerWidth);
+    }
+  } catch {}
+
+  const applyWidth = (px: number, persist = false) => {
+    sidebarWidth = clampSidebarWidth(px, window.innerWidth);
+    document.documentElement.style.setProperty(
+      "--sidebar-width",
+      `${sidebarWidth}px`,
+    );
+    resizer?.setAttribute("aria-valuenow", String(sidebarWidth));
+    if (persist) {
+      try {
+        localStorage.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidth));
+      } catch {}
+    }
+  };
+
+  let sidebarOpen = !isNarrow();
+  if (!isNarrow()) {
+    try {
+      const saved = localStorage.getItem(SIDEBAR_OPEN_KEY);
+      if (saved === "0") sidebarOpen = false;
+      else if (saved === "1") sidebarOpen = true;
+    } catch {}
+  }
+  let inspectorOpen = false;
+
+  const sync = () => {
+    body.dataset.sidebar = sidebarOpen ? "open" : "closed";
+    body.dataset.inspector = inspectorOpen ? "open" : "closed";
+    toggleSidebar?.setAttribute("aria-expanded", String(sidebarOpen));
+    toggleInspector?.setAttribute("aria-expanded", String(inspectorOpen));
+    if (backdrop) {
+      backdrop.hidden = !(
+        (inspectorOpen && isInspectorOverlay()) ||
+        (sidebarOpen && isNarrow())
+      );
+    }
+    document.dispatchEvent(
+      new CustomEvent("atlas-layout-change", {
+        detail: { sidebarOpen, inspectorOpen },
+      }),
+    );
+  };
+
+  const setSidebar = (open: boolean, persist = true) => {
+    sidebarOpen = open;
+    if (open && isNarrow()) inspectorOpen = false;
+    if (persist && !isNarrow()) {
+      try {
+        localStorage.setItem(SIDEBAR_OPEN_KEY, open ? "1" : "0");
+      } catch {}
+    }
+    sync();
+  };
+
+  const setInspector = (open: boolean) => {
+    inspectorOpen = open;
+    if (open && isNarrow()) sidebarOpen = false;
+    sync();
+  };
+
+  toggleSidebar?.addEventListener("click", () => setSidebar(!sidebarOpen));
+  closeSidebar?.addEventListener("click", () => setSidebar(false));
+  reopenSidebar?.addEventListener("click", () => setSidebar(true));
+  openComposer?.addEventListener("click", () => {
+    if (!sidebarOpen) setSidebar(true);
+  });
+  toggleInspector?.addEventListener("click", () =>
+    setInspector(!inspectorOpen),
+  );
+  closeInspector?.addEventListener("click", () => setInspector(false));
+  backdrop?.addEventListener("click", () => {
+    if (inspectorOpen) setInspector(false);
+    if (sidebarOpen && isNarrow()) setSidebar(false, false);
+  });
+
+  window.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (inspectorOpen) {
+      setInspector(false);
+    } else if (sidebarOpen && isNarrow()) {
+      setSidebar(false, false);
+    }
+  });
+
+  if (resizer) {
+    let dragging = false;
+    let startX = 0;
+    let startWidth = sidebarWidth;
+    resizer.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || isNarrow()) return;
+      event.preventDefault();
+      dragging = true;
+      startX = event.clientX;
+      startWidth = sidebarWidth;
+      resizer.dataset.dragging = "true";
+      body.classList.add("resizing-sidebar");
+      resizer.setPointerCapture?.(event.pointerId);
+    });
+    resizer.addEventListener("pointermove", (event) => {
+      if (!dragging) return;
+      applyWidth(startWidth + (event.clientX - startX), false);
+    });
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      delete resizer.dataset.dragging;
+      body.classList.remove("resizing-sidebar");
+      applyWidth(sidebarWidth, true);
+    };
+    resizer.addEventListener("pointerup", endDrag);
+    resizer.addEventListener("pointercancel", endDrag);
+    resizer.addEventListener("keydown", (event) => {
+      if (isNarrow()) return;
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        applyWidth(sidebarWidth - 20, true);
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        applyWidth(sidebarWidth + 20, true);
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        applyWidth(MIN_SIDEBAR_WIDTH, true);
+      } else if (event.key === "End") {
+        event.preventDefault();
+        applyWidth(520, true);
+      }
+    });
+  }
+
+  window.addEventListener("resize", () => {
+    applyWidth(sidebarWidth, false);
+    sync();
+  });
+
+  applyWidth(sidebarWidth, false);
+  sync();
+  return { setSidebar, setInspector, applyWidth };
+}
+
 /** Keep the existing controllers; give related map choices one navigable home. */
 export function setupMapWorkbench() {
+  setupWorkbenchLayout();
   const panel = document.getElementById("panel-composer")!;
   const source = panel.querySelector<HTMLElement>(".client-composer")!;
   const data = document.getElementById("panel-data")!,
@@ -17,7 +198,7 @@ export function setupMapWorkbench() {
     <label class="view-picker" for="publisher-view">Published view<select id="publisher-view"><option value="">Your own composition</option></select></label>
     <div class="view-recipe-state"><span id="view-origin" role="status">Client defaults</span><button id="view-reset" disabled>Reset to publisher defaults</button></div>
     <p id="view-contract-note" class="quiet">Appearance changes the picture. Data choices control what this device reads.</p>
-    <nav class="map-sections" aria-label="Map settings"><button type="button" data-map-section="sources" aria-pressed="true">Sources</button><button type="button" data-map-section="layers" aria-pressed="false">Layers & data</button><button type="button" data-map-section="appearance" aria-pressed="false">Appearance</button></nav>`;
+    <nav class="map-sections" aria-label="Map settings"><button type="button" data-map-section="sources" aria-pressed="true">Sources</button><button type="button" data-map-section="layers" aria-pressed="false">Layers &amp; data</button><button type="button" data-map-section="appearance" aria-pressed="false">Appearance</button></nav>`;
   source.querySelector(".eyebrow")?.remove();
   source.querySelector("h2")?.remove();
   for (const p of [data, appearance]) {

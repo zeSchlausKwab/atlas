@@ -1,11 +1,20 @@
 import { MemberSource } from "../../packages/format/src/composition";
 import type { Preparations } from "./preparations";
 import { PackageSource } from "./package-source";
-import { servePackage } from "./ranges";
+import { servePackage, type ServePackageOptions } from "./ranges";
 import { AtlasReader } from "../../packages/format/src/reader";
 import type { AtlasEngine } from "../../packages/operations/src/index";
 import { OperationHost } from "../../packages/operations/src/host";
-import { createApiHandler } from "./api";
+import {
+  createApiHandler,
+  installChatSessionPool,
+  type ChatQuotaOptions,
+} from "./api";
+
+export interface LibraryHandleOptions extends ServePackageOptions {
+  remoteAddress?: string;
+}
+
 /** A small bounded pool. Range downloads stream independently of compute engines. */
 export class HostedLibrary {
   private files = new Map<string, Promise<PackageSource>>();
@@ -22,6 +31,7 @@ export class HostedLibrary {
   constructor(
     private preparations: Preparations,
     private createEngine: (reader: AtlasReader) => AtlasEngine,
+    private readonly chatQuotas?: ChatQuotaOptions,
   ) {
     preparations.beforeDelete = (id) => this.remove(id);
   }
@@ -57,7 +67,10 @@ export class HostedLibrary {
     }
     return f;
   }
-  async handle(request: Request): Promise<Response | undefined> {
+  async handle(
+    request: Request,
+    options: LibraryHandleOptions = {},
+  ): Promise<Response | undefined> {
     const path = new URL(request.url).pathname,
       match = path.match(
         /^\/maps\/([a-f0-9-]{36})(\.atlas|\/api\/(?:members\/(m[0-9]{1,3})\/)?[^/]+)$/,
@@ -78,7 +91,10 @@ export class HostedLibrary {
         return new Response("Map not found", { status: 404 });
       await source.assertUnchanged();
       if (match[2] === ".atlas")
-        return servePackage(request, source, source.etag);
+        return servePackage(request, source, source.etag, {
+          cors: options.cors,
+          allowOrigin: options.allowOrigin,
+        });
       const memberId = match[3],
         engineId = memberId ? `${id}:${memberId}` : id;
       let entry = this.engines.get(engineId);
@@ -133,6 +149,7 @@ export class HostedLibrary {
               };
             }
             const engine = this.createEngine(reader);
+            installChatSessionPool(engine, this.chatQuotas);
             return {
               engine,
               api: createApiHandler(engine, new OperationHost(engine)),
@@ -152,7 +169,7 @@ export class HostedLibrary {
           url.pathname = url.pathname.replace(`/members/${memberId}/`, "/");
           request = new Request(url, request);
         }
-        return await (await entry.value).api(request);
+        return await (await entry.value).api(request, options.remoteAddress);
       } finally {
         entry.busy--;
       }

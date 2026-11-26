@@ -81,7 +81,7 @@ export class SearchControls {
     el<HTMLInputElement>("reverse-coordinates").disabled = !this.reverse;
     this.reset();
     if (!this.operations.enabled.has("search"))
-      this.message("Search is disabled in Data settings.", "idle");
+      this.message("Search is disabled in Map → Layers & data.", "idle");
   }
   private update() {
     el<HTMLButtonElement>("location-submit").disabled =

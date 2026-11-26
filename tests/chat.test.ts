@@ -167,12 +167,16 @@ test("stopping during a tool prevents remaining calls and preserves provider his
       );
     },
   };
-  const agent = new AtlasAgentSession(tools, async (messages) => {
-    history.push(structuredClone(messages));
-    return ++round === 1
-      ? answer([call("query", {}), call("query", {}, "b")])
-      : answer([], "Resumed");
-  });
+  const agent = new AtlasAgentSession(
+    tools,
+    async (messages) => {
+      history.push(structuredClone(messages));
+      return ++round === 1
+        ? answer([call("query", {}), call("query", {}, "b")])
+        : answer([], "Resumed");
+    },
+    { maxToolConcurrency: 1 },
+  );
   const pending = agent.send("Start");
   await begun;
   agent.cancel();

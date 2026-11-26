@@ -12,9 +12,15 @@ import type {
 } from "../../routing/src/index";
 import type { MapStyle } from "./style";
 import { worldProjector, worldToScreen, type Camera } from "./camera";
-import type { MapLabels, LabelStats } from "./labels";
+import {
+  SpatialBoxGrid,
+  type Box,
+  type MapLabels,
+  type LabelStats,
+} from "./labels";
 import type { FeatureOverlay } from "./features";
 import type { TileView } from "./tile-presentation";
+
 export interface OverlayFrame {
   ctx: CanvasRenderingContext2D;
   camera: Camera;
@@ -53,6 +59,42 @@ export interface MapOverlay {
   draw(frame: OverlayFrame): void;
   dispose?(): void;
 }
+
+/** Shared place-label renderer guaranteeing identical font scaling, halo, and
+ * spatial-grid collision across both single-map and composition modes. */
+export function drawPlaceLabels(
+  ctx: CanvasRenderingContext2D,
+  camera: Camera,
+  style: MapStyle["labels"],
+  places: readonly Place[],
+  grid: SpatialBoxGrid,
+  accepts: (box: Box) => boolean = () => true,
+): number {
+  if (!places.length) return 0;
+  const { width, height } = camera;
+  const toScreen = worldProjector(camera);
+  const scale = style.scale;
+  ctx.font = `500 ${12 * scale}px "Avenir Next", sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "alphabetic";
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = style.halo;
+  ctx.fillStyle = style.color;
+  let placed = 0;
+  for (const place of places) {
+    const [x, y] = toScreen(project(...place.coordinates));
+    if (x < 24 || y < 24 || x > width - 24 || y > height - 24) continue;
+    const half = Math.max(44 * scale, ctx.measureText(place.name).width / 2 + 4 * scale);
+    const box: Box = [x - half, y - 13 * scale, x + half, y + 5 * scale];
+    if (!accepts(box) || grid.collides(box)) continue;
+    ctx.strokeText(place.name, x, y);
+    ctx.fillText(place.name, x, y);
+    grid.insert(box);
+    placed++;
+  }
+  return placed;
+}
+
 /** Stable ordered drawing with canvas isolation and explicit replacement/disposal. */
 export class OverlayRegistry {
   private layers: MapOverlay[] = [];
@@ -84,6 +126,7 @@ export class OverlayRegistry {
     this.layers = [];
   }
 }
+
 export function defaultOverlays() {
   const registry = new OverlayRegistry();
   registry.add({
@@ -92,6 +135,7 @@ export function defaultOverlays() {
     draw: (frame) => {
       const { ctx, camera, state } = frame;
       const { width, height } = camera;
+      const toScreen = worldProjector(camera);
       for (const c of state.routingCells) {
         const parts = c.key.split("/").slice(-3),
           z = Number(parts[0]),
@@ -103,7 +147,7 @@ export function defaultOverlays() {
           [(x + 1) / n, y / n],
           [(x + 1) / n, (y + 1) / n],
           [x / n, (y + 1) / n],
-        ].map((p) => worldToScreen(p as [number, number], camera));
+        ].map((p) => toScreen(p as [number, number]));
         if (
           corners.every((p) => p[0] < 0) ||
           corners.every((p) => p[0] > width) ||
@@ -214,6 +258,7 @@ export function defaultOverlays() {
     draw: (frame) => {
       const { ctx, camera, style, state, view } = frame;
       if (state.grid) {
+        const toScreen = worldProjector(camera);
         ctx.lineWidth = 1;
         ctx.font = "10px monospace";
         for (const b of view.blocks) {
@@ -223,7 +268,7 @@ export function defaultOverlays() {
             [(b.x! + 1) / n, b.y! / n],
             [(b.x! + 1) / n, (b.y! + 1) / n],
             [b.x! / n, (b.y! + 1) / n],
-          ].map((p) => worldToScreen(p as [number, number], camera));
+          ].map((p) => toScreen(p as [number, number]));
           ctx.strokeStyle = frame.resident(b.key) ? "#65897688" : "#c65b47";
           ctx.beginPath();
           corners.forEach(([x, y], i) =>
@@ -246,46 +291,17 @@ export function defaultOverlays() {
     order: 40,
     draw: (frame) => {
       const { ctx, camera, style } = frame;
-      const { width, height } = camera;
-      const toScreen = worldProjector(camera);
-      const screen = (lon: number, lat: number) => toScreen(project(lon, lat));
-      ctx.font = `500 ${12 * style.labels.scale}px "Avenir Next", sans-serif`;
-      ctx.textAlign = "center";
       frame.features.draw(ctx, camera);
-      const occupied: Array<[number, number]> = [];
-      for (const place of frame.places) {
-        const [x, y] = screen(...place.coordinates);
-        if (
-          x! < 25 ||
-          y! < 25 ||
-          x! > width - 25 ||
-          y! > height - 25 ||
-          occupied.some(
-            ([a, b]) =>
-              Math.abs(a - x!) < 85 * style.labels.scale &&
-              Math.abs(b - y!) < 23 * style.labels.scale,
-          )
-        )
-          continue;
-        occupied.push([x!, y!]);
-        ctx.strokeStyle = style.labels.halo;
-        ctx.lineWidth = 3;
-        ctx.strokeText(place.name, x!, y!);
-        ctx.fillStyle = style.labels.color;
-        ctx.fillText(place.name, x!, y!);
-      }
-      frame.labelStats = frame.labels.draw(
+      const grid = new SpatialBoxGrid();
+      const placesDrawn = drawPlaceLabels(
         ctx,
         camera,
         style.labels,
-        occupied.map(([x, y]) => [
-          x - 44 * style.labels.scale,
-          y - 12 * style.labels.scale,
-          x + 44 * style.labels.scale,
-          y + 5 * style.labels.scale,
-        ]),
+        frame.places,
+        grid,
       );
-      frame.labelStats.places = occupied.length;
+      frame.labelStats = frame.labels.draw(ctx, camera, style.labels, grid);
+      frame.labelStats.places = placesDrawn;
       frame.labelStats.loading += frame.placesLoading ? 1 : 0;
       frame.labelStats.missing += frame.placesMissing ? 1 : 0;
     },
@@ -454,7 +470,7 @@ export function defaultOverlays() {
       ctx.lineTo(24 + pixels, height - 34);
       ctx.lineTo(24 + pixels, height - 39);
       ctx.stroke();
-      ctx.font = "10px monospace";
+      ctx.font = "11px monospace";
       ctx.textAlign = "left";
       ctx.fillStyle = style.labels.color;
       ctx.fillText(
@@ -480,6 +496,7 @@ export function defaultOverlays() {
       const detail = cacheDetail?.() ?? view;
       const cells = cacheCoverage(detail, cached);
       if (cells.length) inspectedZoom?.(detail.zoom);
+      const toScreen = worldProjector(camera);
       for (const c of cells) {
         const n = 2 ** c.z;
         const corners = [
@@ -487,7 +504,7 @@ export function defaultOverlays() {
           [(c.x + 1) / n, c.y / n],
           [(c.x + 1) / n, (c.y + 1) / n],
           [c.x / n, (c.y + 1) / n],
-        ].map((p) => worldToScreen(p as [number, number], camera));
+        ].map((p) => toScreen(p as [number, number]));
         ctx.beginPath();
         corners.forEach(([x, y], i) =>
           i ? ctx.lineTo(x, y) : ctx.moveTo(x, y),

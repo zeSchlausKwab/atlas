@@ -34,20 +34,24 @@ import {
   usesPartitionedCachedBuild,
   type VerifiedBuildSource,
 } from "../../packages/provisioning/src/cached-build";
-import { rm, rename } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { PackageSource } from "./package-source";
 import { AtlasReader } from "../../packages/format/src/reader";
 import { preparePackage } from "../../packages/provisioning/src/prepare";
 import { importPbf } from "../../packages/provisioning/src/import-pbf";
+import { ProgressRate } from "../../packages/provisioning/src/compiler-progress";
 import type { PbfPlan } from "../../packages/provisioning/src/global-source";
 import type {
   PackageSelection,
   PreparationProgress,
 } from "../../packages/provisioning/src/selection";
+
 const abort = new AbortController();
 let started = false;
 process.on("disconnect", () => abort.abort());
+process.on("SIGTERM", () => abort.abort());
+
 process.on(
   "message",
   async (data: {
@@ -91,17 +95,64 @@ process.on(
       result: PackageSource | undefined,
       final: Record<string, unknown>;
     let last = 0,
-      phase = "";
-    const report = (p: PreparationProgress) => {
+      lastPhase = "",
+      lastStage = "";
+    let stageStartMs = performance.now();
+    // Shorter warmup (1s) for fast stages (downloads, imagery, archive import, amendments)
+    // while keeping native compiler ETA untouched when already provided.
+    const rate = new ProgressRate(1);
+    const enrich = (p: PreparationProgress): PreparationProgress => {
+      const stageKey = `${p.phase}:${p.stage ?? ""}`;
+      if (p.phase !== lastPhase || (p.stage ?? "") !== lastStage) {
+        stageStartMs = performance.now();
+      }
+      const elapsedSeconds =
+        p.elapsedSeconds ?? (performance.now() - stageStartMs) / 1000;
+      const stagePercent =
+        p.stagePercent ??
+        (p.total > 0
+          ? Math.min(100, Math.max(0, (100 * p.completed) / p.total))
+          : undefined);
+      let etaSeconds = p.etaSeconds;
+      if (etaSeconds === undefined && p.total > 0 && p.completed > 0) {
+        if (p.completed >= p.total) {
+          etaSeconds = 0;
+        } else {
+          const estimated = rate.estimate(stageKey, p.completed, p.total);
+          if (estimated !== undefined) {
+            etaSeconds = estimated;
+          } else if (elapsedSeconds >= 1) {
+            etaSeconds = Math.max(
+              0,
+              (elapsedSeconds / p.completed) * (p.total - p.completed),
+            );
+          }
+        }
+      }
+      return {
+        ...p,
+        stage: p.stage ?? p.phase,
+        stagePercent,
+        elapsedSeconds,
+        ...(etaSeconds !== undefined && Number.isFinite(etaSeconds)
+          ? { etaSeconds }
+          : {}),
+      };
+    };
+    const report = (raw: PreparationProgress) => {
+      const p = enrich(raw);
+      const stageChanged =
+        p.phase !== lastPhase || (p.stage ?? "") !== lastStage;
       if (
         performance.now() - last > 150 ||
-        p.phase !== phase ||
+        stageChanged ||
         (p.total > 0 && p.completed === p.total)
       ) {
         if (process.connected)
           process.send?.({ type: "progress", progress: p });
         last = performance.now();
-        phase = p.phase;
+        lastPhase = p.phase;
+        lastStage = p.stage ?? "";
       }
     };
     let diskError: Error | undefined,
@@ -110,7 +161,8 @@ process.on(
       if (checkingDisk || abort.signal.aborted) return;
       checkingDisk = true;
       try {
-        if (data.workspace) await checkWorkspace(data.workspace);
+        if (data.workspace)
+          await checkWorkspace(data.workspace, undefined, dirname(output));
         const storage = await readStorage(dirname(output));
         if (storage.availableBytes < DISK_RESERVE)
           throw new Error(
@@ -126,7 +178,7 @@ process.on(
     const diskTimer = setInterval(() => void checkDisk(), 1000);
     try {
       if (data.workspace) {
-        await initializeWorkspace(data.workspace);
+        await initializeWorkspace(data.workspace, dirname(output));
         process.env.TMPDIR = work;
         process.env.SQLITE_TMPDIR = work;
       }
@@ -147,6 +199,7 @@ process.on(
           for (const [i, path] of data.compositionExport.paths.entries()) {
             report({
               phase: "verifying",
+              stage: "opening-members",
               message: `Opening member ${i + 1} of ${data.compositionExport.paths.length}`,
               completed: i,
               total: data.compositionExport.paths.length,
@@ -196,6 +249,16 @@ process.on(
           return r;
         };
         try {
+          report({
+            phase: "planning",
+            stage: "amend-plan",
+            message: "Reading target and imagery sources…",
+            completed: 0,
+            total: Object.keys(a.sources).length + 1,
+            unit: "stages",
+            readBytes: 0,
+            writtenBytes: 0,
+          });
           const target = await read(a.target),
             sources = new Map<string, AtlasReader>();
           for (const [id, path] of Object.entries(a.sources))
@@ -235,6 +298,7 @@ process.on(
                 (completed, cached) =>
                   report({
                     phase: "downloading",
+                    stage: "download-pbf",
                     message: `${cached ? "Reusing" : "Downloading"} pinned ${change.download!.region.name} PBF`,
                     completed,
                     total: change.download!.bytes,
@@ -389,8 +453,6 @@ process.on(
             data.workspace?.artifacts,
           ))
         ) {
-          // The partitioned compiler already applies the exact capability/polygon selection.
-          // Move the completed archive; avoid rewriting Europe through the regional excerpt path.
           abort.signal.throwIfAborted();
           await publishPrepared(
             source,
@@ -399,6 +461,7 @@ process.on(
             (completed, total) =>
               report({
                 phase: "verifying",
+                stage: "publish-prepared",
                 message:
                   "Copying and verifying the finished map on the map disk",
                 completed,
@@ -425,17 +488,39 @@ process.on(
           );
           report({
             phase: "verifying",
-            message: "Verifying the saved package…",
+            stage: "finalizing",
+            message: "Verifying the finalized v3 package footer…",
             completed: 0,
-            total: 0,
+            total: 1,
+            unit: "stages",
             readBytes: reader.bytesRead,
             writtenBytes: prepared.size,
           });
         }
       }
+      report({
+        phase: "verifying",
+        stage: "verify-archive",
+        message: "Verifying finished archive header and manifest…",
+        completed: 0,
+        total: 1,
+        unit: "stages",
+        readBytes: 0,
+        writtenBytes: Bun.file(output).size,
+      });
       result = await PackageSource.open(output);
       const verified = await new AtlasReader(result).open();
       abort.signal.throwIfAborted();
+      report({
+        phase: "verifying",
+        stage: "verify-archive",
+        message: "Archive verified",
+        completed: 1,
+        total: 1,
+        unit: "stages",
+        readBytes: 0,
+        writtenBytes: result.size,
+      });
       final = {
         type: "ready",
         size: result.size,
@@ -466,7 +551,7 @@ process.on(
       ) {
         if (data.workspace) {
           try {
-            await removeWorkspace(data.workspace);
+            await removeWorkspace(data.workspace, dirname(output));
             await rm(work, { recursive: true, force: true });
           } catch (e) {
             console.error(

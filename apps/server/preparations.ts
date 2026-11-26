@@ -55,7 +55,14 @@ import {
   planCachedBuild,
   type VerifiedBuildSource,
 } from "../../packages/provisioning/src/cached-build";
-import { adminAccess, ADMIN_DENIED, type AdminAccess } from "./admin-access";
+import {
+  adminAccess,
+  ADMIN_DENIED,
+  isSameOriginMutation,
+  unauthorizedResponse,
+  type AdminAccess,
+} from "./admin-access";
+import type { AdminEventBus } from "./admin-events";
 import { readStorage } from "./storage";
 import { mkdir, readdir, rename, rm, link, stat } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -74,6 +81,7 @@ import {
 } from "../../packages/provisioning/src/global-source";
 import { validateImportSize } from "../../packages/provisioning/src/import-pbf";
 import { PbfSources } from "./pbf-sources";
+
 export interface HostedAmendment extends RoutingAmendment {
   targetId: string;
   sourceId: string;
@@ -90,6 +98,7 @@ export interface PreparationJob {
     | "failed"
     | "ready"
     | "deleting";
+  lane?: PreparationLane;
   selection: PackageSelection;
   resumeCheckpoint?: boolean;
   checkpointParking?: ParkingState;
@@ -118,34 +127,191 @@ export interface CompositionExport {
   inputs: Array<{ id: string; snapshot: string }>;
   maxBytes?: number;
 }
+
+export type PreparationLane = "fast" | "heavy";
+
+export interface PreparationsOptions {
+  /** Debounce interval for coalescing frequent progress persistence ticks (ms). Defaults to 1000. */
+  persistDebounceMs?: number;
+  /** Concurrency limit for fast jobs (image/archive imports, excerpts, amendments). Defaults to 2. */
+  fastConcurrency?: number;
+  /** Concurrency limit for heavy jobs (cached PBF / Geofabrik builds). Defaults to 1. */
+  heavyConcurrency?: number;
+  /** Grace period after IPC cancel before sending SIGTERM (ms). Defaults to 2000. */
+  cancelGraceMs?: number;
+  /** Fallback timeout after SIGTERM before sending SIGKILL (ms). Defaults to 5000. */
+  cancelKillTimeoutMs?: number;
+  /** Max stderr bytes retained per worker in the bounded ring buffer. Defaults to 64 KiB. */
+  stderrRingBytes?: number;
+  /** Optional custom worker script path (primarily for unit tests). */
+  workerPath?: string;
+  /** Optional SSE event bus notified on job state and progress transitions. */
+  events?: AdminEventBus;
+}
+
+/** Fixed-capacity ring buffer capturing the trailing bytes of child stderr without unbounded RAM growth. */
+export class BoundedRingBuffer {
+  private buf: Uint8Array;
+  private writePos = 0;
+  private filled = 0;
+  private totalWritten = 0;
+  constructor(readonly capacity: number = 64 * 1024) {
+    this.buf = new Uint8Array(Math.max(256, capacity));
+  }
+  push(chunk: Uint8Array) {
+    if (!chunk.length) return;
+    this.totalWritten += chunk.length;
+    if (chunk.length >= this.buf.length) {
+      this.buf.set(chunk.subarray(chunk.length - this.buf.length), 0);
+      this.writePos = 0;
+      this.filled = this.buf.length;
+      return;
+    }
+    const first = Math.min(chunk.length, this.buf.length - this.writePos);
+    this.buf.set(chunk.subarray(0, first), this.writePos);
+    const rest = chunk.length - first;
+    if (rest > 0) this.buf.set(chunk.subarray(first), 0);
+    this.writePos = (this.writePos + chunk.length) % this.buf.length;
+    this.filled = Math.min(this.buf.length, this.filled + chunk.length);
+  }
+  bytes(): Uint8Array {
+    if (this.filled < this.buf.length) {
+      return this.buf.slice(0, this.filled);
+    }
+    const out = new Uint8Array(this.buf.length);
+    const tailLen = this.buf.length - this.writePos;
+    out.set(this.buf.subarray(this.writePos), 0);
+    out.set(this.buf.subarray(0, this.writePos), tailLen);
+    return out;
+  }
+  text(maxChars = 2000): string {
+    const decoded = new TextDecoder().decode(this.bytes());
+    return decoded.length > maxChars ? decoded.slice(-maxChars) : decoded;
+  }
+  get size(): number {
+    return this.filled;
+  }
+  get totalBytes(): number {
+    return this.totalWritten;
+  }
+}
+
+async function drainToRing(
+  stream: ReadableStream<Uint8Array> | number | null | undefined,
+  ring: BoundedRingBuffer,
+): Promise<void> {
+  if (!stream || typeof stream === "number") return;
+  const reader = stream.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) ring.push(value);
+    }
+  } catch {
+    // Ignore pipe closure errors on SIGTERM/SIGKILL.
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export function laneForJob(
+  job: Pick<
+    PreparationJob,
+    "cachedSource" | "sourcePlan" | "capabilityChange"
+  >,
+): PreparationLane {
+  if (
+    job.cachedSource ||
+    job.sourcePlan ||
+    (job.capabilityChange && job.capabilityChange.sourceKind !== "atlas")
+  )
+    return "heavy";
+  return "fast";
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+interface ActiveWorker {
+  id: string;
+  lane: PreparationLane;
+  worker: Bun.Subprocess<"ignore", "ignore", "pipe">;
+  sourceAtlasId?: string;
+  targetId?: string;
+  termTimer?: ReturnType<typeof setTimeout>;
+  killTimer?: ReturnType<typeof setTimeout>;
+  settling?: Promise<void>;
+}
+
 export class Preparations {
   readonly workStorage: WorkStorage;
   readonly sources = new PbfSources();
   readonly jobs = new Map<string, PreparationJob>();
   beforeDelete?: (id: string) => Promise<void>;
-  private worker?: Bun.Subprocess<"ignore", "ignore", "pipe">;
-  private active?: string;
-  private activeSource?: string;
+  onChange?: (reason: string, immediate?: boolean, jobId?: string) => void;
+  private activeWorkers = new Map<string, ActiveWorker>();
+  private settlingPromises = new Set<Promise<void>>();
   private writes = Promise.resolve();
-  private settling?: Promise<void>;
+  private persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private lastPersistedMeta = new Map<
+    string,
+    { state: string; phase: string; stage?: string }
+  >();
   private dispatching?: Promise<void>;
   private closing = false;
   private retryTimer?: ReturnType<typeof setTimeout>;
+  private readonly persistDebounceMs: number;
+  private readonly fastConcurrency: number;
+  private readonly heavyConcurrency: number;
+  private readonly cancelGraceMs: number;
+  private readonly cancelKillTimeoutMs: number;
+  private readonly stderrRingBytes: number;
+  private readonly workerPath: string;
   private constructor(
     readonly directory: string,
-    readonly sourcePath: string,
-    readonly source: Manifest,
+    readonly sourcePath: string | undefined,
+    readonly source: Manifest | undefined,
     private readonly access: AdminAccess,
+    options: PreparationsOptions = {},
   ) {
     this.workStorage = new WorkStorage(directory);
+    this.persistDebounceMs = options.persistDebounceMs ?? 1000;
+    this.fastConcurrency =
+      options.fastConcurrency ??
+      parsePositiveInt(process.env.ATLAS_PREP_FAST_CONCURRENCY, 2);
+    this.heavyConcurrency =
+      options.heavyConcurrency ??
+      parsePositiveInt(process.env.ATLAS_PREP_HEAVY_CONCURRENCY, 1);
+    this.cancelGraceMs = options.cancelGraceMs ?? 2000;
+    this.cancelKillTimeoutMs = options.cancelKillTimeoutMs ?? 5000;
+    this.stderrRingBytes = options.stderrRingBytes ?? 64 * 1024;
+    this.workerPath =
+      options.workerPath ??
+      new URL("./preparation-worker.ts", import.meta.url).pathname;
+    if (options.events) {
+      const bus = options.events;
+      this.onChange = (reason, immediate, id) =>
+        bus.emit("preparations", { reason, immediate, id });
+    }
   }
   static async open(
     directory: string,
-    sourcePath: string,
-    source: Manifest,
+    sourcePath?: string,
+    source?: Manifest,
     access: AdminAccess = adminAccess(),
+    options: PreparationsOptions = {},
   ) {
-    const manager = new Preparations(directory, sourcePath, source, access);
+    const manager = new Preparations(
+      directory,
+      sourcePath,
+      source,
+      access,
+      options,
+    );
     await mkdir(directory, { recursive: true });
     for (const name of await readdir(directory)) {
       if (!/^[a-f0-9-]{36}\.json$/.test(name)) continue;
@@ -196,11 +362,28 @@ export class Preparations {
     setTimeout(() => void manager.startQueue(), 0);
     return manager;
   }
+  get activeJobIds(): string[] {
+    return [...this.activeWorkers.keys()];
+  }
   path(id: string) {
     if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error("Invalid map ID");
     return resolve(this.directory, `${id}.atlas`);
   }
+  private clearPersistTimer(id: string) {
+    const timer = this.persistTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      this.persistTimers.delete(id);
+    }
+  }
+  /** Immediate durable write; cancels any pending debounced progress flush for this job. */
   private persist(job: PreparationJob) {
+    this.clearPersistTimer(job.id);
+    this.lastPersistedMeta.set(job.id, {
+      state: job.state,
+      phase: job.progress.phase,
+      stage: job.progress.stage,
+    });
     const body = JSON.stringify(job),
       path = resolve(this.directory, `${job.id}.json`);
     const work = this.writes.then(async () => {
@@ -210,9 +393,61 @@ export class Preparations {
     this.writes = work.catch(console.error);
     return work;
   }
+  /** Coalesce high-frequency progress ticks; flush immediately on state/phase/stage changes. */
+  private persistProgress(job: PreparationJob) {
+    const prev = this.lastPersistedMeta.get(job.id);
+    const transition =
+      !prev ||
+      prev.state !== job.state ||
+      prev.phase !== job.progress.phase ||
+      prev.stage !== job.progress.stage;
+    if (transition || this.persistDebounceMs <= 0) {
+      this.onChange?.("progress-stage", true, job.id);
+      void this.persist(job);
+      return;
+    }
+    this.onChange?.("progress", false, job.id);
+    if (this.persistTimers.has(job.id)) return;
+    const timer = setTimeout(() => {
+      this.persistTimers.delete(job.id);
+      const current = this.jobs.get(job.id);
+      if (current && current.state !== "deleting") void this.persist(current);
+    }, this.persistDebounceMs);
+    timer.unref?.();
+    this.persistTimers.set(job.id, timer);
+  }
+  private laneCount(lane: PreparationLane): number {
+    let count = 0;
+    for (const active of this.activeWorkers.values()) {
+      if (active.lane === lane) count++;
+    }
+    return count;
+  }
+  private laneCapacity(lane: PreparationLane): number {
+    return lane === "heavy" ? this.heavyConcurrency : this.fastConcurrency;
+  }
+  private canStartInLane(job: PreparationJob): boolean {
+    const lane = laneForJob(job);
+    if (this.laneCount(lane) >= this.laneCapacity(lane)) return false;
+    const targetId =
+      job.rasterAmendment?.targetId ??
+      job.capabilityChange?.targetId ??
+      job.amendment?.targetId;
+    if (targetId) {
+      for (const active of this.activeWorkers.values()) {
+        if (active.targetId === targetId) return false;
+      }
+    }
+    return true;
+  }
   private async cleanup(id: string, keepWork = false) {
     const workspace = this.jobs.get(id)?.workspace;
-    if (!keepWork && workspace) await removeWorkspace(workspace);
+    if (!keepWork && workspace)
+      await removeWorkspace(
+        workspace,
+        this.workStorage.maps,
+        this.workStorage.allowedRoots,
+      );
     if (!keepWork)
       await rm(resolve(this.directory, `${id}.work`), {
         recursive: true,
@@ -260,14 +495,15 @@ export class Preparations {
     }
   }
   async startQueue() {
-    if (this.closing || this.active) return;
+    if (this.closing) return;
     if (this.dispatching) return this.dispatching;
     this.dispatching = (async () => {
       for (const job of [...this.jobs.values()].sort((a, b) =>
         a.createdAt.localeCompare(b.createdAt),
       )) {
-        if (this.closing || this.active) break;
+        if (this.closing) break;
         if (job.state !== "queued") continue;
+        if (!this.canStartInLane(job)) continue;
         if (
           job.recovery?.nextAttemptAt &&
           Date.parse(job.recovery.nextAttemptAt) > Date.now()
@@ -284,6 +520,7 @@ export class Preparations {
           job.state = "failed";
           job.error = String(error);
           await this.persist(job);
+          this.onChange?.("failed", true, job.id);
         }
       }
     })().finally(() => {
@@ -400,7 +637,7 @@ export class Preparations {
         change.sourceSnapshot = source.sha256;
       } else {
         const candidates = [
-          { id: "demo", manifest: this.source },
+          ...(this.source ? [{ id: "demo", manifest: this.source }] : []),
           ...[...this.jobs.values()]
             .filter((j) => j.state === "ready" && j.manifest)
             .map((j) => ({ id: j.id, manifest: j.manifest! })),
@@ -516,10 +753,15 @@ export class Preparations {
     job.served = served;
     await this.persist(job);
     if (!served) await this.beforeDelete?.(id);
+    this.onChange?.("serve", true, id);
     return job;
   }
   private amendmentInput(id: string) {
-    if (id === "demo") return { path: this.sourcePath, manifest: this.source };
+    if (id === "demo") {
+      if (!this.source || !this.sourcePath)
+        throw new Error("No base map loaded on this server.");
+      return { path: this.sourcePath, manifest: this.source };
+    }
     const job = this.jobs.get(id);
     if (!job?.manifest || job.state !== "ready")
       throw new Error("Amendment inputs must be ready Atlas maps.");
@@ -656,6 +898,7 @@ export class Preparations {
         name: archive.filename.replace(/\.(atlas|mbtiles)$/i, ""),
         createdAt: new Date().toISOString(),
         state: "queued",
+        lane: "fast",
         archiveImport: metadata,
         allowStorageRisk,
         selection: {
@@ -692,6 +935,7 @@ export class Preparations {
       };
       await this.persist(job);
       this.jobs.set(id, job);
+      this.onChange?.("queued", true, id);
       void this.startQueue().catch(console.error);
       return job;
     } catch (error) {
@@ -719,6 +963,7 @@ export class Preparations {
       name: plan.layer.name,
       createdAt: new Date().toISOString(),
       state: "queued",
+      lane: "fast",
       imageImport: plan,
       allowStorageRisk,
       selection: {
@@ -762,6 +1007,7 @@ export class Preparations {
       throw e;
     }
     this.jobs.set(id, job);
+    this.onChange?.("queued", true, id);
     void this.startQueue().catch(console.error);
     return job;
   }
@@ -1049,7 +1295,14 @@ export class Preparations {
         snapshot: (value as PackageSelection).snapshot,
       });
       if (start) throw new Error("Waiting for the parent dataset to finish.");
-    } else validateSelection(value, atlas?.manifest ?? this.source);
+    } else {
+      const baseManifest = atlas?.manifest ?? this.source;
+      if (!baseManifest || !inputPath)
+        throw new Error(
+          "No base Atlas map is loaded. Choose a cached PBF, Geofabrik region, uploaded archive, or ready library map.",
+        );
+      validateSelection(value, baseManifest);
+    }
     const selection =
       imageImport || archiveImport
         ? previous!.selection
@@ -1066,6 +1319,8 @@ export class Preparations {
             ),
           ).size
         : 0;
+    const atlasFileSize = inputPath ? Bun.file(inputPath).size : 0;
+    const atlasManifest = atlas?.manifest ?? this.source;
     const needed = naturalEarth
       ? DISK_RESERVE + WORLD_WORKSPACE_ALLOWANCE
       : compositionInputs
@@ -1106,14 +1361,19 @@ export class Preparations {
                             }
                           : {
                               kind: "atlas",
-                              bytes: Bun.file(inputPath).size,
-                              bounds: (atlas?.manifest ?? this.source).bounds,
+                              bytes: atlasFileSize,
+                              bounds: atlasManifest!.bounds,
                             },
                       sourceBytes: plan?.bytes,
-                      atlasBytes: Bun.file(inputPath).size,
+                      atlasBytes: atlasFileSize,
                     });
     const disk = await readStorage(this.directory);
     const jobId = previous?.id ?? crypto.randomUUID();
+    const lane = laneForJob({
+      cachedSource: cached,
+      sourcePlan: plan,
+      capabilityChange: capabilityPlan?.change,
+    });
     // Existing jobs keep their exact paths. New cached-PBF builds can use the configured disk.
     const workspace =
       previous?.workspace ??
@@ -1135,6 +1395,7 @@ export class Preparations {
         name: selection.name.trim(),
         createdAt: previous?.createdAt ?? new Date().toISOString(),
         state: "queued",
+        lane,
         selection: structuredClone(selection),
         sourcePlan: plan,
         cachedSource: cached,
@@ -1154,7 +1415,9 @@ export class Preparations {
           message:
             atlas && atlas.state !== "ready"
               ? `Queued; waiting for ${atlas.name}`
-              : "Queued; starts when the compiler is available",
+              : lane === "fast"
+                ? "Queued in fast lane; starts shortly"
+                : "Queued; starts when the compiler is available",
           completed: 0,
           total: 0,
           readBytes: 0,
@@ -1163,20 +1426,22 @@ export class Preparations {
       };
       this.jobs.set(job.id, job);
       await this.persist(job);
+      this.onChange?.("queued", true, job.id);
       void this.startQueue().catch(console.error);
       return job;
     }
-    if (this.active)
+    if (this.laneCount(lane) >= this.laneCapacity(lane))
       throw new Error(
-        "Another preparation is running. Wait for it or cancel it first.",
+        `Preparation ${lane} lane is at capacity. Job remains queued.`,
       );
     const id = jobId;
-    this.active = id;
-    this.activeSource = atlas?.id;
+    const targetId =
+      rasterAmendment?.targetId ??
+      capabilityPlan?.change.targetId ??
+      amendment?.targetId;
+    let activeEntry: ActiveWorker | undefined;
     try {
       if (previous && previous.state !== "queued") {
-        this.active = undefined;
-        this.activeSource = undefined;
         return previous;
       }
       const job: PreparationJob = Object.assign(previous ?? {}, {
@@ -1185,6 +1450,7 @@ export class Preparations {
         name: selection.name.trim(),
         createdAt: previous?.createdAt ?? new Date().toISOString(),
         state: "running",
+        lane,
         allowStorageRisk,
         selection: structuredClone(selection),
         sourcePlan: plan,
@@ -1218,8 +1484,31 @@ export class Preparations {
       job.error = undefined;
       this.jobs.set(id, job);
       await this.persist(job);
-      let worker: Bun.Subprocess<"ignore", "ignore", "pipe">;
+      // Guard against a cancel() or shutdown arriving during the persist() await before worker spawn.
+      if (job.state === "cancelling" || this.closing) {
+        job.state = "cancelled";
+        job.error = "Preparation cancelled.";
+        await this.cleanup(
+          id,
+          !!job.cachedSource ||
+            !!job.capabilityChange ||
+            !!job.imageImport ||
+            !!job.archiveImport,
+        );
+        await this.persist(job);
+        this.onChange?.("cancelled", true, id);
+        void this.startQueue().catch(console.error);
+        return job;
+      }
+      this.onChange?.("running", true, id);
+
+      const stderrRing = new BoundedRingBuffer(this.stderrRingBytes);
+      let worker!: Bun.Subprocess<"ignore", "ignore", "pipe">;
       let finished = false;
+      const clearCancelTimers = () => {
+        if (activeEntry?.termTimer) clearTimeout(activeEntry.termTimer);
+        if (activeEntry?.killTimer) clearTimeout(activeEntry.killTimer);
+      };
       const finish = (data: {
         type: string;
         error?: string;
@@ -1228,7 +1517,8 @@ export class Preparations {
       }) => {
         if (finished) return;
         finished = true;
-        this.settling = (async () => {
+        clearCancelTimers();
+        const settling = (async () => {
           const cancelled =
             job.state === "cancelling" || data.type === "cancelled";
           const finalState = cancelled
@@ -1285,6 +1575,7 @@ export class Preparations {
           if (finalState === "failed")
             recoverBuild(job, job.error ?? "Unknown preparation failure");
           await this.persist(job);
+          this.onChange?.(finalState, true, id);
         })()
           .catch((error) => {
             job.state = "failed";
@@ -1292,45 +1583,55 @@ export class Preparations {
             console.error(error);
           })
           .finally(() => {
-            this.active = undefined;
-            this.activeSource = undefined;
-            this.worker = undefined;
-            worker.kill();
+            this.activeWorkers.delete(id);
+            this.settlingPromises.delete(settling);
+            try {
+              worker.kill();
+            } catch {}
             void this.startQueue().catch(console.error);
           });
+        if (activeEntry) activeEntry.settling = settling;
+        this.settlingPromises.add(settling);
       };
-      worker = this.worker = Bun.spawn(
-        [
-          process.execPath,
-          new URL("./preparation-worker.ts", import.meta.url).pathname,
-        ],
-        {
-          stdin: "ignore",
-          stdout: "ignore",
-          stderr: "pipe",
-          ipc(data: any) {
-            if (data.type === "progress") {
-              if (job.state !== "cancelling") {
-                job.progress = data.progress;
-                void manager.persist(job);
-              }
-            } else finish(data);
-          },
-        },
-      );
+
       const manager = this;
-      const stderr = new Response(worker.stderr).text();
+      worker = Bun.spawn([process.execPath, this.workerPath], {
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "pipe",
+        ipc(data: any) {
+          if (data.type === "progress") {
+            if (job.state !== "cancelling") {
+              job.progress = data.progress;
+              manager.persistProgress(job);
+            }
+          } else finish(data);
+        },
+      });
+      activeEntry = {
+        id,
+        lane,
+        worker,
+        sourceAtlasId: atlas?.id,
+        targetId,
+      };
+      this.activeWorkers.set(id, activeEntry);
+
+      const stderrDone = drainToRing(worker.stderr, stderrRing);
       void worker.exited.then(async (code) => {
-        if (!finished)
+        clearCancelTimers();
+        await stderrDone;
+        if (!finished) {
           finish({
-            type: "failed",
-            error: `Preparation process exited (${code}): ${(await stderr).slice(-2000)}`,
+            type: job.state === "cancelling" ? "cancelled" : "failed",
+            error: `Preparation process exited (${code}): ${stderrRing.text(2000)}`,
           });
+        }
       });
       worker.send({
         type: "start",
         workspace: job.workspace,
-        source: inputPath,
+        source: inputPath ?? "",
         output: this.path(id),
         selection: job.selection,
         naturalEarth,
@@ -1370,16 +1671,21 @@ export class Preparations {
       });
       return job;
     } catch (e) {
-      this.worker?.kill();
-      this.worker = undefined;
+      if (activeEntry) {
+        if (activeEntry.termTimer) clearTimeout(activeEntry.termTimer);
+        if (activeEntry.killTimer) clearTimeout(activeEntry.killTimer);
+        try {
+          activeEntry.worker.kill();
+        } catch {}
+        this.activeWorkers.delete(id);
+      }
       const job = this.jobs.get(id);
       if (job) {
         job.state = "failed";
         job.error = String(e);
         await this.persist(job).catch(console.error);
+        this.onChange?.("failed", true, id);
       }
-      this.active = undefined;
-      this.activeSource = undefined;
       throw e;
     }
   }
@@ -1391,6 +1697,7 @@ export class Preparations {
       if (job.recovery) delete job.recovery.nextAttemptAt;
       job.progress.message = "Removed from queue; preparation has not started.";
       await this.persist(job);
+      this.onChange?.("cancelled", true, id);
       return job;
     }
     if (job.state !== "running") return job;
@@ -1399,8 +1706,38 @@ export class Preparations {
       job.cachedSource || job.imageImport
         ? "Stopping; completed stages will be kept for resume…"
         : "Cancelling and removing partial files…";
-    this.worker?.send({ type: "cancel" });
+    const active = this.activeWorkers.get(id);
+    if (active) {
+      try {
+        active.worker.send({ type: "cancel" });
+      } catch {
+        // IPC already closed; proceed directly to signal escalation.
+      }
+      const escalateKill = () => {
+        if (active.killTimer) return;
+        active.killTimer = setTimeout(() => {
+          if (this.activeWorkers.get(id) === active) {
+            try {
+              active.worker.kill("SIGKILL");
+            } catch {}
+          }
+        }, this.cancelKillTimeoutMs);
+        active.killTimer.unref?.();
+      };
+      if (!active.termTimer) {
+        active.termTimer = setTimeout(() => {
+          if (this.activeWorkers.get(id) === active) {
+            try {
+              active.worker.kill("SIGTERM");
+            } catch {}
+            escalateKill();
+          }
+        }, this.cancelGraceMs);
+        active.termTimer.unref?.();
+      }
+    }
     await this.persist(job);
+    this.onChange?.("cancelling", true, id);
     return job;
   }
   /** Persist a tombstone before unlinking so a restart completes partial deletion. */
@@ -1409,14 +1746,20 @@ export class Preparations {
     await assertCheckpointsLocal(resolve(this.directory, `${id}.work`));
     const job = this.jobs.get(id);
     if (!job) throw new Error("Unknown dataset");
-    if (this.active === id || ["running", "cancelling"].includes(job.state))
+    if (
+      this.activeWorkers.has(id) ||
+      ["running", "cancelling"].includes(job.state)
+    )
       throw new Error("Stop this preparation before deleting it.");
-    if (resolve(file) === resolve(this.sourcePath))
+    if (this.sourcePath && resolve(file) === resolve(this.sourcePath))
       throw new Error(
         "This dataset is the server's base map and cannot be deleted here.",
       );
+    const activeUsesSource = [...this.activeWorkers.values()].some(
+      (a) => a.sourceAtlasId === id || a.targetId === id,
+    );
     if (
-      this.activeSource === id ||
+      activeUsesSource ||
       [...this.jobs.values()].some(
         (j) =>
           (j.compositionExport?.inputs.some((i) => i.id === id) ||
@@ -1438,8 +1781,11 @@ export class Preparations {
     await this.persist(job);
     await this.beforeDelete?.(id);
     await this.cleanup(id);
+    this.clearPersistTimer(id);
+    this.lastPersistedMeta.delete(id);
     await rm(resolve(this.directory, `${id}.json`), { force: true });
     this.jobs.delete(id);
+    this.onChange?.("deleted", true, id);
     return { deleted: id };
   }
   catalog() {
@@ -1462,7 +1808,13 @@ export class Preparations {
           headers: { "Cache-Control": "no-store" },
         });
     if (!this.access(request, remoteAddress))
-      return json({ error: ADMIN_DENIED }, 403);
+      return unauthorizedResponse(
+        this.access,
+        request,
+        remoteAddress,
+        ADMIN_DENIED,
+        true,
+      );
     if (
       request.method === "GET" &&
       url.pathname === "/admin/preparations/work-storage"
@@ -1474,9 +1826,9 @@ export class Preparations {
           error: "Server disk information is unavailable.",
         })),
         workStorage: await this.workStorage.settings(),
-        source: this.source,
-        sourceBytes: Bun.file(this.sourcePath).size,
-        available: availability(this.source),
+        source: this.source ?? null,
+        sourceBytes: this.sourcePath ? Bun.file(this.sourcePath).size : 0,
+        available: this.source ? availability(this.source) : null,
         atlasSources: this.catalog().map((map) => ({
           id: map.id,
           manifest: map.manifest,
@@ -1495,7 +1847,11 @@ export class Preparations {
         routingCompiler: {
           authority: "osm-pbf-sha256",
           contract: OSM_ROUTING_CONTRACT,
-          codec: "rcl3",
+          codec: "rcl4",
+        },
+        lanes: {
+          fast: this.fastConcurrency,
+          heavy: this.heavyConcurrency,
         },
         cachedSources: await verifiedSources(this.sourceDirectory),
         jobs: await Promise.all(
@@ -1512,7 +1868,7 @@ export class Preparations {
     if (request.method !== "POST") return json({ error: "Use POST" }, 405);
     if (url.pathname === "/admin/preparations/image") {
       if (
-        request.headers.get("Origin") !== url.origin ||
+        !isSameOriginMutation(this.access, request) ||
         !request.headers.get("Content-Type")?.startsWith("multipart/form-data;")
       )
         return json({ error: "Same-origin image upload required" }, 403);
@@ -1549,7 +1905,7 @@ export class Preparations {
     }
 
     if (
-      request.headers.get("Origin") !== url.origin ||
+      !isSameOriginMutation(this.access, request) ||
       request.headers.get("Content-Type") !== "application/json"
     )
       return json({ error: "Same-origin JSON request required" }, 403);
@@ -1563,6 +1919,7 @@ export class Preparations {
       }
       if (url.pathname === "/admin/preparations/work-storage") {
         await this.workStorage.save(JSON.parse(raw));
+        this.onChange?.("work-storage", true);
         return json(await this.workStorage.status());
       }
       const match = url.pathname.match(
@@ -1615,9 +1972,19 @@ export class Preparations {
     this.closing = true;
     clearTimeout(this.retryTimer);
     await this.dispatching;
-    if (this.active) await this.cancel(this.active);
-    await this.worker?.exited;
-    if (this.settling) await this.settling;
+    // Flush any pending debounced progress writes before stopping workers.
+    for (const [id, timer] of this.persistTimers) {
+      clearTimeout(timer);
+      const job = this.jobs.get(id);
+      if (job && job.state !== "deleting") void this.persist(job);
+    }
+    this.persistTimers.clear();
+    const activeIds = [...this.activeWorkers.keys()];
+    await Promise.all(activeIds.map((id) => this.cancel(id).catch(() => {})));
+    await Promise.all(
+      [...this.activeWorkers.values()].map((a) => a.worker.exited),
+    );
+    await Promise.all([...this.settlingPromises]);
     await this.writes;
   }
 }

@@ -1,23 +1,182 @@
 import { hostActivity } from "./host-workbench";
 import { storageRequest } from "./host-storage";
 import { storageSize } from "./host-budget";
+import { patchKeyedList, setText } from "./host-dom";
+import { onAdminEvent, onAdminEventsFallback } from "./host-events";
+import { reportHostError } from "./host-toast";
 import type {
   CachedSource,
   SourceJob,
 } from "../../../packages/provisioning/src/source-cache";
+
 const el = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(`source-${id}`) as T;
 const post = (action: string, body: unknown) =>
   storageRequest(`/admin/sources/${action}`, body);
+
 export async function startSources() {
   let plan: CachedSource | undefined,
     available = 0,
     reserve = 0,
     loading = false,
-    action = false;
+    action = false,
+    activeTimer: ReturnType<typeof setTimeout> | undefined;
+
   function canStart() {
     el<HTMLButtonElement>("start").disabled = action || !plan;
   }
+
+  function createSourceCard(): HTMLElement {
+    const card = document.createElement("article");
+    card.className = "preparation-card source-job-card";
+    const h = document.createElement("h3");
+    const description = document.createElement("p");
+    description.className = "source-description";
+    const progress = document.createElement("progress");
+    const size = document.createElement("p");
+    size.className = "quiet source-size";
+    const source = document.createElement("a");
+    source.className = "source-link";
+    source.textContent = "Dated source ↗";
+    source.target = "_blank";
+    source.rel = "noopener";
+    const hash = document.createElement("p");
+    hash.className = "quiet source-hash";
+    const actions = document.createElement("div");
+    actions.className = "host-actions source-actions";
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "source-toggle-btn";
+    const useBtn = document.createElement("button");
+    useBtn.type = "button";
+    useBtn.className = "source-use-btn";
+    useBtn.textContent = "Use this source";
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "source-remove-btn";
+    removeBtn.textContent = "Delete source…";
+    actions.append(toggleBtn, useBtn, removeBtn);
+    card.append(h, description, progress, size, source, hash, actions);
+    return card;
+  }
+
+  function updateSourceCard(card: HTMLElement, job: SourceJob) {
+    if (card.dataset.state !== job.state) card.dataset.state = job.state;
+    setText(card.querySelector("h3"), `${job.name} · ${job.state}`);
+
+    const description = card.querySelector<HTMLElement>(".source-description")!;
+    const progress = card.querySelector<HTMLProgressElement>("progress")!;
+    const size = card.querySelector<HTMLElement>(".source-size")!;
+    const sourceLink = card.querySelector<HTMLAnchorElement>(".source-link")!;
+    const hash = card.querySelector<HTMLElement>(".source-hash")!;
+    const toggleBtn = card.querySelector<HTMLButtonElement>(".source-toggle-btn")!;
+    const useBtn = card.querySelector<HTMLButtonElement>(".source-use-btn")!;
+    const removeBtn = card.querySelector<HTMLButtonElement>(".source-remove-btn")!;
+
+    if (sourceLink.href !== job.url) sourceLink.href = job.url;
+
+    const isReady = job.state === "ready";
+    description.hidden = isReady;
+    progress.hidden = isReady;
+    if (isReady) {
+      setText(
+        size,
+        `${storageSize(job.bytes)} · verified PBF · reusable for multiple builds`,
+      );
+    } else {
+      setText(description, job.error ?? job.message);
+      progress.max = job.bytes || 1;
+      progress.value = job.completed;
+      progress.setAttribute("aria-label", `${job.name} ${job.state}`);
+      const pct = job.bytes ? ((100 * job.completed) / job.bytes).toFixed(1) : "0.0";
+      setText(
+        size,
+        `${storageSize(job.completed)} / ${storageSize(job.bytes)} · ${pct}%${job.state === "verifying" ? " verified" : ""}`,
+      );
+    }
+
+    hash.hidden = !job.sha256;
+    if (job.sha256)
+      setText(
+        hash,
+        `${job.md5 ? "Published MD5 verified · " : "Retained import · "}SHA-256 ${job.sha256.slice(0, 20)}…`,
+      );
+
+    toggleBtn.hidden = isReady;
+    if (!isReady) {
+      const paused = ["paused", "failed"].includes(job.state);
+      setText(
+        toggleBtn,
+        paused
+          ? "Resume download"
+          : job.state === "waiting"
+            ? "Remove from queue"
+            : "Pause download",
+      );
+      toggleBtn.disabled = action;
+      toggleBtn.onclick = async () => {
+        action = true;
+        toggleBtn.disabled = true;
+        canStart();
+        try {
+          await post(paused ? "resume" : "pause", { id: job.id });
+        } catch (e) {
+          el("plan").textContent = String(e);
+          reportHostError(e, "Source download");
+        } finally {
+          action = false;
+          await refresh();
+        }
+      };
+    }
+
+    useBtn.hidden = !isReady;
+    if (isReady) {
+      useBtn.onclick = () =>
+        document.dispatchEvent(
+          new CustomEvent("atlas-source-prepare", { detail: { id: job.id } }),
+        );
+    }
+
+    const canRemove = ["ready", "paused", "failed"].includes(job.state);
+    removeBtn.hidden = !canRemove;
+    if (canRemove) {
+      removeBtn.onclick = () => {
+        const dialog = document.createElement("dialog"),
+          title = document.createElement("h3"),
+          note = document.createElement("p"),
+          confirm = document.createElement("button"),
+          cancel = document.createElement("button"),
+          error = document.createElement("p");
+        dialog.className = "amend-dialog";
+        title.textContent = `Delete ${job.name} PBF?`;
+        note.textContent =
+          "Deletes this cached source and its partial download. Finished Atlas maps remain usable. Future amendments may need to download the pinned PBF again. External NAS files are never deleted.";
+        confirm.textContent = "Delete source";
+        cancel.textContent = "Keep source";
+        confirm.type = cancel.type = "button";
+        error.setAttribute("role", "alert");
+        cancel.onclick = () => dialog.close();
+        dialog.onclose = () => dialog.remove();
+        confirm.onclick = async () => {
+          confirm.disabled = true;
+          try {
+            await post("delete", { id: job.id });
+            dialog.close();
+            await refresh();
+          } catch (e) {
+            error.textContent = String(e);
+            reportHostError(e, "Delete source");
+            confirm.disabled = false;
+          }
+        };
+        dialog.append(title, note, error, cancel, confirm);
+        document.body.append(dialog);
+        dialog.showModal();
+      };
+    }
+  }
+
   function render(jobs: SourceJob[]) {
     hostActivity(
       "Source download",
@@ -32,147 +191,87 @@ export async function startSources() {
       })),
     );
     const list = el("jobs");
-    list.replaceChildren();
-    for (const job of jobs) {
-      const card = document.createElement("article");
-      card.className = "preparation-card";
-      const h = document.createElement("h3");
-      h.textContent = `${job.name} · ${job.state}`;
-      const description = document.createElement("p");
-      description.textContent = job.error ?? job.message;
-      const progress = document.createElement("progress");
-      progress.max = job.bytes;
-      progress.value = job.completed;
-      progress.setAttribute("aria-label", `${job.name} ${job.state}`);
-      const size = document.createElement("p");
-      size.className = "quiet";
-      size.textContent = `${storageSize(job.completed)} / ${storageSize(job.bytes)} · ${((100 * job.completed) / job.bytes).toFixed(1)}%${job.state === "verifying" ? " verified" : ""}`;
-      const source = document.createElement("a");
-      source.href = job.url;
-      source.textContent = "Dated source ↗";
-      source.target = "_blank";
-      source.rel = "noopener";
-      card.append(h);
-      if (job.state === "ready") {
-        size.textContent = `${storageSize(job.bytes)} · verified PBF · reusable for multiple builds`;
-        card.append(size, source);
-      } else card.append(description, progress, size, source);
-      if (job.state !== "ready") {
-        const button = document.createElement("button"),
-          paused = ["paused", "failed"].includes(job.state);
-        button.textContent = paused
-          ? "Resume download"
-          : job.state === "waiting"
-            ? "Remove from queue"
-            : "Pause download";
-        button.disabled = action;
-        button.onclick = async () => {
-          action = true;
-          button.disabled = true;
-          canStart();
-          try {
-            await post(paused ? "resume" : "pause", { id: job.id });
-          } catch (e) {
-            el("plan").textContent = String(e);
-          } finally {
-            action = false;
-            await refresh();
-          }
-        };
-        card.append(button);
-      }
-      if (job.state === "ready") {
-        const prepare = document.createElement("button");
-        prepare.textContent = "Use this source";
-        prepare.onclick = () =>
-          document.dispatchEvent(
-            new CustomEvent("atlas-source-prepare", { detail: { id: job.id } }),
-          );
-        card.append(prepare);
-      }
-      if (job.sha256) {
-        const hash = document.createElement("p");
-        hash.className = "quiet";
-        hash.textContent = `${job.md5 ? "Published MD5 verified · " : "Retained import · "}SHA-256 ${job.sha256.slice(0, 20)}…`;
-        card.append(hash);
-      }
-      if (["ready", "paused", "failed"].includes(job.state)) {
-        const remove = document.createElement("button");
-        remove.textContent = "Delete source…";
-        remove.onclick = () => {
-          const dialog = document.createElement("dialog"),
-            title = document.createElement("h3"),
-            note = document.createElement("p"),
-            confirm = document.createElement("button"),
-            cancel = document.createElement("button"),
-            error = document.createElement("p");
-          dialog.className = "amend-dialog";
-          title.textContent = `Delete ${job.name} PBF?`;
-          note.textContent =
-            "Deletes this cached source and its partial download. Finished Atlas maps remain usable. Future amendments may need to download the pinned PBF again. External NAS files are never deleted.";
-          confirm.textContent = "Delete source";
-          cancel.textContent = "Keep source";
-          error.setAttribute("role", "alert");
-          cancel.onclick = () => dialog.close();
-          dialog.onclose = () => dialog.remove();
-          confirm.onclick = async () => {
-            confirm.disabled = true;
-            try {
-              await post("delete", { id: job.id });
-              dialog.close();
-              await refresh();
-            } catch (e) {
-              error.textContent = String(e);
-              confirm.disabled = false;
-            }
-          };
-          dialog.append(title, note, error, cancel, confirm);
-          document.body.append(dialog);
-          dialog.showModal();
-        };
-        card.append(remove);
-      }
-      list.append(card);
-    }
-    if (!jobs.length) list.textContent = "No cached PBF files yet.";
+    patchKeyedList(list, jobs, {
+      key: (job) => job.id,
+      create: createSourceCard,
+      update: updateSourceCard,
+      empty: () => {
+        const p = document.createElement("p");
+        p.className = "quiet";
+        p.textContent = "No cached PBF files yet.";
+        return p;
+      },
+    });
   }
+
+  function scheduleWhileActive(jobs: SourceJob[], locations: any[]) {
+    clearTimeout(activeTimer);
+    const hasLiveTransfer =
+      jobs.some((j) =>
+        ["queued", "downloading", "retrying", "verifying"].includes(j.state),
+      ) || locations.some((l) => l.state === "verifying");
+    if (hasLiveTransfer) {
+      activeTimer = setTimeout(() => {
+        if (!document.hidden) void refresh();
+        else scheduleWhileActive(jobs, locations);
+      }, 2000);
+    }
+  }
+
   async function refresh() {
     if (loading) return;
     loading = true;
     try {
-      const r = await fetch("/admin/sources");
+      const r = await fetch("/admin/sources", { cache: "no-store" });
+      if (r.status === 401) {
+        document.dispatchEvent(new Event("atlas-admin-auth-required"));
+        return;
+      }
       const data = await r.json();
       if (!r.ok) throw new Error(data.error);
       available = data.storage.availableBytes;
       reserve = data.reserveBytes;
-      el("space").textContent =
-        `${storageSize(available)} free · source downloads preserve ${storageSize(reserve)} for other work. Compilation requires additional workspace.`;
-      render(data.jobs);
-      const locations = el<HTMLSelectElement>("location-id"),
-        selected = locations.value;
-      locations.replaceChildren(
-        ...data.jobs
-          .filter(
-            (j: SourceJob) => j.state === "ready" && j.kind !== "regional",
-          )
-          .map((j: SourceJob) => new Option(j.name, j.id)),
+      setText(
+        el("space"),
+        `${storageSize(available)} free · source downloads preserve ${storageSize(reserve)} for other work. Compilation requires additional workspace.`,
       );
-      if ([...locations.options].some((o) => o.value === selected))
-        locations.value = selected;
+      render(data.jobs);
+      const readyNonRegional = (data.jobs as SourceJob[]).filter(
+        (j) => j.state === "ready" && j.kind !== "regional",
+      );
+      const locations = el<HTMLSelectElement>("location-id");
+      const optionsKey = JSON.stringify(
+        readyNonRegional.map((j) => [j.id, j.name]),
+      );
+      if (locations.dataset.optionsKey !== optionsKey) {
+        const selected = locations.value;
+        locations.dataset.optionsKey = optionsKey;
+        locations.replaceChildren(
+          ...readyNonRegional.map((j) => new Option(j.name, j.id)),
+        );
+        if ([...locations.options].some((o) => o.value === selected))
+          locations.value = selected;
+      }
       if (data.locations?.length)
-        el("location-status").textContent = data.locations
-          .map(
-            (l: any) =>
-              `${l.state}: ${l.path} · ${l.bytes ? ((100 * l.completed) / l.bytes).toFixed(1) : 0}% · ${l.message}`,
-          )
-          .join("\n");
+        setText(
+          el("location-status"),
+          data.locations
+            .map(
+              (l: any) =>
+                `${l.state}: ${l.path} · ${l.bytes ? ((100 * l.completed) / l.bytes).toFixed(1) : 0}% · ${l.message}`,
+            )
+            .join("\n"),
+        );
+      scheduleWhileActive(data.jobs, data.locations ?? []);
     } catch (e) {
       el("space").textContent = String(e);
+      reportHostError(e, "Source files");
     } finally {
       loading = false;
       canStart();
     }
   }
+
   el("kind").onchange = () => {
     plan = undefined;
     canStart();
@@ -193,6 +292,7 @@ export async function startSources() {
         `${plan.name} · ${storageSize(plan.bytes)} (${plan.bytes.toLocaleString()} bytes) · published ${new Date(plan.lastModified).toLocaleDateString()}. ${available < plan.bytes + reserve ? "This download might exceed available space. You can review the warning and start anyway." : "Ready to download; the final file is published only after checksum verification."}`;
     } catch (e) {
       el("plan").textContent = String(e);
+      reportHostError(e, "Check source");
     } finally {
       el<HTMLButtonElement>("inspect").disabled = false;
       canStart();
@@ -208,6 +308,7 @@ export async function startSources() {
         "Download started on the server. Progress appears below.";
     } catch (e) {
       el("plan").textContent = String(e);
+      reportHostError(e, "Start source download");
     } finally {
       action = false;
       await refresh();
@@ -220,14 +321,14 @@ export async function startSources() {
         path: el<HTMLInputElement>("location-path").value,
       });
       el("location-status").textContent = r.message;
+      await refresh();
     } catch (e) {
       el("location-status").textContent = String(e);
+      reportHostError(e, "Mounted source location");
     }
   };
+
   await refresh();
-  async function poll() {
-    if (!document.hidden) await refresh();
-    setTimeout(() => void poll(), 2000);
-  }
-  void poll();
+  onAdminEvent("sources", () => void refresh());
+  onAdminEventsFallback(() => void refresh());
 }

@@ -18,6 +18,7 @@ export async function buildBrowserApp(kind: "client" | "host") {
     kind === "client"
       ? [
           "main",
+          "mesh-worker",
           "offline-worker",
           "routing-worker",
           "plugin-worker",
@@ -54,7 +55,7 @@ export async function buildBrowserApp(kind: "client" | "host") {
   }
   const cssEntries =
     kind === "client"
-      ? ["apps/shared/styles.css"]
+      ? ["apps/shared/tokens.css", "apps/shared/client.css"]
       : ["apps/shared/styles.css", "apps/host/workbench.css"];
   const cssResult = await Bun.build({
     entrypoints: cssEntries.map((p) => resolve(root, p)),
@@ -129,10 +130,12 @@ export async function buildBrowserApp(kind: "client" | "host") {
       .sort();
     const shellAssets = [
       "/",
-      "/styles.css",
+      "/tokens.css",
+      "/client.css",
       "/atlas-meridian.svg",
       "/client-config.json",
       "/main.js",
+      "/mesh-worker.js",
       "/offline-worker.js",
       "/acquisition-worker.js",
       "/routing-worker.js",

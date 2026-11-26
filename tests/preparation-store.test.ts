@@ -36,14 +36,21 @@ test("verified immutable reuse, active-entry eviction protection and corruption 
   const root = await mkdtemp("/tmp/atlas-preparation-store-");
   const store = new PreparationStore(root);
   let builds = 0;
+  let releaseBuild!: () => void;
+  let buildStarted!: () => void;
+  let gate: Promise<void> | undefined;
   const build = async (path: string) => {
     builds++;
+    buildStarted?.();
+    if (gate) await gate;
     await Bun.write(path, "same source bytes");
   };
   try {
-    const first = await store.acquire(recipe, build);
-    expect(first.reused).toBe(false);
-    await expect(store.remove(first.receipt.id)).rejects.toThrow("in use");
+    // While an exclusive write build is in progress, a concurrent caller must wait.
+    const started = new Promise<void>((r) => (buildStarted = r));
+    gate = new Promise<void>((r) => (releaseBuild = r));
+    const buildingFirst = store.acquire(recipe, build);
+    await started;
     let waiting!: () => void;
     const blocked = new Promise<void>((r) => (waiting = r));
     const stop = new AbortController();
@@ -53,7 +60,19 @@ test("verified immutable reuse, active-entry eviction protection and corruption 
     await blocked;
     stop.abort();
     await expect(next).rejects.toThrow();
+    releaseBuild();
+    gate = undefined;
+    const first = await buildingFirst;
+    expect(first.reused).toBe(false);
+    // Shared read leases allow concurrent readers while blocking eviction.
+    await expect(store.remove(first.receipt.id)).rejects.toThrow("in use");
+    const concurrent = await store.acquire(recipe, build);
+    expect(concurrent.reused).toBe(true);
+    expect(builds).toBe(1);
+    await expect(store.remove(first.receipt.id)).rejects.toThrow("in use");
     first.release();
+    await expect(store.remove(first.receipt.id)).rejects.toThrow("in use");
+    concurrent.release();
     const second = await store.acquire(recipe, build);
     expect(second.reused).toBe(true);
     expect(builds).toBe(1);

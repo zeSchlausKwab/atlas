@@ -2,11 +2,15 @@ import { BudgetCache } from "../../format/src/cache";
 import type { AtlasReader } from "../../format/src/reader";
 import type { Block, MapLayer } from "../../format/src/index";
 import { TilePresentation, type TileView } from "./tile-presentation";
+
 export interface TileBackend {
+  /** Optional off-main-thread preparation (e.g. Web Worker meshing). */
+  prepare?(block: Block, bytes: Uint8Array, signal: AbortSignal): Promise<Uint8Array>;
   upload(block: Block, bytes: Uint8Array): number;
   remove(key: string): void;
   show(keys: string[]): void;
 }
+
 export interface TileRequest {
   /** Invalidates source-coverage filtering without dropping resident meshes. */
   revision?: number;
@@ -14,12 +18,125 @@ export interface TileRequest {
   layers: MapLayer[];
   bounds: [number, number, number, number];
 }
-/** Owns asynchronous catalog/payload work, transition coverage and GPU lifetime.
- * Visible/fallback meshes are pinned. Spare meshes use the remaining LRU budget. */
+
+function isAbortError(error: unknown): boolean {
+  return (
+    !!error &&
+    typeof error === "object" &&
+    "name" in error &&
+    (error as { name?: string }).name === "AbortError"
+  );
+}
+
+/** Coordinates one shared GPU mesh LRU budget across any number of map sources/schedulers. */
+export class SharedMeshCache {
+  private cache: BudgetCache<string, number>;
+  private protectedByOwner = new Map<symbol, Set<string>>();
+  private onEvict = new Map<string, () => void>();
+  private suppressEvict = false;
+  uploads = 0;
+  prepareMs = 0;
+
+  constructor(budget = 96 * 1024 * 1024) {
+    this.cache = new BudgetCache<string, number>(
+      budget,
+      (bytes) => bytes,
+      (_, key) => {
+        const handler = this.onEvict.get(key);
+        this.onEvict.delete(key);
+        if (!this.suppressEvict) handler?.();
+      },
+    );
+  }
+
+  get stats() {
+    return this.cache.stats;
+  }
+
+  get memory() {
+    return {
+      ...this.cache.stats,
+      uploads: this.uploads,
+      prepareMs: this.prepareMs,
+    };
+  }
+
+  has(prefixedKey: string) {
+    return this.cache.has(prefixedKey);
+  }
+
+  touch(prefixedKey: string) {
+    this.cache.get(prefixedKey);
+  }
+
+  keysWithPrefix(prefix: string): Set<string> {
+    const out = new Set<string>();
+    for (const key of this.cache.keys()) {
+      if (key.startsWith(prefix)) out.add(key.slice(prefix.length));
+    }
+    return out;
+  }
+
+  set(prefixedKey: string, bytes: number, remove: () => void) {
+    this.onEvict.set(prefixedKey, remove);
+    this.cache.set(prefixedKey, bytes);
+  }
+
+  protect(owner: symbol, prefixedKeys: Iterable<string>) {
+    this.protectedByOwner.set(owner, new Set(prefixedKeys));
+    this.syncProtection();
+  }
+
+  releaseOwner(owner: symbol, prefix: string) {
+    this.protectedByOwner.delete(owner);
+    this.syncProtection();
+    for (const key of [...this.cache.keys()]) {
+      if (key.startsWith(prefix)) this.cache.delete(key);
+    }
+  }
+
+  /** Drops GPU accounting after `webglcontextlost`/`webglcontextrestored` without calling `gl.delete*`. */
+  resetGpu() {
+    this.suppressEvict = true;
+    try {
+      this.protectedByOwner.clear();
+      this.cache.protect([]);
+      this.cache.clear();
+      this.onEvict.clear();
+    } finally {
+      this.suppressEvict = false;
+    }
+  }
+
+  clear() {
+    this.protectedByOwner.clear();
+    this.cache.protect([]);
+    this.cache.clear();
+    this.onEvict.clear();
+  }
+
+  private syncProtection() {
+    const union = new Set<string>();
+    for (const set of this.protectedByOwner.values()) {
+      for (const k of set) union.add(k);
+    }
+    this.cache.protect(union);
+  }
+}
+
+export interface SharedBudgetOption {
+  cache: SharedMeshCache;
+  prefix: string;
+}
+
+/** Owns asynchronous catalog/payload work, center-out prioritization, AbortController
+ * cancellation, transition coverage, and GPU lifetime. Visible/fallback meshes are pinned. */
 export class TileScheduler {
-  private meshes: BudgetCache<string, number>;
+  private ownedCache?: BudgetCache<string, number>;
+  private shared?: SharedBudgetOption;
+  private ownerToken = Symbol("tile-scheduler");
   private presentation = new TilePresentation();
-  private loading = new Set<string>();
+  private loading = new Map<string, AbortController>();
   private ready = new Map<string, { block: Block; bytes: Uint8Array }>();
   private failed = new Set<string>();
   private wanted = new Set<string>();
@@ -30,33 +147,95 @@ export class TileScheduler {
   private dead = false;
   uploads = 0;
   prepareMs = 0;
+
   constructor(
     private reader: Pick<AtlasReader, "tiles" | "tilesCached" | "block">,
     private backend: TileBackend,
     private invalidate: () => void,
     private error: (message: string) => void,
-    budget = 96 * 1024 * 1024,
+    budget: number | SharedBudgetOption = 96 * 1024 * 1024,
   ) {
-    this.meshes = new BudgetCache(
-      budget,
-      (bytes) => bytes,
-      (_, key) => backend.remove(key),
-    );
+    if (typeof budget === "number") {
+      this.ownedCache = new BudgetCache(
+        budget,
+        (bytes) => bytes,
+        (_, key) => backend.remove(key),
+      );
+    } else {
+      this.shared = budget;
+    }
   }
+
   get memory() {
+    const stats = this.ownedCache ? this.ownedCache.stats : this.shared!.cache.stats;
     return {
-      ...this.meshes.stats,
+      ...stats,
       uploads: this.uploads,
       prepareMs: this.prepareMs,
     };
   }
+
   has(key: string) {
-    return this.meshes.has(key);
+    return this.ownedCache
+      ? this.ownedCache.has(key)
+      : this.shared!.cache.has(this.shared!.prefix + key);
   }
+
+  private residentKeys(): Set<string> {
+    return this.ownedCache
+      ? new Set(this.ownedCache.keys())
+      : this.shared!.cache.keysWithPrefix(this.shared!.prefix);
+  }
+
+  private protectKeys(keys: string[]) {
+    if (this.ownedCache) {
+      this.ownedCache.protect(keys);
+    } else {
+      const p = this.shared!.prefix;
+      this.shared!.cache.protect(
+        this.ownerToken,
+        keys.map((k) => p + k),
+      );
+    }
+  }
+
+  private touchKey(key: string) {
+    if (this.ownedCache) this.ownedCache.get(key);
+    else this.shared!.cache.touch(this.shared!.prefix + key);
+  }
+
+  private storeMesh(key: string, bytes: number) {
+    if (this.ownedCache) {
+      this.ownedCache.set(key, bytes);
+    } else {
+      const p = this.shared!.prefix;
+      this.shared!.cache.set(p + key, bytes, () => this.backend.remove(key));
+    }
+  }
+
   retry() {
     this.failed.clear();
     this.catalogFailed = undefined;
   }
+
+  /** Resets GPU residency state after WebGL context loss/restoration so live tiles re-upload cleanly. */
+  resetGpu() {
+    for (const controller of this.loading.values()) controller.abort();
+    this.loading.clear();
+    this.ready.clear();
+    this.failed.clear();
+    this.presentation = new TilePresentation();
+    if (this.ownedCache) {
+      // Recreate cache without invoking backend.remove on invalidated GL handles.
+      const budget = this.ownedCache.stats.budget;
+      this.ownedCache = new BudgetCache(
+        budget,
+        (bytes) => bytes,
+        (_, key) => this.backend.remove(key),
+      );
+    }
+  }
+
   update(request: TileRequest) {
     const { range, layers, bounds } = request;
     const key = `${request.revision ?? 0}/${range.join("/")}/${layers.join(",")}`;
@@ -70,8 +249,7 @@ export class TileScheduler {
       this.reader
         .tiles(...range, layers)
         .then((blocks) => {
-          if (!this.dead && this.current === key)
-            this.catalog = { key, blocks };
+          if (!this.dead && this.current === key) this.catalog = { key, blocks };
         })
         .catch((e) => {
           if (!this.dead && this.current === key) {
@@ -87,25 +265,29 @@ export class TileScheduler {
     const view: TileView = { ...known, zoom: range[0], layers, bounds };
     this.wanted = new Set(known.blocks.map((b) => b.key));
     for (const k of this.failed) if (!this.wanted.has(k)) this.failed.delete(k);
-    for (const k of this.ready.keys())
-      if (!this.wanted.has(k)) this.ready.delete(k);
-    const presented = this.presentation.select(
-      view,
-      new Set(this.meshes.keys()),
-    );
-    this.meshes.protect([...this.wanted, ...presented.map((b) => b.key)]);
-    for (const k of this.wanted) this.meshes.get(k);
-    for (const b of presented) this.meshes.get(b.key);
+    for (const k of this.ready.keys()) if (!this.wanted.has(k)) this.ready.delete(k);
+    // Cancel in-flight fetches/meshing for tiles that moved outside the viewport.
+    for (const [k, controller] of this.loading) {
+      if (!this.wanted.has(k)) {
+        controller.abort();
+        this.loading.delete(k);
+      }
+    }
+    const presented = this.presentation.select(view, this.residentKeys());
+    this.protectKeys([...this.wanted, ...presented.map((b) => b.key)]);
+    for (const k of this.wanted) this.touchKey(k);
+    for (const b of presented) this.touchKey(b.key);
     this.backend.show(presented.map((b) => b.key));
-    // Upload a bounded batch per frame; network completions never triangulate
-    // synchronously. A single expensive mesh can still exceed this time slice.
+
+    // Upload a bounded batch per frame; meshing runs off-thread when backend.prepare is set.
     const start = performance.now();
     for (const [k, job] of this.ready) {
       this.ready.delete(k);
       try {
         const bytes = this.backend.upload(job.block, job.bytes);
-        this.meshes.set(k, bytes);
+        this.storeMesh(k, bytes);
         this.uploads++;
+        if (this.shared) this.shared.cache.uploads++;
       } catch (e) {
         this.failed.add(k);
         this.error(String(e));
@@ -113,50 +295,71 @@ export class TileScheduler {
       this.invalidate();
       if (performance.now() - start >= 4) break;
     }
-    this.prepareMs += performance.now() - start;
-    for (const block of known.blocks) {
-      if (this.loading.size + this.ready.size >= 6) break;
+    const elapsed = performance.now() - start;
+    this.prepareMs += elapsed;
+    if (this.shared) this.shared.cache.prepareMs += elapsed;
+
+    // Prioritize center-of-viewport tiles first so the user's focal area loads fastest.
+    const n = 2 ** range[0];
+    const centerX = ((bounds[0] + bounds[2]) / 2) * n;
+    const centerY = ((bounds[1] + bounds[3]) / 2) * n;
+    const prioritized = [...known.blocks].sort((a, b) => {
+      const da = ((a.x ?? 0) + 0.5 - centerX) ** 2 + ((a.y ?? 0) + 0.5 - centerY) ** 2;
+      const db = ((b.x ?? 0) + 0.5 - centerX) ** 2 + ((b.y ?? 0) + 0.5 - centerY) ** 2;
+      return da - db;
+    });
+
+    for (const block of prioritized) {
+      if (this.loading.size + this.ready.size >= 8) break;
       if (
-        this.meshes.has(block.key) ||
+        this.has(block.key) ||
         this.loading.has(block.key) ||
         this.ready.has(block.key) ||
         this.failed.has(block.key)
       )
         continue;
-      this.loading.add(block.key);
-      this.reader
-        .block(block.key)
-        .then((bytes) => {
-          if (!this.dead && this.wanted.has(block.key))
-            this.ready.set(block.key, { block, bytes });
-        })
+      const controller = new AbortController();
+      this.loading.set(block.key, controller);
+      void (async () => {
+        const raw = await this.reader.block(block.key);
+        if (this.dead || controller.signal.aborted || !this.wanted.has(block.key)) return;
+        const payload = this.backend.prepare
+          ? await this.backend.prepare(block, raw, controller.signal)
+          : raw;
+        if (this.dead || controller.signal.aborted || !this.wanted.has(block.key)) return;
+        this.ready.set(block.key, { block, bytes: payload });
+      })()
         .catch((e) => {
+          if (controller.signal.aborted || isAbortError(e)) return;
           if (!this.dead && this.wanted.has(block.key)) {
             this.failed.add(block.key);
             this.error(String(e));
           }
         })
         .finally(() => {
-          this.loading.delete(block.key);
+          if (this.loading.get(block.key) === controller) this.loading.delete(block.key);
           if (!this.dead) this.invalidate();
         });
     }
+
     return {
       view,
       presented,
       wanted: this.wanted.size,
-      tiles: [...this.wanted].filter((k) => this.meshes.has(k)).length,
+      tiles: [...this.wanted].filter((k) => this.has(k)).length,
       missing:
-        [...this.wanted].filter((k) => !this.meshes.has(k)).length +
-        (known.complete ? 0 : 1),
-      loading:
-        this.loading.size + this.ready.size + (this.catalogPending ? 1 : 0),
+        [...this.wanted].filter((k) => !this.has(k)).length + (known.complete ? 0 : 1),
+      loading: this.loading.size + this.ready.size + (this.catalogPending ? 1 : 0),
     };
   }
+
   destroy() {
     this.dead = true;
+    for (const controller of this.loading.values()) controller.abort();
+    this.loading.clear();
     this.ready.clear();
     this.catalog = undefined;
-    this.meshes.clear();
+    if (this.ownedCache) this.ownedCache.clear();
+    else this.shared?.cache.releaseOwner(this.ownerToken, this.shared.prefix);
   }
 }

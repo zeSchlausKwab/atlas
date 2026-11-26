@@ -9,7 +9,11 @@ import {
   type ByteRange,
 } from "../../../packages/provisioning/src/estimate";
 import { isWorldSelection } from "../../../packages/provisioning/src/world-selection";
-import { hostActivity, showHostSection } from "./host-workbench";
+import {
+  activeHostTab,
+  hostActivity,
+  showHostSection,
+} from "./host-workbench";
 import type { CoverageRequest } from "../../../packages/coverage/src/index";
 import { openRasterAmendment } from "./host-raster-amend";
 import { capabilityPanel } from "./host-capabilities";
@@ -21,11 +25,18 @@ import {
   type CompilerObservation,
 } from "../../../packages/provisioning/src/compiler-observation";
 import { CompilerPassHistory } from "../../../packages/provisioning/src/compiler-pass-history";
-import { buildProgressPanel, orderBuildJobs } from "./host-build-progress";
+import {
+  buildProgressPanel,
+  orderBuildJobs,
+  updateProgressPanel,
+} from "./host-build-progress";
 import { project } from "../../../packages/format/src/index";
 import { clientLinks, onClientDeliveryChange } from "./client-link";
 import { storageSize } from "./host-budget";
 import { storageRequest } from "./host-storage";
+import { patchKeyedList, setText } from "./host-dom";
+import { onAdminEvent, onAdminEventsFallback } from "./host-events";
+import { reportHostError, reportHostNotice } from "./host-toast";
 import {
   hostPreparationSpace,
   NO_SIZE_LIMIT,
@@ -46,26 +57,31 @@ import type { PbfPlan } from "../../../packages/provisioning/src/global-source";
 import type { SelectionScope } from "../../../packages/provisioning/src/selection";
 import type { PackageSelection } from "../../../packages/provisioning/src/selection";
 import type { PreparationJob } from "../../server/preparations";
+
 const el = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(`prepare-${id}`) as T;
-const bytes = (n: number) => (n / 1024 / 1024).toFixed(2) + " MiB";
+const bytes = (n: number) => storageSize(n);
 const text = (tag: string, value: string, cls?: string) => {
   const e = document.createElement(tag);
   e.textContent = value;
   if (cls) e.className = cls;
   return e;
 };
+
 let baseSourceBytes = 0;
-let source: Manifest,
+let source: Manifest | null = null,
   preview: HostPreview | undefined,
+  previewLoaded = false,
   points: Polygon = [],
   closed = false,
   mode: "rect" | "polygon" | null = null,
   loading = false;
-let installedScope: SelectionScope,
+let installedScope: SelectionScope | null = null,
   globalScope: SelectionScope,
   sourcePlan: PbfPlan | undefined;
 let storage: StorageInfo | undefined;
+let lastAutoName = "";
+
 type CachedChoice = {
   id: string;
   name: string;
@@ -85,6 +101,7 @@ let cachedSources: CachedChoice[] = [],
 let activeBuild = false,
   compilerReady = false,
   initialized = false;
+
 const sourceKind = () =>
   document.querySelector<HTMLInputElement>(
     'input[name="build-source-kind"]:checked',
@@ -94,7 +111,9 @@ const atlasSource = () =>
   atlasSources.find((s) => `atlas:${s.id}` === sourceValue());
 const cachedSource = () =>
   cachedSources.find((s) => `cached:${s.id}` === sourceValue());
-const selectedManifest = () => atlasSource()?.manifest ?? source;
+const selectedManifest = (): Manifest | null =>
+  atlasSource()?.manifest ?? source;
+
 function populateSources() {
   const select = el<HTMLSelectElement>("data-source"),
     saved = select.value;
@@ -114,11 +133,14 @@ function populateSources() {
   } else if (remotePbf())
     select.append(new Option("Find a covering Geofabrik region", "global"));
   else {
-    select.append(
-      new Option(`${source?.name ?? "Installed map"} · installed`, "installed"),
-    );
+    if (source)
+      select.append(
+        new Option(`${source.name} · installed`, "installed"),
+      );
     for (const item of atlasSources)
       select.append(new Option(item.manifest.name, `atlas:${item.id}`));
+    if (!source && !atlasSources.length)
+      select.append(new Option("No Atlas maps available yet", ""));
   }
   if ([...select.options].some((o) => o.value === saved)) select.value = saved;
   el("source-select-label").hidden = remotePbf();
@@ -126,10 +148,12 @@ function populateSources() {
     ? "Verified PBF file"
     : "Atlas dataset";
 }
+
 const sourceReady = () =>
   global()
     ? compilerReady && (!cached() || !!cachedSource())
-    : sourceValue() === "installed" || !!atlasSource();
+    : (sourceValue() === "installed" && !!source) || !!atlasSource();
+
 function largeSelection() {
   if (points.length < 3) return false;
   const p = points.map(([x, y]) => project(x, y));
@@ -141,6 +165,7 @@ function largeSelection() {
     16
   );
 }
+
 function estimateSource(): EstimateSource | undefined {
   const file = cachedSource();
   if (cached())
@@ -159,12 +184,15 @@ function estimateSource(): EstimateSource | undefined {
           download: true,
         }
       : undefined;
+  const m = selectedManifest();
+  if (!m) return undefined;
   return {
     kind: "atlas",
     bytes: atlasSource()?.bytes ?? baseSourceBytes,
-    bounds: selectedManifest().bounds,
+    bounds: m.bounds,
   };
 }
+
 function spaceNeeded() {
   return hostPreparationSpace(NO_SIZE_LIMIT, {
     selection: selection(),
@@ -175,11 +203,21 @@ function spaceNeeded() {
     atlasBytes: atlasSource()?.bytes ?? baseSourceBytes,
   });
 }
+
 function worldSourceMissing() {
   return (
     isWorldSelection(points) && !(cached() && cachedSource()?.kind === "planet")
   );
 }
+
+function polygonOutsideScope(): boolean {
+  if (!closed || points.length < 3) return false;
+  const b = scope().bounds;
+  return points.some(
+    ([x, y]) => x < b[0] || x > b[2] || y < b[1] || y > b[3],
+  );
+}
+
 function estimateRange(value: ByteRange) {
   const units = ["MiB", "GiB", "TiB", "PiB"];
   const unit = Math.min(
@@ -196,23 +234,24 @@ function estimateRange(value: ByteRange) {
     (n / scale).toLocaleString(undefined, { maximumSignificantDigits: 2 });
   return `${rounded(value.low)}–${rounded(value.high)} ${units[unit]}`;
 }
+
 function renderEstimate() {
   if (!initialized) {
     el("estimate-breakdown").hidden = true;
     return;
   }
-  const source = estimateSource(),
+  const src = estimateSource(),
     s = selection();
   const valid =
     closed &&
-    source &&
+    src &&
     [s.minZoom, s.maxZoom].every(
       (z) => Number.isInteger(z) && z >= 0 && z <= 16,
     ) &&
     s.minZoom <= s.maxZoom;
   el("estimate-breakdown").hidden = !valid;
   if (!valid) return;
-  const estimate = estimatePreparation(s, source);
+  const estimate = estimatePreparation(s, src);
   const totals = el("estimate-totals"),
     components = el("estimate-components"),
     notes = el("estimate-notes");
@@ -223,7 +262,7 @@ function renderEstimate() {
     target.append(text("dt", label), text("dd", value));
   row(
     totals,
-    source.kind === "atlas"
+    src.kind === "atlas"
       ? "Finished archive · coarse allowance"
       : "Finished archive · modeled range",
     estimateRange(estimate.output),
@@ -256,6 +295,7 @@ function renderEstimate() {
     );
   for (const note of estimate.notes) notes.append(text("li", note));
 }
+
 function renderStorage() {
   renderEstimate();
   const available = storage?.availableBytes;
@@ -280,6 +320,7 @@ function renderStorage() {
   estimate.dataset.insufficient = String(risk);
   estimate.textContent = `${remotePbf() ? `${storageSize(sourcePlan!.bytes)} source PBF · ` : ""}${storageSize(needed)} upper planning scenario for output, temporary files and reserve combined across the map and working disks. It is not a reservation or a guarantee.${risk ? " This might exceed free space. You can review the warning and start anyway." : ""}`;
 }
+
 let checking = false,
   submitting = false,
   planKey = "";
@@ -289,9 +330,8 @@ const remotePbf = () => sourceKind() === "geofabrik";
 const scope = (): SelectionScope => {
   if (global()) return globalScope;
   const atlas = atlasSource();
-  return atlas
-    ? { ...atlas.manifest, available: atlas.available }
-    : installedScope;
+  if (atlas) return { ...atlas.manifest, available: atlas.available };
+  return installedScope ?? globalScope;
 };
 const sourceArea = () => ({
   polygon: points,
@@ -327,6 +367,7 @@ function checkbox(
   row.append(input, text("span", label));
   el(group).append(row);
 }
+
 function update() {
   preview?.selection(points, closed);
   preview?.picking(!!mode);
@@ -341,12 +382,14 @@ function update() {
     el("source-plan").textContent =
       "Selection changed or source plan expired. Check the PBF source again.";
   }
+  const outOfBounds = polygonOutsideScope();
   el<HTMLButtonElement>("check-source").disabled = !closed || checking;
   el<HTMLButtonElement>("submit").disabled =
     !closed ||
     submitting ||
     !sourceReady() ||
     worldSourceMissing() ||
+    outOfBounds ||
     (remotePbf() && !sourcePlan);
   el("submit").textContent = submitting
     ? "Starting…"
@@ -383,21 +426,25 @@ function update() {
         ? preset.fields.filter((key) => fields.get(key)?.disabled)
         : [];
     el("preset-status").textContent = worldSourceMissing()
-      ? "A world map requires a verified planet PBF. Add one in Storage → Source files, then choose this preset again. A regional file cannot supply worldwide coverage."
+      ? "A world map requires a verified planet PBF. Add one in Prepare → Source files & downloads, then choose this preset again. A regional file cannot supply worldwide coverage."
       : `${isWorldSelection(points) ? "Whole world · 85°S–85°N. " : "Uses your drawn area. "}Display z${s.minZoom}–${s.maxZoom}. ${unavailable.length ? `Unavailable in this source: ${unavailable.map((key) => fields.get(key)?.parentElement?.textContent?.trim() ?? key).join(", ")}.` : "Adjust any choice below; nothing starts until you submit."}`;
     if (isWorldSelection(points) && s.ocean)
       el("preset-status").textContent +=
         " For worldwide sea fill, use a generalized coastline source: the current importer accepts at most 512 MiB / 25 million points after clipping. Otherwise uncheck Sea polygons and compose an ocean base separately.";
     el("summary").textContent = !sourceReady()
       ? "Choose an available source to continue."
-      : !closed
-        ? global()
-          ? "Draw an area or use the Britain rectangle, then choose its capabilities."
-          : "Draw an area inside the selected Atlas map, then choose its capabilities."
-        : `${cached() ? cachedSource()!.name : remotePbf() ? (sourcePlan?.region.name ?? "Geofabrik") : selectedManifest().name} → ${s.name || "Untitled map"} · z${s.minZoom}–${s.maxZoom} · ${s.layers.length} geometry layers · ${s.profiles.length ? s.profiles.join(" / ") + " routing" : "routing off"} · ${queries.length ? queries.join(" / ") : "search & queries off"} · ${s.featureKinds.length} selectable feature types.`;
+      : outOfBounds
+        ? "Your preserved polygon extends outside this Atlas map’s bounds. Switch back to a PBF source or draw a new area inside the blue dashed extent."
+        : !closed
+          ? global()
+            ? "Draw an area or use the Britain rectangle, then choose its capabilities."
+            : "Draw an area inside the selected Atlas map, then choose its capabilities."
+          : `${cached() ? cachedSource()!.name : remotePbf() ? (sourcePlan?.region.name ?? "Geofabrik") : (selectedManifest()?.name ?? "Atlas")} → ${s.name || "Untitled map"} · z${s.minZoom}–${s.maxZoom} · ${s.layers.length} geometry layers · ${s.profiles.length ? s.profiles.join(" / ") + " routing" : "routing off"} · ${queries.length ? queries.join(" / ") : "search & queries off"} · ${s.featureKinds.length} selectable feature types.`;
   }
   el("area").textContent = closed
-    ? `${points.length} corners · area ready`
+    ? outOfBounds
+      ? `${points.length} corners · outside selected Atlas bounds`
+      : `${points.length} corners · area ready`
     : mode === "rect"
       ? `Click ${points.length ? "the opposite" : "the first"} corner of your rectangle.`
       : mode === "polygon"
@@ -407,6 +454,7 @@ function update() {
   for (const k of ["rect", "polygon"])
     el(k).setAttribute("aria-pressed", String(mode === k));
 }
+
 function finish() {
   try {
     validatePolygon(points);
@@ -424,8 +472,10 @@ function finish() {
       update();
     }
     el("message").textContent = String(e);
+    reportHostError(e, "Area drawing");
   }
 }
+
 function clear() {
   points = [];
   mode = null;
@@ -435,17 +485,20 @@ function clear() {
     ? "Draw an area or use the Britain rectangle. Choose capabilities before starting."
     : "Draw an area within this Atlas map. Only its available data can be included.";
 }
+
 function pick(p: [number, number]) {
   if (!mode) return;
-  const source = scope();
+  const src = scope();
   if (
-    p[0] < source.bounds[0] ||
-    p[0] > source.bounds[2] ||
-    p[1] < source.bounds[1] ||
-    p[1] > source.bounds[3]
+    p[0] < src.bounds[0] ||
+    p[0] > src.bounds[2] ||
+    p[1] < src.bounds[1] ||
+    p[1] > src.bounds[3]
   ) {
-    el("message").textContent =
+    const msg =
       "Choose a point inside the source bounds. The world preview is separate from available source data.";
+    el("message").textContent = msg;
+    reportHostError(msg, "Area drawing");
     return;
   }
   if (mode === "rect" && points.length === 1) {
@@ -462,16 +515,23 @@ function pick(p: [number, number]) {
     update();
   }
 }
+
 async function switchPreview() {
+  if (!initialized) return;
+  previewLoaded = true;
   const select = el<HTMLSelectElement>("provider");
   select.disabled = true;
   preview?.destroy();
   preview = undefined;
   el("preview-status").textContent = "Loading preview…";
   try {
+    const provider =
+      select.value === "local" && !selectedManifest()
+        ? "openfreemap"
+        : select.value;
     preview = await createPreview(
       el("map"),
-      select.value,
+      provider,
       scope().bounds,
       pick,
       finish,
@@ -495,12 +555,19 @@ async function switchPreview() {
     }
     update();
   } catch (e) {
-    el("preview-status").textContent =
-      `Preview unavailable: ${String(e)}. Try the other preview.`;
+    const msg = `Preview unavailable: ${String(e)}. Try the other preview.`;
+    el("preview-status").textContent = msg;
+    reportHostError(msg, "Map preview");
   } finally {
     select.disabled = false;
   }
 }
+
+export async function ensureBuilderPreview() {
+  if (!initialized || previewLoaded) return;
+  await switchPreview();
+}
+
 function selection(): PackageSelection {
   const s: PackageSelection = {
     ...(checked("feature-boundaries") &&
@@ -552,6 +619,7 @@ function selection(): PackageSelection {
     s.compactWorld = true;
   return s;
 }
+
 const request = storageRequest;
 const composition = new Set<string>();
 function updateComposition() {
@@ -576,6 +644,7 @@ function updateComposition() {
     ? "HTTP inspects maps directly from this server. FIPS uses the peer network. Both read only the selected data."
     : "Enable HTTP delivery in the FIPS tab for direct server inspection.";
 }
+
 let exportJobs: PreparationJob[] = [];
 el<HTMLFormElement>("export-form").onsubmit = async (event) => {
   event.preventDefault();
@@ -593,10 +662,12 @@ el<HTMLFormElement>("export-form").onsubmit = async (event) => {
     await refresh();
   } catch (error) {
     el("library-message").textContent = String(error);
+    reportHostError(error, "Map composition");
   } finally {
     updateComposition();
   }
 };
+
 let lastJobs = "";
 onClientDeliveryChange(() => {
   lastJobs = "";
@@ -605,6 +676,478 @@ onClientDeliveryChange(() => {
 let observations = new Map<string, CompilerObservation>();
 let nextObservationRead = 0;
 const passHistories = new Map<string, CompilerPassHistory>();
+
+type JobCardState = {
+  job: PreparationJob;
+  view?: CompilerObservation;
+  previousPasses?: ReturnType<CompilerPassHistory["previous"]>;
+  allReady: Array<{ id: string; manifest: Manifest }>;
+};
+
+function createLibraryCard(item: JobCardState): HTMLElement {
+  const card = text("article", "", "preparation-card");
+  const heading = text("div", "", "preparation-card-heading");
+  heading.append(text("h3", ""), text("span", "", "state-badge"));
+  const workspaceNote = text("p", "", "quiet card-workspace-note");
+  const sourceNote = text("p", "", "quiet card-source-note");
+  const stats = text("p", "", "card-stats");
+  const caps = text("p", "", "quiet card-caps");
+  const servedNote = text("p", "", "quiet card-served-note");
+  const links = text("div", "", "host-actions card-links");
+  const retentionHost = text("div", "", "card-retention-host");
+  const capHost = text("div", "", "card-capability-host");
+
+  const details = document.createElement("details");
+  details.className = "card-manifest-details";
+  const manifestPre = text("pre", "");
+  details.append(text("summary", "Package manifest"), manifestPre);
+
+  const select = document.createElement("label");
+  select.className = "host-compose-select";
+  const check = document.createElement("input");
+  check.type = "checkbox";
+  const checkText = text("span", "");
+  select.append(check, checkText);
+
+  const actions = text("div", "", "host-actions host-card-actions");
+  const reuse = text("button", "Use as source") as HTMLButtonElement;
+  reuse.type = "button";
+  const imagery = text("button", "Manage imagery") as HTMLButtonElement;
+  imagery.type = "button";
+  const serve = text("button", "") as HTMLButtonElement;
+  serve.type = "button";
+  const remove = deleteButton(item.job);
+  actions.append(reuse, imagery, serve, remove);
+
+  card.append(
+    heading,
+    workspaceNote,
+    sourceNote,
+    stats,
+    caps,
+    servedNote,
+    links,
+    retentionHost,
+    capHost,
+    details,
+    select,
+    actions,
+  );
+  return card;
+}
+
+function updateLibraryCard(card: HTMLElement, item: JobCardState) {
+  const { job } = item;
+  const m = job.manifest!;
+  const visibleState = job.served === false ? "retained" : job.state;
+  if (card.dataset.state !== visibleState) card.dataset.state = visibleState;
+  setText(card.querySelector(".preparation-card-heading h3"), job.name);
+  setText(card.querySelector(".preparation-card-heading .state-badge"), visibleState);
+
+  const wsNote = card.querySelector<HTMLElement>(".card-workspace-note")!;
+  wsNote.hidden = !job.workspace;
+  if (job.workspace)
+    setText(
+      wsNote,
+      `${job.workspace.mode === "nas-assisted" ? "NAS-assisted build" : "Working disk"} · ${job.workspace.location.label} · ${job.workspace.reason === "low-space" ? "selected for extra space" : "preferred workspace"}`,
+    );
+
+  const srcNote = card.querySelector<HTMLElement>(".card-source-note")!;
+  srcNote.hidden = !job.sourcePlan;
+  if (job.sourcePlan)
+    setText(
+      srcNote,
+      `OSM source: ${job.sourcePlan.region.name} · ${bytes(job.sourcePlan.bytes)} PBF`,
+    );
+
+  setText(
+    card.querySelector(".card-stats"),
+    `${bytes(job.size!)} · z${m.minZoom}–${m.maxZoom} · ${[...(m.tileLayers ?? []), ...(m.rasters ?? []).map((r) => r.name)].join(", ") || "no display geometry"}`,
+  );
+  setText(card.querySelector(".card-caps"), m.capabilities.join(" · "));
+
+  const servedNote = card.querySelector<HTMLElement>(".card-served-note")!;
+  servedNote.hidden = job.served !== false;
+  if (job.served === false)
+    setText(
+      servedNote,
+      job.supersededBy
+        ? "Replaced by a newer revision. File retained locally; no longer advertised or served."
+        : "Not served. File retained locally.",
+    );
+
+  const links = card.querySelector<HTMLElement>(".card-links")!;
+  const linkSpec =
+    job.served === false
+      ? []
+      : [
+          ...clientLinks({ maps: [job.id] }).map((link) => [
+            `${link.label} ↗`,
+            link.url,
+          ]),
+          ["Download .atlas", `/admin/maps/${job.id}.atlas`],
+          ["Capabilities ↗", `/admin/maps/${job.id}/api/capabilities`],
+        ];
+  const linksSig = JSON.stringify([linkSpec, job.served !== false]);
+  if (links.dataset.sig !== linksSig) {
+    links.dataset.sig = linksSig;
+    links.replaceChildren();
+    for (const [label, url] of linkSpec) {
+      const a = document.createElement("a");
+      a.href = url!;
+      a.textContent = label!;
+      if (label!.startsWith("Download")) a.download = job.name + ".atlas";
+      else {
+        a.target = "_blank";
+        a.rel = "noopener";
+      }
+      links.append(a);
+    }
+    if (job.served !== false) {
+      const publish = document.createElement("button");
+      publish.type = "button";
+      publish.textContent = "Publish / retry Hashtree";
+      publish.onclick = () => void publishMap(job.id);
+      links.append(publish);
+    }
+  }
+
+  // Source retention report <details> is created once and preserved open across updates.
+  const retentionHost = card.querySelector<HTMLElement>(".card-retention-host")!;
+  if (m.capabilities.includes("source-objects")) {
+    if (!retentionHost.querySelector("details")) {
+      const report = document.createElement("details");
+      report.append(text("summary", "Source retention report"));
+      let loaded = false;
+      report.ontoggle = () => {
+        if (!report.open || loaded) return;
+        loaded = true;
+        const body = text("p", "Reading report…", "quiet");
+        report.append(body);
+        void (async () => {
+          const reader = new AtlasReader(
+            new HttpSource(`/admin/maps/${job.id}.atlas`),
+          );
+          try {
+            await reader.open();
+            const c = await objectCatalog(reader);
+            body.textContent = `${c.count.toLocaleString()} retained objects · ${Object.entries(
+              c.report.counts,
+            )
+              .map(([k, n]) => `${n.toLocaleString()} ${k}`)
+              .join(" · ")}. Source completeness: unknown.`;
+            report.append(text("pre", JSON.stringify(c.report, null, 2)));
+          } catch (e) {
+            body.textContent = String(e);
+            reportHostError(e, "Source retention report");
+          } finally {
+            reader.dispose();
+          }
+        })();
+      };
+      retentionHost.append(report);
+    }
+  } else {
+    retentionHost.replaceChildren();
+  }
+
+  // Keep capabilityPanel mounted in place (it caches its own DOM element per snapshot).
+  const capHost = card.querySelector<HTMLElement>(".card-capability-host")!;
+  if (!m.composition) {
+    const panel = capabilityPanel(job, cachedSources, async () => {
+      await refresh();
+    });
+    if (capHost.firstElementChild !== panel) {
+      capHost.replaceChildren(panel);
+    }
+  } else {
+    capHost.replaceChildren();
+  }
+
+  // Update Package manifest <pre> ONLY when snapshot changed (never tears down open <details>).
+  const manifestDetails = card.querySelector<HTMLDetailsElement>(
+    ".card-manifest-details",
+  )!;
+  if (manifestDetails.dataset.snapshot !== m.snapshot) {
+    manifestDetails.dataset.snapshot = m.snapshot;
+    setText(manifestDetails.querySelector("pre"), JSON.stringify(m, null, 2));
+  }
+
+  const select = card.querySelector<HTMLLabelElement>(".host-compose-select")!;
+  const check = select.querySelector<HTMLInputElement>("input")!;
+  check.checked = composition.has(job.id);
+  check.disabled = !!m.composition || job.served === false;
+  if (m.composition)
+    select.title =
+      "Already a combined file; compose its original members to export again";
+  else select.removeAttribute("title");
+  check.onchange = () => {
+    if (check.checked) composition.add(job.id);
+    else composition.delete(job.id);
+    updateComposition();
+  };
+  setText(select.querySelector("span"), `Compose ${job.name}`);
+
+  const [reuse, imagery, serve, removeBtn] = Array.from(
+    card.querySelectorAll<HTMLButtonElement>(".host-card-actions button"),
+  );
+  if (reuse) {
+    reuse.hidden = !!job.imageImport || !m.tileLayers?.length;
+    reuse.onclick = () => void chooseSource("atlas", `atlas:${job.id}`);
+  }
+  if (imagery) {
+    imagery.hidden = !!m.composition;
+    imagery.onclick = () =>
+      openRasterAmendment(
+        job,
+        [...(source ? [{ id: "demo", manifest: source }] : []), ...item.allReady],
+        async () => {
+          await refresh();
+        },
+      );
+  }
+  if (serve) {
+    const serveLabel =
+      job.served === false ? "Serve this revision again" : "Stop serving";
+    if (!serve.disabled) setText(serve, serveLabel);
+    serve.onclick = async () => {
+      serve.disabled = true;
+      try {
+        await request("/admin/preparations/serve", {
+          id: job.id,
+          served: job.served === false,
+        });
+        await refresh();
+      } catch (e) {
+        serve.disabled = false;
+        setText(serve, serveLabel);
+        reportHostError(e, "Map library");
+      }
+    };
+  }
+  if (removeBtn) {
+    updateDeleteButton(removeBtn, job);
+  }
+}
+
+function createBuildCard(): HTMLElement {
+  const card = text("article", "", "preparation-card build-job-card");
+  const heading = text("div", "", "preparation-card-heading");
+  heading.append(text("h3", ""), text("span", "", "state-badge"));
+  const workspaceNote = text("p", "", "quiet build-workspace-note");
+  const parkingBox = text("div", "", "build-parking-box");
+  const message = text("p", "", "build-message");
+  const retryNote = text("p", "", "quiet build-retry-note");
+  const recoveryDetails = document.createElement("details");
+  recoveryDetails.className = "build-recovery-details";
+  recoveryDetails.append(text("summary", ""), text("div", "", "build-recovery-items"));
+  const progressHost = text("div", "", "build-progress-host");
+  const actions = text("div", "", "host-actions build-actions");
+  const resumeBtn = text("button", "") as HTMLButtonElement;
+  resumeBtn.type = "button";
+  resumeBtn.className = "build-resume-btn";
+  const cancelBtn = text("button", "") as HTMLButtonElement;
+  cancelBtn.type = "button";
+  cancelBtn.className = "build-cancel-btn";
+  const deleteBtn = text("button", "", "host-danger build-delete-btn") as HTMLButtonElement;
+  deleteBtn.type = "button";
+  actions.append(resumeBtn, cancelBtn, deleteBtn);
+
+  card.append(
+    heading,
+    workspaceNote,
+    parkingBox,
+    message,
+    retryNote,
+    recoveryDetails,
+    progressHost,
+    actions,
+  );
+  return card;
+}
+
+function updateBuildCard(card: HTMLElement, item: JobCardState) {
+  const { job, view, previousPasses } = item;
+  const visibleState = job.checkpointParking
+    ? job.checkpointParking.phase === "parked"
+      ? "paused · NAS"
+      : "checkpoint transfer"
+    : job.state;
+  const dataState = job.checkpointParking ? "cancelled" : visibleState;
+  if (card.dataset.state !== dataState) card.dataset.state = dataState;
+
+  setText(card.querySelector(".preparation-card-heading h3"), job.name);
+  setText(card.querySelector(".preparation-card-heading .state-badge"), visibleState);
+
+  const wsNote = card.querySelector<HTMLElement>(".build-workspace-note")!;
+  wsNote.hidden = !job.workspace;
+  if (job.workspace)
+    setText(
+      wsNote,
+      `${job.workspace.mode === "nas-assisted" ? "NAS-assisted build" : "Working disk"} · ${job.workspace.location.label} · ${job.workspace.reason === "low-space" ? "selected for extra space" : "preferred workspace"}`,
+    );
+
+  const parkingBox = card.querySelector<HTMLElement>(".build-parking-box")!;
+  const msgEl = card.querySelector<HTMLElement>(".build-message")!;
+  const retryNote = card.querySelector<HTMLElement>(".build-retry-note")!;
+  const recoveryDetails = card.querySelector<HTMLDetailsElement>(
+    ".build-recovery-details",
+  )!;
+  const progressHost = card.querySelector<HTMLElement>(".build-progress-host")!;
+  const resumeBtn = card.querySelector<HTMLButtonElement>(".build-resume-btn")!;
+  const cancelBtn = card.querySelector<HTMLButtonElement>(".build-cancel-btn")!;
+  const deleteBtn = card.querySelector<HTMLButtonElement>(".build-delete-btn")!;
+
+  if (job.checkpointParking) {
+    const p = job.checkpointParking;
+    parkingBox.hidden = false;
+    msgEl.hidden = true;
+    retryNote.hidden = true;
+    recoveryDetails.hidden = true;
+    progressHost.hidden = true;
+    resumeBtn.hidden = true;
+    cancelBtn.hidden = true;
+    deleteBtn.hidden = true;
+
+    let statusP = parkingBox.querySelector<HTMLParagraphElement>(".parking-status");
+    let bar = parkingBox.querySelector<HTMLProgressElement>("progress");
+    let errP = parkingBox.querySelector<HTMLParagraphElement>(".parking-err");
+    let noteP = parkingBox.querySelector<HTMLParagraphElement>(".parking-note");
+    if (!statusP) {
+      statusP = text("p", "", "parking-status") as HTMLParagraphElement;
+      bar = document.createElement("progress");
+      errP = text("p", "", "parking-err") as HTMLParagraphElement;
+      noteP = text(
+        "p",
+        "Local data is reclaimed only after SHA-256 verification. Resume and delete remain locked until checkpoints are restored.",
+        "quiet parking-note",
+      ) as HTMLParagraphElement;
+      parkingBox.append(statusP, bar, errP, noteP);
+    }
+    setText(
+      statusP,
+      p.phase === "parked"
+        ? "Build paused. Verified checkpoints are retained on the NAS. Restore them to the SSD before resuming."
+        : `${p.phase === "verifying" ? "Verifying the NAS copy" : p.phase === "error" ? "Checkpoint transfer needs attention" : "Copying checkpoints to the NAS"} · ${bytes(p.completed)} / ${bytes(p.total)}${p.total ? ` · ${((100 * p.completed) / p.total).toFixed(1)}%` : ""}`,
+    );
+    bar!.max = p.total || 1;
+    bar!.value = p.completed;
+    bar!.setAttribute("aria-label", `${p.phase} checkpoints for ${job.name}`);
+    errP!.hidden = !p.error;
+    if (p.error) setText(errP, p.error);
+    return;
+  }
+
+  parkingBox.hidden = true;
+  msgEl.hidden = false;
+  setText(
+    msgEl,
+    job.recovery?.nextAttemptAt
+      ? job.progress.message
+      : (job.error ?? job.progress.message),
+  );
+
+  retryNote.hidden = !job.recovery?.nextAttemptAt;
+  if (job.recovery?.nextAttemptAt)
+    setText(
+      retryNote,
+      `Retry scheduled ${new Date(job.recovery.nextAttemptAt).toLocaleString()}. You can stop this recovery with Remove from queue.`,
+    );
+
+  // Preserve open <details> for Recovery history across ticks!
+  const hist = job.recovery?.history ?? [];
+  recoveryDetails.hidden = !hist.length;
+  if (hist.length) {
+    setText(
+      recoveryDetails.querySelector("summary"),
+      `Recovery history · ${hist.length} failures`,
+    );
+    const itemsHost = recoveryDetails.querySelector<HTMLElement>(
+      ".build-recovery-items",
+    )!;
+    const histSig = String(hist.length);
+    if (itemsHost.dataset.sig !== histSig) {
+      itemsHost.dataset.sig = histSig;
+      itemsHost.replaceChildren(
+        ...hist.map((attempt) =>
+          text(
+            "p",
+            `${new Date(attempt.at).toLocaleString()} · ${attempt.action} · ${attempt.stage ?? "preparation"}${attempt.checkpointAt ? ` · checkpoint ${attempt.checkpointAt}` : ""}\n${attempt.error}`,
+          ),
+        ),
+      );
+    }
+  }
+
+  const isRunning = job.state === "running" || job.state === "cancelling";
+  progressHost.hidden = !isRunning;
+  if (isRunning) {
+    let panel = progressHost.querySelector<HTMLElement>(".build-progress-panel");
+    if (!panel) {
+      panel = buildProgressPanel(job, view, previousPasses);
+      progressHost.append(panel);
+    } else {
+      updateProgressPanel(panel, job, view, previousPasses);
+    }
+  } else {
+    progressHost.replaceChildren();
+  }
+
+  const canResume = ["failed", "cancelled"].includes(job.state);
+  resumeBtn.hidden = !canResume;
+  if (canResume) {
+    setText(
+      resumeBtn,
+      job.cachedSource || job.imageImport || job.archiveImport
+        ? "Resume saved build"
+        : "Queue again",
+    );
+    resumeBtn.disabled = false;
+    resumeBtn.onclick = async () => {
+      resumeBtn.disabled = true;
+      try {
+        await request(`/admin/preparations/${job.id}/resume`, {});
+        await refresh();
+      } catch (e) {
+        el("message").textContent = String(e);
+        reportHostError(e, "Build queue");
+        resumeBtn.disabled = false;
+      }
+    };
+  }
+
+  const canCancel = isRunning || job.state === "queued";
+  cancelBtn.hidden = !canCancel;
+  if (canCancel) {
+    setText(
+      cancelBtn,
+      job.state === "queued"
+        ? "Remove from queue"
+        : job.state === "cancelling"
+          ? "Stopping…"
+          : job.cachedSource || job.imageImport || job.archiveImport
+            ? "Stop & keep checkpoints"
+            : "Cancel preparation",
+    );
+    cancelBtn.disabled = job.state === "cancelling";
+    cancelBtn.onclick = async () => {
+      cancelBtn.disabled = true;
+      try {
+        await request(`/admin/preparations/${job.id}/cancel`, {});
+        await refresh();
+      } catch (e) {
+        el("message").textContent = String(e);
+        reportHostError(e, "Build queue");
+        cancelBtn.disabled = false;
+      }
+    };
+  }
+
+  const canDelete = ["cancelled", "failed", "deleting"].includes(job.state);
+  deleteBtn.hidden = !canDelete;
+  if (canDelete) updateDeleteButton(deleteBtn, job);
+}
+
 function jobs(values: PreparationJob[]) {
   exportJobs = values;
   const views = new Map<string, CompilerObservation>();
@@ -636,6 +1179,7 @@ function jobs(values: PreparationJob[]) {
             ? "failed"
             : "running"
         : j.state,
+      message: j.error ?? j.progress.message,
     })),
   );
   activeBuild = values.some((j) => ["running", "cancelling"].includes(j.state));
@@ -650,358 +1194,83 @@ function jobs(values: PreparationJob[]) {
   const identity = JSON.stringify([values, cachedSources]);
   if (identity === lastJobs) return;
   lastJobs = identity;
+
+  const allReady = values
+    .filter((j) => j.state === "ready" && j.manifest)
+    .map((j) => ({ id: j.id, manifest: j.manifest! }));
+
+  const readyItems: JobCardState[] = [];
+  const activeItems: JobCardState[] = [];
+  for (const job of values) {
+    const state: JobCardState = {
+      job,
+      view: views.get(job.id),
+      previousPasses: passHistories
+        .get(`${job.id}:${job.createdAt}`)
+        ?.previous(job.progress.stage),
+      allReady,
+    };
+    if (job.state === "ready" && job.manifest) readyItems.push(state);
+    else activeItems.push(state);
+  }
+
   const list = el("jobs"),
     library = el("library");
-  list.replaceChildren();
-  library.replaceChildren();
-  for (const job of values) {
-    const card = text("article", "", "preparation-card"),
-      heading = text("div", "", "preparation-card-heading");
-    const visibleState = job.checkpointParking
-      ? job.checkpointParking.phase === "parked"
-        ? "paused · NAS"
-        : "checkpoint transfer"
-      : job.state === "ready" && job.served === false
-        ? "retained"
-        : job.state;
-    card.dataset.state = job.checkpointParking ? "cancelled" : visibleState;
-    heading.append(
-      text("h3", job.name),
-      text("span", visibleState, "state-badge"),
-    );
-    card.append(heading);
-    if (job.workspace)
-      card.append(
-        text(
-          "p",
-          `${job.workspace.mode === "nas-assisted" ? "NAS-assisted build" : "Working disk"} · ${job.workspace.location.label} · ${job.workspace.reason === "low-space" ? "selected for extra space" : "preferred workspace"}`,
-          "quiet",
-        ),
-      );
-    if (job.state === "ready" && job.manifest) {
-      const m = job.manifest;
-      if (job.sourcePlan)
-        card.append(
-          text(
-            "p",
-            `OSM source: ${job.sourcePlan.region.name} · ${bytes(job.sourcePlan.bytes)} PBF`,
-            "quiet",
-          ),
-        );
-      card.append(
-        text(
-          "p",
-          `${bytes(job.size!)} · z${m.minZoom}–${m.maxZoom} · ${[...(m.tileLayers ?? []), ...(m.rasters ?? []).map((r) => r.name)].join(", ") || "no display geometry"}`,
-        ),
-        text("p", m.capabilities.join(" · "), "quiet"),
-      );
-      const links = document.createElement("div");
-      links.className = "host-actions";
-      for (const [label, url] of [
-        ...clientLinks({ maps: [job.id] }).map((link) => [
-          `${link.label} ↗`,
-          link.url,
-        ]),
-        ["Download .atlas", `/admin/maps/${job.id}.atlas`],
-        ["Capabilities ↗", `/admin/maps/${job.id}/api/capabilities`],
-      ]) {
-        const a = document.createElement("a");
-        a.href = url!;
-        a.textContent = label!;
-        if (label!.startsWith("Download")) a.download = job.name + ".atlas";
-        else {
-          a.target = "_blank";
-          a.rel = "noopener";
-        }
-        links.append(a);
-      }
-      if (m.capabilities.includes("source-objects")) {
-        const report = document.createElement("details");
-        report.append(text("summary", "Source retention report"));
-        let loaded = false;
-        report.ontoggle = () => {
-          if (!report.open || loaded) return;
-          loaded = true;
-          const body = text("p", "Reading report…", "quiet");
-          report.append(body);
-          void (async () => {
-            const reader = new AtlasReader(
-              new HttpSource(`/admin/maps/${job.id}.atlas`),
-            );
-            try {
-              await reader.open();
-              const c = await objectCatalog(reader);
-              body.textContent = `${c.count.toLocaleString()} retained objects · ${Object.entries(
-                c.report.counts,
-              )
-                .map(([k, n]) => `${n.toLocaleString()} ${k}`)
-                .join(" · ")}. Source completeness: unknown.`;
-              report.append(text("pre", JSON.stringify(c.report, null, 2)));
-            } catch (e) {
-              body.textContent = String(e);
-            } finally {
-              reader.dispose();
-            }
-          })();
-        };
-        card.append(report);
-      }
-      const publish = document.createElement("button");
-      publish.textContent = "Publish / retry Hashtree";
-      publish.onclick = () => void publishMap(job.id);
-      links.append(publish);
-      const details = document.createElement("details");
-      details.append(
-        text("summary", "Package manifest"),
-        text("pre", JSON.stringify(m, null, 2)),
-      );
-      const select = document.createElement("label"),
-        check = document.createElement("input");
-      select.className = "host-compose-select";
-      check.type = "checkbox";
-      check.checked = composition.has(job.id);
-      if (m.composition) {
-        check.disabled = true;
-        select.title =
-          "Already a combined file; compose its original members to export again";
-      }
-      check.onchange = () => {
-        if (check.checked) composition.add(job.id);
-        else composition.delete(job.id);
-        updateComposition();
-      };
-      select.append(check, text("span", `Compose ${job.name}`));
-      const actions = text("div", "", "host-actions host-card-actions");
-      const reuse = text("button", "Use as source") as HTMLButtonElement;
-      reuse.hidden = !!job.imageImport || !job.manifest.tileLayers?.length;
-      reuse.onclick = () => void chooseSource("atlas", `atlas:${job.id}`);
-      const serve = text(
-        "button",
-        job.served === false ? "Serve this revision again" : "Stop serving",
-      ) as HTMLButtonElement;
-      serve.onclick = async () => {
-        serve.disabled = true;
-        try {
-          await request("/admin/preparations/serve", {
-            id: job.id,
-            served: job.served === false,
-          });
-          await refresh();
-        } catch (e) {
-          serve.disabled = false;
-          serve.textContent = String(e);
-        }
-      };
-      const imagery = text("button", "Manage imagery") as HTMLButtonElement;
-      imagery.onclick = () =>
-        openRasterAmendment(
-          job,
-          [
-            { id: "demo", manifest: source! },
-            ...values
-              .filter((j) => j.state === "ready" && j.manifest)
-              .map((j) => ({ id: j.id, manifest: j.manifest! })),
-          ],
-          refresh,
-        );
-      imagery.hidden = !!m.composition;
-      actions.append(reuse, imagery, serve, deleteButton(job));
-      if (job.served === false) {
-        links.replaceChildren();
-        card.append(
-          text(
-            "p",
-            job.supersededBy
-              ? "Replaced by a newer revision. File retained locally; no longer advertised or served."
-              : "Not served. File retained locally.",
-            "quiet",
-          ),
-        );
-        check.disabled = true;
-      }
-      card.append(
-        links,
-        ...(m.composition
-          ? []
-          : [capabilityPanel(job, cachedSources, refresh)]),
-        details,
-        select,
-        actions,
-      );
-      library.append(card);
-    } else {
-      if (job.checkpointParking) {
-        const p = job.checkpointParking;
-        const bar = document.createElement("progress");
-        bar.max = p.total || 1;
-        bar.value = p.completed;
-        bar.setAttribute(
-          "aria-label",
-          `${p.phase} checkpoints for ${job.name}`,
-        );
-        card.append(
-          text(
-            "p",
-            p.phase === "parked"
-              ? "Build paused. Verified checkpoints are retained on the NAS. Restore them to the SSD before resuming."
-              : `${p.phase === "verifying" ? "Verifying the NAS copy" : p.phase === "error" ? "Checkpoint transfer needs attention" : "Copying checkpoints to the NAS"} · ${bytes(p.completed)} / ${bytes(p.total)}${p.total ? ` · ${((100 * p.completed) / p.total).toFixed(1)}%` : ""}`,
-          ),
-          bar,
-        );
-        if (p.error) card.append(text("p", p.error));
-        card.append(
-          text(
-            "p",
-            "Local data is reclaimed only after SHA-256 verification. Resume and delete remain locked until checkpoints are restored.",
-            "quiet",
-          ),
-        );
-        list.append(card);
-        continue;
-      }
-      if (["failed", "cancelled"].includes(job.state)) {
-        const resume = text(
-          "button",
-          job.cachedSource || job.imageImport || job.archiveImport
-            ? "Resume saved build"
-            : "Queue again",
-        ) as HTMLButtonElement;
-        resume.onclick = async () => {
-          resume.disabled = true;
-          try {
-            await request(`/admin/preparations/${job.id}/resume`, {});
-            await refresh();
-          } catch (e) {
-            el("message").textContent = String(e);
-            resume.disabled = false;
-          }
-        };
-        card.append(resume);
-      }
-      card.append(
-        text(
-          "p",
-          job.recovery?.nextAttemptAt
-            ? job.progress.message
-            : (job.error ?? job.progress.message),
-        ),
-      );
-      if (job.recovery?.nextAttemptAt)
-        card.append(
-          text(
-            "p",
-            `Retry scheduled ${new Date(job.recovery.nextAttemptAt).toLocaleString()}. You can stop this recovery with Remove from queue.`,
-            "quiet",
-          ),
-        );
-      if (job.recovery?.history.length) {
-        const history = document.createElement("details");
-        history.append(
-          text(
-            "summary",
-            `Recovery history · ${job.recovery.history.length} failures`,
-          ),
-        );
-        for (const attempt of job.recovery.history)
-          history.append(
-            text(
-              "p",
-              `${new Date(attempt.at).toLocaleString()} · ${attempt.action} · ${attempt.stage ?? "preparation"}${attempt.checkpointAt ? ` · checkpoint ${attempt.checkpointAt}` : ""}\n${attempt.error}`,
-            ),
-          );
-        card.append(history);
-      }
-      if (job.state === "running" || job.state === "cancelling") {
-        card.append(
-          buildProgressPanel(
-            job,
-            views.get(job.id),
-            passHistories
-              .get(`${job.id}:${job.createdAt}`)
-              ?.previous(job.progress.stage),
-          ),
-        );
-        const cancel = text(
-          "button",
-          job.state === "cancelling"
-            ? "Stopping…"
-            : job.cachedSource || job.imageImport || job.archiveImport
-              ? "Stop & keep checkpoints"
-              : "Cancel preparation",
-        ) as HTMLButtonElement;
-        cancel.disabled = job.state === "cancelling";
-        cancel.onclick = async () => {
-          cancel.disabled = true;
-          try {
-            await request(`/admin/preparations/${job.id}/cancel`, {});
-            await refresh();
-          } catch (e) {
-            el("message").textContent = String(e);
-            cancel.disabled = false;
-          }
-        };
-        card.append(cancel);
-      }
-      if (job.state === "queued") {
-        const cancel = text("button", "Remove from queue") as HTMLButtonElement;
-        cancel.onclick = async () => {
-          cancel.disabled = true;
-          try {
-            await request(`/admin/preparations/${job.id}/cancel`, {});
-            await refresh();
-          } catch (e) {
-            el("message").textContent = String(e);
-            cancel.disabled = false;
-          }
-        };
-        card.append(cancel);
-      }
-      if (["cancelled", "failed", "deleting"].includes(job.state))
-        card.append(deleteButton(job));
-      list.append(card);
-    }
-  }
-  if (!list.children.length)
-    list.append(
+
+  patchKeyedList(list, activeItems, {
+    key: (item) => item.job.id,
+    create: () => createBuildCard(),
+    update: updateBuildCard,
+    empty: () =>
       text(
         "p",
-        "No queued or running preparations. Add several areas; builds run one at a time and continue when you leave this page.",
+        "No queued or running preparations. Fast imports and excerpts run alongside long PBF builds and continue when you leave this page.",
         "quiet",
       ),
-    );
-  if (!library.children.length)
-    library.append(
+  });
+
+  patchKeyedList(library, readyItems, {
+    key: (item) => item.job.id,
+    create: createLibraryCard,
+    update: updateLibraryCard,
+    empty: () =>
       text(
         "p",
         "Your prepared excerpts will appear here, ready to serve and download.",
         "quiet",
       ),
-    );
-  el("library-count").textContent = String(
-    values.filter((j) => j.state === "ready").length,
-  ).padStart(2, "0");
+  });
+
+  setText(
+    el("library-count"),
+    String(readyItems.length).padStart(2, "0"),
+  );
 }
+
 async function refresh() {
   if (loading) return;
   loading = true;
   try {
-    const r = await fetch("/admin/preparations");
+    const r = await fetch("/admin/preparations", { cache: "no-store" });
+    if (r.status === 401) {
+      document.dispatchEvent(new Event("atlas-admin-auth-required"));
+      return;
+    }
     if (!r.ok) throw new Error(await r.text());
     const data = await r.json();
     // An optional read-only bridge can observe a compiler started before structured progress existed.
-    // Its absence is normal; a stale bridge never replaces the server's current job state.
     if (
       Date.now() >= nextObservationRead &&
       data.jobs.some((j: PreparationJob) => j.state === "running")
     ) {
       nextObservationRead = Date.now() + 15000;
       try {
-        const r = await fetch("/compiler-progress.json", {
+        const obs = await fetch("/compiler-progress.json", {
           signal: AbortSignal.timeout(2500),
         });
-        if (r.status === 404) nextObservationRead = Date.now() + 60000;
-        if (r.ok) {
-          const value = await r.json();
+        if (obs.status === 404) nextObservationRead = Date.now() + 60000;
+        if (obs.ok) {
+          const value = await obs.json();
           if (value.schema === 1 && Array.isArray(value.observations))
             observations = new Map(
               value.observations.map((v: CompilerObservation) => [v.id, v]),
@@ -1022,8 +1291,8 @@ async function refresh() {
       const previous = sourceValue();
       populateSources();
       if (initialized && sourceValue() !== previous) {
-        configureSource();
-        void switchPreview();
+        configureSource(true);
+        if (previewLoaded) void switchPreview();
       }
     }
     storage =
@@ -1041,13 +1310,21 @@ async function refresh() {
     return data;
   } catch (e) {
     el("message").textContent = String(e);
+    reportHostError(e, "Preparations");
   } finally {
     loading = false;
   }
 }
-function configureSource() {
+
+/** Configure checkboxes & defaults for the selected source.
+ * When `preserveEdits` is true (switching source types), preserve the user's map name & drawn polygon! */
+function configureSource(preserveEdits = false) {
   const current = scope(),
     a = current.available;
+  const previousChecked = new Map<string, boolean>();
+  if (preserveEdits) {
+    for (const [k, input] of fields) previousChecked.set(k, input.checked);
+  }
   for (const k of ["layers", "labels", "profiles", "queries", "features"])
     for (const row of el(k).querySelectorAll("label")) row.remove();
   fields.clear();
@@ -1057,7 +1334,7 @@ function configureSource() {
     ? (cachedSource()?.name ?? "No verified PBF yet")
     : remotePbf()
       ? "Geofabrik regional download"
-      : selectedManifest().name;
+      : (selectedManifest()?.name ?? "No Atlas map available");
   el("source-note").textContent = cached()
     ? "Extract any area covered by this file. The planet covers the world; a regional PBF only covers its region. No download is needed. Larger builds use disk-backed, resumable stages."
     : remotePbf()
@@ -1066,14 +1343,30 @@ function configureSource() {
   if (global() && !compilerReady)
     el("source-note").textContent +=
       " PBF tools (Osmium and Cargo) are unavailable on this server.";
-  el<HTMLInputElement>("name").value = global()
+
+  const nameInput = el<HTMLInputElement>("name");
+  const nextDefaultName = global()
     ? "My OSM excerpt"
-    : `${selectedManifest().name} excerpt`;
+    : `${selectedManifest()?.name ?? "Atlas"} excerpt`;
+  const currentName = nameInput.value.trim();
+  if (!preserveEdits || !currentName || currentName === lastAutoName) {
+    nameInput.value = nextDefaultName;
+  }
+  lastAutoName = nextDefaultName;
+
   for (const k of ["min", "max"]) {
     const input = el<HTMLInputElement>(k);
     input.min = String(current.minZoom);
     input.max = String(current.maxZoom);
-    input.value = String(k === "min" ? current.minZoom : current.maxZoom);
+    if (preserveEdits && input.value) {
+      const clamped = Math.max(
+        current.minZoom,
+        Math.min(current.maxZoom, Number(input.value)),
+      );
+      input.value = String(clamped);
+    } else {
+      input.value = String(k === "min" ? current.minZoom : current.maxZoom);
+    }
   }
   for (const [k, label] of [
     ["land", "Landscape"],
@@ -1082,20 +1375,22 @@ function configureSource() {
     ["railways", "Railways"],
     ["buildings", "Buildings & heights"],
     ["peaks", "Mountain geometry"],
-  ])
+  ]) {
+    const key = `layer-${k}`;
     checkbox(
       "layers",
-      `layer-${k}`,
+      key,
       label!,
       a.layers.includes(k as MapLayer),
-      true,
+      previousChecked.get(key) ?? true,
     );
+  }
   checkbox(
     "layers",
     "ocean",
     "Sea polygons · separate coastline snapshot",
     !!oceanSource && sourceValue().startsWith("cached:"),
-    true,
+    previousChecked.get("ocean") ?? true,
   );
   const oceanNote = text(
     "p",
@@ -1103,7 +1398,7 @@ function configureSource() {
       ? "Sea polygons fill the ocean around coasts and islands. They use the separate coastline snapshot; keep this checked for blue seas."
       : global()
         ? oceanSource
-          ? "Lakes and rivers are included above. For blue seas, use a retained PBF from Source files with Sea polygons enabled."
+          ? "Lakes and rivers are included above. For blue seas, use a retained PBF from Prepare → Source files & downloads with Sea polygons enabled."
           : "Lakes and rivers are included above. Blue seas need an assembled coastline source configured on this server; coastline lines alone do not fill the ocean."
         : "This excerpt reuses the source map’s water data. It includes sea fill only if the source map already contains it.",
   );
@@ -1116,35 +1411,49 @@ function configureSource() {
     ["streets", "Street names"],
     ["pois", "POI labels"],
   ])
-    checkbox("labels", k!, label!, a.labels, true);
+    checkbox("labels", k!, label!, a.labels, previousChecked.get(k!) ?? true);
   for (const [k, label] of [
     ["walking", "Walking"],
     ["cycling", "Cycling"],
     ["driving", "Driving"],
-  ])
+  ]) {
+    const key = `profile-${k}`;
     checkbox(
       "profiles",
-      `profile-${k}`,
+      key,
       label!,
       a.profiles.includes(k as TransportMode),
-      false,
+      previousChecked.get(key) ?? false,
     );
-  checkbox("queries", "search", "Location search", a.search, false);
+  }
+  checkbox(
+    "queries",
+    "search",
+    "Location search",
+    a.search,
+    previousChecked.get("search") ?? false,
+  );
   checkbox(
     "queries",
     "reverse",
     "Nearest street / reverse geocoding",
     a.reverse,
-    false,
+    previousChecked.get("reverse") ?? false,
   );
   checkbox(
     "queries",
     "ai-scene",
     "AI scene · bridges, islands & water relationships",
     !!a.aiScene,
-    false,
+    previousChecked.get("ai-scene") ?? false,
   );
-  checkbox("queries", "query-peaks", "Peak queries", a.peaks, false);
+  checkbox(
+    "queries",
+    "query-peaks",
+    "Peak queries",
+    a.peaks,
+    previousChecked.get("query-peaks") ?? false,
+  );
   for (const [k, label] of [
     ["water", "Lakes & water"],
     ["buildings", "Buildings"],
@@ -1159,27 +1468,41 @@ function configureSource() {
       "boundaries",
       "Administrative areas · countries, municipalities & districts",
     ],
-  ])
+  ]) {
+    const key = `feature-${k}`;
     checkbox(
       "features",
-      `feature-${k}`,
+      key,
       label!,
       a.featureKinds.includes(k as FeatureKind),
-      false,
+      previousChecked.get(key) ?? false,
     );
+  }
   el("global-controls").hidden = !remotePbf();
   el("britain").hidden = !global();
   el("fit").textContent = global() ? "Fit world" : "Fit source";
   const local = el<HTMLSelectElement>(
     "provider",
   ).querySelector<HTMLOptionElement>('option[value="local"]')!;
-  local.disabled = global();
-  if (global()) el<HTMLSelectElement>("provider").value = "openfreemap";
-  el<HTMLSelectElement>("preset").value = "view";
+  local.disabled = global() || !selectedManifest();
+  if (global() || !selectedManifest())
+    el<HTMLSelectElement>("provider").value = "openfreemap";
+  if (!preserveEdits) el<HTMLSelectElement>("preset").value = "view";
   sourcePlan = undefined;
   el("source-plan").textContent = "Draw an area to find its source.";
-  clear();
+  if (preserveEdits) {
+    if (polygonOutsideScope()) {
+      const msg =
+        "Preserved your drawn polygon, but it lies outside this Atlas map’s bounds. Switch back to a PBF source or draw a new area inside the blue dashed outline.";
+      el("message").textContent = msg;
+      reportHostNotice(msg, "Source changed");
+    }
+    update();
+  } else {
+    clear();
+  }
 }
+
 async function chooseSource(kind: string, value: string) {
   await refresh();
   document.querySelector<HTMLInputElement>(
@@ -1188,21 +1511,23 @@ async function chooseSource(kind: string, value: string) {
   populateSources();
   const select = el<HTMLSelectElement>("data-source");
   if (![...select.options].some((o) => o.value === value)) {
-    configureSource();
-    el("message").textContent = "This source is no longer available.";
+    configureSource(true);
+    const msg = "This source is no longer available.";
+    el("message").textContent = msg;
+    reportHostError(msg, "Build source");
     return;
   }
   select.value = value;
-  configureSource();
-  await switchPreview();
+  configureSource(true);
   showHostSection("prepare");
+  await switchPreview();
 }
-function deleteButton(job: PreparationJob) {
-  const button = text(
-    "button",
+
+function updateDeleteButton(button: HTMLButtonElement, job: PreparationJob) {
+  setText(
+    button,
     job.state === "ready" ? "Delete dataset…" : "Delete build…",
-    "host-danger",
-  ) as HTMLButtonElement;
+  );
   button.onclick = () => {
     pendingDelete = job;
     document.getElementById("dataset-delete-description")!.textContent =
@@ -1212,8 +1537,19 @@ function deleteButton(job: PreparationJob) {
       document.getElementById("dataset-delete-dialog") as HTMLDialogElement
     ).showModal();
   };
+}
+
+function deleteButton(job: PreparationJob) {
+  const button = text(
+    "button",
+    job.state === "ready" ? "Delete dataset…" : "Delete build…",
+    "host-danger",
+  ) as HTMLButtonElement;
+  button.type = "button";
+  updateDeleteButton(button, job);
   return button;
 }
+
 let pendingDelete: PreparationJob | undefined;
 function setupDeletion() {
   const dialog = document.getElementById(
@@ -1237,12 +1573,14 @@ function setupDeletion() {
     } catch (error) {
       document.getElementById("dataset-delete-error")!.textContent =
         String(error);
+      reportHostError(error, "Delete dataset");
     } finally {
       button.disabled = false;
     }
   };
 }
-export async function startBuilder() {
+
+export async function startBuilder(options: { lazyPreview?: boolean } = {}) {
   document.addEventListener("atlas-jobs-changed", () => void refresh());
   updateComposition();
   el("storage-refresh").onclick = async () => {
@@ -1257,29 +1595,37 @@ export async function startBuilder() {
   };
   const data = await refresh();
   if (!data) return;
-  source = data.source;
-  installedScope = { ...source, available: data.available };
+  source = data.source ?? null;
+  installedScope =
+    source && data.available
+      ? { ...source, available: data.available }
+      : null;
   globalScope = data.globalSource;
-  // A fresh installation has an Atlas sample, but no cached planet source.
-  if (!cachedSources.length)
+
+  // Choose sensible initial source kind (handles both base-map and cold-start empty-library modes).
+  if (!cachedSources.length) {
+    const initialKind = source || atlasSources.length ? "atlas" : "geofabrik";
     document.querySelector<HTMLInputElement>(
-      'input[name="build-source-kind"][value="atlas"]',
+      `input[name="build-source-kind"][value="${initialKind}"]`,
     )!.checked = true;
-  if (sourceKind() === "atlas")
+  }
+  if (sourceKind() === "atlas" && selectedManifest())
     el<HTMLSelectElement>("provider").value = "local";
   populateSources();
   const presetSelect = el<HTMLSelectElement>("preset");
+  presetSelect.replaceChildren();
   for (const group of ["World", "Your area"] as const) {
-    const options = document.createElement("optgroup");
-    options.label = group;
+    const groupEl = document.createElement("optgroup");
+    groupEl.label = group;
     for (const preset of PREPARATION_PRESETS.filter((p) => p.group === group))
-      options.append(new Option(preset.label, preset.id));
-    presetSelect.append(options);
+      groupEl.append(new Option(preset.label, preset.id));
+    presetSelect.append(groupEl);
   }
   presetSelect.append(new Option("Custom selection", "custom"));
   initialized = true;
-  configureSource();
+  configureSource(false);
   setupDeletion();
+
   for (const link of document.querySelectorAll<HTMLAnchorElement>(
     'a[href="#sources"]',
   ))
@@ -1291,8 +1637,8 @@ export async function startBuilder() {
   ))
     radio.onchange = async () => {
       populateSources();
-      configureSource();
-      await switchPreview();
+      configureSource(true);
+      if (previewLoaded) await switchPreview();
     };
   el("britain").onclick = () => {
     points = [
@@ -1335,7 +1681,9 @@ export async function startBuilder() {
       e = Math.min(b[2], s[2]),
       n = Math.min(b[3], s[3]);
     if (w >= e || south >= n) {
-      el("message").textContent = "This view is outside the installed source.";
+      const msg = "This view is outside the installed source.";
+      el("message").textContent = msg;
+      reportHostError(msg, "Area drawing");
       return;
     }
     points = [
@@ -1361,7 +1709,7 @@ export async function startBuilder() {
         )!.checked = true;
         populateSources();
         el<HTMLSelectElement>("data-source").value = `cached:${planet.id}`;
-        configureSource();
+        configureSource(true);
       }
       points = [
         [-180, -85],
@@ -1388,7 +1736,7 @@ export async function startBuilder() {
     el<HTMLInputElement>("compact-world").checked = !!preset.compactWorld;
     el<HTMLSelectElement>("preset").value = preset.id;
     update();
-    if (preset.world) await switchPreview();
+    if (preset.world && previewLoaded) await switchPreview();
   };
   for (const id of ["min", "max", "boundary-depth", "compact-world"])
     el(id).addEventListener("input", () => {
@@ -1419,18 +1767,19 @@ export async function startBuilder() {
           : {}),
       });
       el("message").textContent =
-        "Preparation queued. Builds run one at a time and continue when you leave this page. Add another area now.";
+        "Preparation queued. Fast jobs run concurrently with long PBF builds and continue when you leave this page.";
       await refresh();
     } catch (e) {
       el("message").textContent = String(e);
+      reportHostError(e, "Start preparation");
     } finally {
       submitting = false;
       update();
     }
   };
   el("data-source").onchange = async () => {
-    configureSource();
-    await switchPreview();
+    configureSource(true);
+    if (previewLoaded) await switchPreview();
   };
   document.addEventListener(
     "atlas-source-prepare",
@@ -1439,15 +1788,16 @@ export async function startBuilder() {
   );
   document.addEventListener("atlas-coverage-prepare", (event) => {
     void (async () => {
-      const request = (event as CustomEvent<CoverageRequest>).detail;
+      const req = (event as CustomEvent<CoverageRequest>).detail;
       await refresh();
+      await ensureBuilderPreview();
       const planet = cachedSources.find((s) => s.kind === "planet");
       await chooseSource(
         planet ? "cached" : "geofabrik",
         planet ? `cached:${planet.id}` : "global",
       );
       for (const field of fields.values()) field.checked = false;
-      const family = request.family;
+      const family = req.family;
       const keys = family.startsWith("tile:")
         ? [`layer-${family.slice(5)}`]
         : family.startsWith("routing:")
@@ -1475,15 +1825,16 @@ export async function startBuilder() {
         const field = fields.get(key);
         if (field && !field.disabled) field.checked = true;
       }
-      points = structuredClone(request.polygon);
+      points = structuredClone(req.polygon);
       closed = true;
       mode = null;
       el<HTMLInputElement>("name").value = `Coverage · ${family}`;
       el<HTMLSelectElement>("preset").value = "custom";
       el<HTMLInputElement>("min").value = "0";
       el<HTMLInputElement>("max").value = String(
-        family.startsWith("tile:") ? Math.min(16, request.zoom) : 16,
+        family.startsWith("tile:") ? Math.min(16, req.zoom) : 16,
       );
+      await ensureBuilderPreview();
       preview?.fitArea([
         Math.min(...points.map((p) => p[0])),
         Math.min(...points.map((p) => p[1])),
@@ -1495,6 +1846,7 @@ export async function startBuilder() {
         "Area and capability copied from coverage planning. Review the source and options before starting. A different source snapshot may not stitch with existing routing.";
     })().catch((e) => {
       el("message").textContent = String(e);
+      reportHostError(e, "Coverage transfer");
     });
   });
   el("form").addEventListener("input", update);
@@ -1512,8 +1864,9 @@ export async function startBuilder() {
       Math.abs(lat!) > 85 ||
       Math.abs(lon!) > 180
     ) {
-      el("message").textContent =
-        "Enter latitude, longitude; for example 43.735, 7.423.";
+      const msg = "Enter latitude, longitude; for example 43.735, 7.423.";
+      el("message").textContent = msg;
+      reportHostError(msg, "Coordinates");
       return;
     }
     preview?.focus([lon!, lat!]);
@@ -1557,23 +1910,28 @@ export async function startBuilder() {
     } catch (e) {
       sourcePlan = undefined;
       el("source-plan").textContent = String(e);
+      reportHostError(e, "Geofabrik source");
     } finally {
       checking = false;
       update();
     }
   };
-  await switchPreview();
+
+  // Lazy preview: only create MapLibre when #prepare tab is actually active!
+  if (!options.lazyPreview || activeHostTab() === "prepare") {
+    await switchPreview();
+  }
   if (
     new URL(location.href).searchParams.get("area") === "britain" &&
     cachedSource()?.kind === "planet"
   )
     el<HTMLButtonElement>("britain").click();
-  const poll = async () => {
-    if (!document.hidden) {
-      await refresh();
-      update();
-    }
-    setTimeout(() => void poll(), 1500);
+
+  // SSE push updates instead of a perpetual 1.5s polling loop!
+  const triggerRefresh = () => {
+    void refresh().then(() => update());
   };
-  void poll();
+  onAdminEvent("preparations", triggerRefresh);
+  onAdminEvent("sources", triggerRefresh);
+  onAdminEventsFallback(triggerRefresh);
 }

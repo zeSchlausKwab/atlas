@@ -1148,3 +1148,120 @@
 #fips[data-state="failed"] #fips-state::before {
   background: #c96343;
 }
+
+/* Host administration access bar & token sign-in panel. */
+.host-access-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+#host-auth-signout {
+  font-size: 12px;
+  padding: 6px 12px;
+}
+.host-auth-panel {
+  max-width: 540px;
+  margin: 20px 0 28px;
+  padding: 24px 28px;
+  border: 1px solid #c6d4df;
+  border-top: 3px solid #386d96;
+  border-radius: 10px;
+  background: #fffefa;
+  box-shadow: 0 6px 24px #345c7a12;
+}
+.host-auth-panel h2 {
+  margin: 0 0 8px;
+  font-size: 20px;
+}
+.host-auth-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 16px 0 10px;
+}
+.host-auth-form .host-field {
+  flex: 1 1 260px;
+}
+.host-auth-error {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: #9e452f;
+}
+
+/* Global dismissible error / notice toasts. */
+.host-toast-region {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: min(440px, calc(100vw - 32px));
+  pointer-events: none;
+}
+.host-toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 15px;
+  border-radius: 8px;
+  border: 1px solid #c9d4dc;
+  background: #fffefa;
+  color: var(--ink);
+  box-shadow: 0 10px 28px #263c4b24;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.host-toast-error {
+  border-color: #d9a08d;
+  border-left: 4px solid #b5472d;
+  background: #fff7f4;
+}
+.host-toast-notice {
+  border-color: #9db9d2;
+  border-left: 4px solid #386d96;
+  background: #f4f8fd;
+}
+.host-toast-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.host-toast-source {
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #8f3a25;
+}
+.host-toast-notice .host-toast-source {
+  color: #2f5b80;
+}
+.host-toast-count {
+  font: 600 11px var(--mono);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #eed2c8;
+  color: #8f3a25;
+}
+.host-page .host-toast-dismiss {
+  flex: 0 0 auto;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 18px;
+  line-height: 1;
+  padding: 0 4px;
+  cursor: pointer;
+}
+.host-page .host-toast-dismiss:hover {
+  background: #00000010;
+}

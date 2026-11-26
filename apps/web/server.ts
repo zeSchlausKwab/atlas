@@ -1,15 +1,25 @@
-import { chatProxy } from "./chat-proxy";
+import {
+  chatProxy,
+  type ChatProxyOptions,
+  type RequestServer,
+} from "./chat-proxy";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { staticFiles } from "../shared/static";
 import { serverAddress } from "../shared/urls";
+
 export function clientHandler(
   directory: string,
   serverUrl?: string,
   chatKey?: string,
   transport?: "fips" | "http",
+  chatOptions: Omit<ChatProxyOptions, "key"> = {},
 ) {
-  const chat = chatProxy({ key: chatKey });
+  const resolvedKey = chatKey?.trim() || undefined;
+  const chat = chatProxy({
+    ...chatOptions,
+    ...(resolvedKey ? { key: resolvedKey } : {}),
+  });
   const assets = staticFiles(directory);
   const config = serverUrl
     ? {
@@ -17,8 +27,8 @@ export function clientHandler(
         ...(transport ? { transport } : {}),
       }
     : undefined;
-  return async (request: Request) => {
-    const response = await chat(request);
+  return async (request: Request, server?: RequestServer) => {
+    const response = await chat(request, server);
     if (response) return response;
     const path = new URL(request.url).pathname;
     if (path === "/health" && request.method === "GET")
@@ -49,6 +59,7 @@ export function clientHandler(
     );
   };
 }
+
 if (import.meta.main) {
   const root = fileURLToPath(new URL("../../", import.meta.url));
   const dir = resolve(root, process.env.ATLAS_CLIENT_DIR ?? "dist/client");
@@ -61,7 +72,9 @@ if (import.meta.main) {
     fetch: clientHandler(
       dir,
       process.env.ATLAS_SERVER_URL,
-      process.env.DS_API_KEY,
+      process.env.ATLAS_CHAT_API_KEY?.trim() ||
+        process.env.DS_API_KEY?.trim() ||
+        undefined,
       process.env.ATLAS_CLIENT_TRANSPORT as "fips" | "http" | undefined,
     ),
   });

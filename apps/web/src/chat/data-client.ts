@@ -4,6 +4,7 @@ import type {
   AtlasReader,
   ReadEvent,
 } from "../../../../packages/format/src/reader";
+
 export class ChatDataClient {
   private worker = new Worker("/chat-data-worker.js", { type: "module" });
   private sequence = 0;
@@ -22,9 +23,11 @@ export class ChatDataClient {
   mode: "device" | "server" = "device";
   serverIndex = 0;
   readonly servers: Array<RemoteChatData | undefined>;
+
   get server() {
     return this.servers[this.serverIndex];
   }
+
   async configure(
     mode: "device" | "server",
     index: number,
@@ -42,6 +45,7 @@ export class ChatDataClient {
     this.serverIndex = index;
     this.mode = mode;
   }
+
   constructor(
     readonly readers: AtlasReader[],
     readonly offline: () => boolean,
@@ -86,12 +90,17 @@ export class ChatDataClient {
       })),
     });
   }
+
   private async read(m: any) {
-    const reader = this.readers[m.source],
-      job = this.jobs.get(m.job);
+    const reader = this.readers[m.source];
+    const job = m.job ? this.jobs.get(m.job) : undefined;
+    const activeSignal = job
+      ? AbortSignal.any([job.signal, this.lifetime.signal])
+      : this.lifetime.signal;
     try {
-      if (!reader || !job) throw new Error("Map request expired");
-      job.signal.throwIfAborted();
+      if (!reader || (m.job ? !job : this.jobs.size === 0))
+        throw new Error("Map request expired");
+      activeSignal.throwIfAborted();
       let value: unknown;
       if (m.method === "range") {
         const [a, b] = m.args;
@@ -103,17 +112,13 @@ export class ChatDataClient {
           b > reader.index.header.fileLength
         )
           throw new Error("Invalid map byte request");
-        value = await reader.source.read(
-          a,
-          b,
-          AbortSignal.any([job.signal, this.lifetime.signal]),
-        );
+        value = await reader.source.read(a, b, activeSignal);
       } else {
         const store = reader.options.store;
         if (!store) throw new Error("Persistent cache unavailable");
         if (m.method === "getIndex") value = await store.getIndex(m.args[0]);
         else if (m.method === "putIndex") {
-          job.signal.throwIfAborted();
+          activeSignal.throwIfAborted();
           await store.putIndex(m.args[0], m.args[1]);
         } else {
           const [snapshot, block, bytes] = m.args;
@@ -121,7 +126,7 @@ export class ChatDataClient {
             throw new Error("Cache snapshot mismatch");
           if (m.method === "get") value = await store.get(snapshot, block);
           else if (m.method === "put") {
-            job.signal.throwIfAborted();
+            activeSignal.throwIfAborted();
             await store.put(snapshot, block, bytes);
           } else if (m.method === "keys") value = await store.keys(snapshot);
           else throw new Error("Unknown cache request");
@@ -138,6 +143,7 @@ export class ChatDataClient {
         });
     }
   }
+
   async call(
     name: string,
     input: unknown,
@@ -179,6 +185,7 @@ export class ChatDataClient {
       });
     });
   }
+
   destroy(message = "Map session closed") {
     for (const server of this.servers) void server?.close();
     this.lifetime.abort();

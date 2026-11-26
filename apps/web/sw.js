@@ -6,10 +6,12 @@ const writes = new Set();
 
 const SHELL = /*__ATLAS_SW_SHELL__*/ [
   "/",
-  "/styles.css",
+  "/tokens.css",
+  "/client.css",
   "/atlas-meridian.svg",
   "/client-config.json",
   "/main.js",
+  "/mesh-worker.js",
   "/offline-worker.js",
   "/acquisition-worker.js",
   "/routing-worker.js",

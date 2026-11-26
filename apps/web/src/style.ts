@@ -82,8 +82,9 @@ export class StyleControls {
       if (map) map.zoom = Math.max(map.zoom, 17);
       this.applyScene();
     };
-    el("scene-flat").onclick = () => this.reset();
-    el("reset-view").onclick = () => this.reset();
+    el("scene-flat").onclick = () => this.reset(true);
+    // Interactive north-reset compass smoothly resets bearing & pitch to 0.
+    el("reset-view").onclick = () => this.reset(false);
     el<HTMLInputElement>("scene-extrude").onchange = (e) => {
       this.scene.extrude = (e.target as HTMLInputElement).checked;
       this.applyScene();
@@ -135,8 +136,19 @@ export class StyleControls {
     this.save();
     this.sync();
   }
-  private reset() {
-    this.scene = { ...this.scene, pitch: 0, bearing: 0, extrude: false };
+  private reset(resetExtrude: boolean) {
+    const activeMap = this.map();
+    if (activeMap?.resetViewSmooth) {
+      activeMap.resetViewSmooth(resetExtrude);
+      document.dispatchEvent(new Event("atlas-view-change"));
+      return;
+    }
+    this.scene = {
+      ...this.scene,
+      pitch: 0,
+      bearing: 0,
+      extrude: resetExtrude ? false : this.scene.extrude,
+    };
     this.applyScene();
   }
   private save() {
@@ -216,12 +228,23 @@ export class StyleControls {
             ? `${Math.round(value * 100)}%`
             : `${value.toFixed(2)}×`;
     }
-    const compass = document.querySelector<HTMLElement>(".compass")!;
-    compass.style.transform = `rotate(${-this.scene.bearing}deg)`;
+    const aligned =
+      Math.abs(this.scene.pitch) < 0.5 && Math.abs(this.scene.bearing) < 0.5;
+    const resetBtn = el("reset-view");
+    resetBtn.hidden = aligned;
+    resetBtn.setAttribute(
+      "aria-label",
+      aligned
+        ? "North up, top-down"
+        : `Reset to north-up, top-down (${Math.round(this.scene.pitch)}° tilt, ${Math.round(this.scene.bearing)}° bearing)`,
+    );
+    const compass = document.querySelector<HTMLElement>(".compass");
+    if (compass) {
+      compass.style.transform = `rotate(${-this.scene.bearing}deg)`;
+    }
     el<HTMLInputElement>("scene-extrude").checked = this.scene.extrude;
     el("scene-orientation").textContent =
       `${Math.round(this.scene.pitch)}° tilt · ${Math.round(this.scene.bearing)}° bearing`;
     el("scene-badge").hidden = !this.scene.extrude;
-    el("reset-view").setAttribute("aria-label", "Reset to top-down, north up");
   }
 }

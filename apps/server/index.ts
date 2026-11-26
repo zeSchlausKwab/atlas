@@ -3,13 +3,19 @@ import { Federation } from "./federation";
 import { ArchiveUploads } from "./archive-uploads";
 import { IMAGE_MAX_BYTES } from "../../packages/raster/src/image-plan";
 import { limitedBody } from "./request-body";
-import { MapDiscovery } from "./discovery";
+import { MapDiscovery, type DiscoveryPeerData } from "./discovery";
 import type { MapOffer } from "../../packages/format/src/catalog";
 import { SourceCache } from "./source-cache";
-import { adminAccess, ADMIN_DENIED } from "./admin-access";
+import {
+  adminAccess,
+  ADMIN_DENIED,
+  ADMIN_AUTH_REQUIRED,
+  unauthorizedResponse,
+} from "./admin-access";
+import { AdminEventBus } from "./admin-events";
 import { Preparations } from "./preparations";
 import { HostedLibrary } from "./library";
-import { buildPlugins, loadPlugins } from "../../scripts/plugins";
+import { resolvePlugins, loadPlugins } from "../../scripts/plugins";
 import { OperationHost } from "../../packages/operations/src/host";
 import { hostPolicy } from "./policy";
 import { startContextVM } from "./contextvm";
@@ -18,48 +24,79 @@ import { fileURLToPath } from "node:url";
 import init from "../../packages/routing/pkg/atlas_routing_wasm";
 import { AtlasReader } from "../../packages/format/src/reader";
 import { AtlasEngine } from "../../packages/operations/src/index";
-import { createApiHandler } from "./api";
+import { createApiHandler, installChatSessionPool } from "./api";
 import { servePackage } from "./ranges";
 import { PackageSource } from "./package-source";
 import { staticFiles } from "../shared/static";
 import { serverAddress } from "../shared/urls";
 import { corsPolicy, publicCors } from "./cors";
+
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const dataDir = resolve(root, process.env.ATLAS_DATA_DIR ?? "data");
-const mapPath = process.env.ATLAS_FILE
-  ? resolve(root, process.env.ATLAS_FILE)
-  : resolve(
-      dataDir,
-      (await Bun.file(resolve(dataDir, "vienna-plus.atlas")).exists())
-        ? "vienna-plus.atlas"
-        : (await Bun.file(resolve(dataDir, "liechtenstein.atlas")).exists())
-          ? "liechtenstein.atlas"
-          : "local-demo.atlas",
+
+async function resolveInitialMapPath(): Promise<string | undefined> {
+  if (process.env.ATLAS_FILE && process.env.ATLAS_FILE.trim()) {
+    const explicit = resolve(root, process.env.ATLAS_FILE.trim());
+    if (await Bun.file(explicit).exists()) return explicit;
+    if (process.env.ATLAS_REQUIRE_BASE_MAP === "1")
+      throw new Error(
+        `Missing map: ${explicit}. Run bun run setup, or unset ATLAS_FILE to start with an empty library.`,
+      );
+    console.warn(
+      `Configured ATLAS_FILE not found (${explicit}); starting in cold-start empty library mode.`,
     );
-if (!(await Bun.file(mapPath).exists()))
-  throw new Error(
-    `Missing map: ${mapPath}. Run bun run setup, or set ATLAS_FILE to an existing .atlas file.`,
-  );
-const snapshot = await PackageSource.open(mapPath);
-const etag = snapshot.etag;
-const pluginAssets = await buildPlugins(root);
+    return undefined;
+  }
+  for (const candidate of [
+    "vienna-plus.atlas",
+    "liechtenstein.atlas",
+    "local-demo.atlas",
+  ]) {
+    const p = resolve(dataDir, candidate);
+    if (await Bun.file(p).exists()) return p;
+  }
+  return undefined;
+}
+
+const mapPath = await resolveInitialMapPath();
+const snapshot = mapPath ? await PackageSource.open(mapPath) : undefined;
+const etag = snapshot?.etag ?? null;
+
+// Load verified pre-built local plugins instead of running Bun.build on boot;
+// only rebuild when explicitly requested in dev (ATLAS_REBUILD_PLUGINS=1).
+const pluginAssets = await resolvePlugins(root, {
+  rebuild: process.env.ATLAS_REBUILD_PLUGINS === "1",
+  allowBuildIfMissing: process.env.ATLAS_ALLOW_PLUGIN_BUILD !== "0",
+});
 const plugins = await loadPlugins(root, pluginAssets);
-const engine = new AtlasEngine(
-  await new AtlasReader(snapshot).open(),
-  async () =>
-    init({
-      module_or_path: await Bun.file(
-        resolve(root, "packages/routing/pkg/atlas_routing_wasm_bg.wasm"),
-      ).arrayBuffer(),
-    }),
-);
-for (const p of plugins) engine.registry.register(p.plugin, p.implementation);
-const host = new OperationHost(engine);
-let cvm: Awaited<ReturnType<typeof startContextVM>>;
+
+const routingWasmLoader = async () =>
+  init({
+    module_or_path: await Bun.file(
+      resolve(root, "packages/routing/pkg/atlas_routing_wasm_bg.wasm"),
+    ).arrayBuffer(),
+  });
+
+const engine = snapshot
+  ? new AtlasEngine(await new AtlasReader(snapshot).open(), routingWasmLoader)
+  : undefined;
+if (engine) {
+  for (const p of plugins) engine.registry.register(p.plugin, p.implementation);
+  installChatSessionPool(engine);
+}
+const host = engine ? new OperationHost(engine) : undefined;
+let cvm: Awaited<ReturnType<typeof startContextVM>> | undefined;
+
 const access = adminAccess(
   process.env.ATLAS_ADMIN_ORIGINS,
   process.env.ATLAS_ADMIN_SUBNETS,
+  {
+    token: process.env.ATLAS_ADMIN_TOKEN,
+    sessionSecret: process.env.ATLAS_ADMIN_SESSION_SECRET,
+  },
 );
+const eventBus = new AdminEventBus(access);
+
 let onPolicyChange: (() => void) | undefined;
 const policy = await hostPolicy(
   host,
@@ -68,93 +105,100 @@ const policy = await hostPolicy(
     : resolve(dataDir, "host-policy.json"),
   () => {
     onPolicyChange?.();
+    eventBus.emit("policy", { reason: "updated", immediate: true });
     void cvm?.sendToolListChanged().catch(console.error);
   },
   access,
 );
-cvm = await startContextVM(host);
-const api = createApiHandler(engine, host);
+cvm = host ? await startContextVM(host) : undefined;
+const api = engine && host ? createApiHandler(engine, host) : undefined;
+
 const preparations = await Preparations.open(
   resolve(dataDir, "hosted"),
   mapPath,
-  engine.reader.index.manifest,
+  engine?.reader.index.manifest,
   access,
 );
+preparations.onChange = (reason, immediate, id) => {
+  eventBus.emit("preparations", { reason, immediate, id });
+};
+
 const archiveUploads = await ArchiveUploads.open(
   resolve(dataDir, "imports"),
   preparations,
   access,
 );
+archiveUploads.onChange = (reason, immediate) => {
+  eventBus.emit("uploads", { reason, immediate });
+};
+
 const sourceCache = new SourceCache(
   resolve(dataDir, "sources"),
   access,
   process.env.ATLAS_SOURCE_SYSTEMD === "1",
 );
+sourceCache.onChange = (reason, immediate) => {
+  eventBus.emit("sources", { reason, immediate });
+};
 sourceCache.beforeDelete = (id) => preparations.assertSourceUnused(id);
 sourceCache.startQueue();
+
 const library = new HostedLibrary(preparations, (reader) => {
-  const child = new AtlasEngine(reader, async () =>
-    init({
-      module_or_path: await Bun.file(
-        resolve(root, "packages/routing/pkg/atlas_routing_wasm_bg.wasm"),
-      ).arrayBuffer(),
-    }),
-  );
+  const child = new AtlasEngine(reader, routingWasmLoader);
   for (const p of plugins) child.registry.register(p.plugin, p.implementation);
-  for (const id of engine.registry.disabledIds)
+  for (const id of policy.disabledIds())
     if (child.registry.describe(id)) child.registry.setEnabled(id, false);
   return child;
 });
 onPolicyChange = () => {
-  void library.applyPolicy(engine.registry.disabledIds).catch(console.error);
+  void library.applyPolicy(policy.disabledIds()).catch(console.error);
 };
+
+const allServedMaps = (): Array<{
+  id: string;
+  path: string;
+  offer: MapOffer;
+}> => [
+  ...(snapshot && engine && mapPath
+    ? [
+        {
+          id: "demo",
+          path: mapPath,
+          offer: {
+            id: "demo",
+            url: "/maps/demo.atlas",
+            api: "/api",
+            bytes: snapshot.size,
+            manifest: engine.reader.index.manifest,
+          },
+        },
+      ]
+    : []),
+  ...preparations.catalog().map((m) => ({
+    id: m.id,
+    path: preparations.path(m.id),
+    offer: m as MapOffer,
+  })),
+];
 
 const discovery = await MapDiscovery.open(
   resolve(dataDir, "hashtree"),
   access,
-  () => [
-    {
-      id: "demo",
-      path: mapPath,
-      offer: {
-        id: "demo",
-        url: "/maps/demo.atlas",
-        api: "/api",
-        bytes: snapshot.size,
-        manifest: engine.reader.index.manifest,
-      },
-    },
-    ...preparations.catalog().map((m) => ({
-      id: m.id,
-      path: preparations.path(m.id),
-      offer: m as MapOffer,
-    })),
-  ],
+  allServedMaps,
 );
+discovery.onChange = (reason, immediate) => {
+  eventBus.emit("discovery", { reason, immediate });
+};
 
 const federation = await Federation.open(
   resolve(dataDir, "federation"),
   access,
-  () => [
-    {
-      id: "demo",
-      path: mapPath,
-      offer: {
-        id: "demo",
-        url: "/maps/demo.atlas",
-        api: "/api",
-        bytes: snapshot.size,
-        manifest: engine.reader.index.manifest,
-      },
-    },
-    ...preparations.catalog().map((m) => ({
-      id: m.id,
-      path: preparations.path(m.id),
-      offer: m as MapOffer,
-    })),
-  ],
+  allServedMaps,
   archiveUploads,
 );
+federation.onChange = (reason, immediate) => {
+  eventBus.emit("federation", { reason, immediate });
+};
 
 const releaseLibrary = preparations.beforeDelete;
 preparations.beforeDelete = async (id) => {
@@ -171,10 +215,11 @@ const fips = await FipsHosting.open({
   discovery,
   access,
   keyPath: process.env.ATLAS_FIPS_KEY_PATH,
-  rpc: mapRpcHandler(discovery, async (request) =>
+  rpc: mapRpcHandler(discovery, async (request, remoteAddress) =>
     new URL(request.url).pathname.startsWith("/maps/demo/api/")
-      ? api(request)
-      : library.handle(request),
+      ? (api?.(request, remoteAddress) ??
+        Response.json({ error: "No base map loaded" }, { status: 404 }))
+      : library.handle(request, { remoteAddress }),
   ),
 });
 
@@ -185,14 +230,14 @@ const clientUrl = serverAddress(
   process.env.ATLAS_CLIENT_URL ?? "http://127.0.0.1:5173/",
 );
 const origins = corsPolicy(process.env.ATLAS_CORS_ORIGINS ?? "*");
-const server = Bun.serve<{
-  subscriptions: Map<string, Record<string, unknown>[]>;
-}>({
+const nostrOrigins = corsPolicy(
+  process.env.ATLAS_NOSTR_ORIGINS ?? process.env.ATLAS_CORS_ORIGINS ?? "*",
+);
+
+const server = Bun.serve<DiscoveryPeerData>({
   hostname: process.env.HOST ?? "127.0.0.1",
   port: Number(process.env.PORT ?? 3100),
   maxRequestBodySize: IMAGE_MAX_BYTES + 16384,
-  // Opening a large hosted package verifies its hash before responding.
-  // Bun's 10-second default otherwise drops that first request mid-verification.
   idleTimeout: 120,
   websocket: discovery.websocket,
   async fetch(request, bunServer) {
@@ -218,13 +263,27 @@ const server = Bun.serve<{
         return Response.json({ error: "Request too large" }, { status: 413 });
       }
     }
-    if (new URL(request.url).pathname === "/nostr") {
-      if (bunServer.upgrade(request, { data: { subscriptions: new Map() } }))
+    if (pathname === "/nostr") {
+      const rejected = discovery.validateUpgrade(
+        request,
+        remoteAddress,
+        nostrOrigins,
+      );
+      if (rejected) return rejected;
+      if (
+        bunServer.upgrade(request, {
+          data: { subscriptions: new Map(), remoteAddress },
+        })
+      )
         return;
       return new Response("Nostr WebSocket endpoint", { status: 426 });
     }
     return publicCors(request, origins, async () => {
       const path = new URL(request.url).pathname;
+      const authResponse = await access.handleAuth(request, remoteAddress);
+      if (authResponse) return authResponse;
+      if (path === "/admin/events")
+        return eventBus.handle(request, remoteAddress);
       if (
         path.startsWith("/admin/") &&
         request.method !== "GET" &&
@@ -257,7 +316,6 @@ const server = Bun.serve<{
           {
             headers: {
               "Cache-Control": "no-store",
-              "Access-Control-Allow-Origin": "*",
             },
           },
         );
@@ -277,30 +335,52 @@ const server = Bun.serve<{
       const localMap = path.match(
         /^\/admin\/maps\/(demo|[a-f0-9-]{36})(\.atlas|\/api\/capabilities)$/,
       );
-      if (localMap && request.method === "GET") {
+      if (localMap && ["GET", "HEAD", "OPTIONS"].includes(request.method)) {
         if (!access(request, remoteAddress))
-          return Response.json(
-            { error: "Administration denied" },
-            { status: 403 },
+          return unauthorizedResponse(
+            access,
+            request,
+            remoteAddress,
+            ADMIN_DENIED,
+            true,
           );
         const internal = new URL(request.url);
         internal.pathname = path.replace("/admin/maps/", "/maps/");
         const localRequest = new Request(internal, request);
-        if (localMap[1] === "demo")
+        if (localMap[1] === "demo") {
+          if (!snapshot || !etag || !api)
+            return Response.json(
+              { error: "No base map loaded" },
+              { status: 404, headers: { "Cache-Control": "no-store" } },
+            );
           return localMap[2] === ".atlas"
-            ? servePackage(localRequest, snapshot, etag)
-            : api(localRequest);
+            ? servePackage(localRequest, snapshot, etag, { cors: false })
+            : api(localRequest, remoteAddress);
+        }
         return (
-          (await library.handle(localRequest)) ??
-          new Response("Map not found", { status: 404 })
+          (await library.handle(localRequest, {
+            cors: false,
+            remoteAddress,
+          })) ?? new Response("Map not found", { status: 404 })
         );
       }
-      const hosted = await library.handle(request);
+      const hosted = await library.handle(request, { remoteAddress });
       if (hosted) return hosted;
       if (path === "/admin/operations") return policy(request, remoteAddress);
-      if (path.startsWith("/api/") || path.startsWith("/maps/demo/api/"))
-        return api(request);
+      if (path.startsWith("/api/") || path.startsWith("/maps/demo/api/")) {
+        if (!api)
+          return Response.json(
+            { error: "No base map loaded" },
+            { status: 404, headers: { "Cache-Control": "no-store" } },
+          );
+        return api(request, remoteAddress);
+      }
       if (path === "/maps/demo.atlas") {
+        if (!snapshot || !etag)
+          return Response.json(
+            { error: "No base map loaded" },
+            { status: 404, headers: { "Cache-Control": "no-store" } },
+          );
         try {
           await snapshot.assertUnchanged();
           return servePackage(request, snapshot, etag);
@@ -313,9 +393,10 @@ const server = Bun.serve<{
           ok: true,
           service: "atlas-server",
           release: process.env.ATLAS_RELEASE ?? null,
-          bytes: snapshot.size,
+          baseMap: !!snapshot,
+          bytes: snapshot?.size ?? 0,
           etag,
-          name: engine.reader.index.manifest.name,
+          name: engine?.reader.index.manifest.name ?? null,
           contextvm: !!cvm,
           fips: fips.status().state,
           httpDelivery: fips.httpEnabled,
@@ -329,7 +410,10 @@ const server = Bun.serve<{
           clientUrl,
           health: "/health",
         });
-      if (path === "/host-config.json" && request.method === "GET")
+      if (path === "/host-config.json" && request.method === "GET") {
+        const netAllowed = access.networkAllowed(request, remoteAddress);
+        const authed = access.isAuthenticated(request);
+        const allowed = netAllowed && authed;
         return Response.json(
           {
             clientUrl,
@@ -339,15 +423,24 @@ const server = Bun.serve<{
             },
             delivery: { fips: fips.settings.enabled, http: fips.httpEnabled },
             administration: {
-              allowed: access(request, remoteAddress),
-              message: ADMIN_DENIED,
-              mode: process.env.ATLAS_ADMIN_ORIGINS
-                ? "Local and trusted LAN administration"
-                : "Local administration",
+              allowed,
+              networkAllowed: netAllowed,
+              authRequired: access.authRequired,
+              authenticated: netAllowed && authed,
+              message:
+                netAllowed && !authed ? ADMIN_AUTH_REQUIRED : ADMIN_DENIED,
+              mode: access.authRequired
+                ? access.hasLanPolicy
+                  ? "Authenticated local & LAN administration"
+                  : "Authenticated local administration"
+                : process.env.ATLAS_ADMIN_ORIGINS
+                  ? "Local and trusted LAN administration"
+                  : "Local administration",
             },
           },
           { headers: { "Cache-Control": "no-store" } },
         );
+      }
       if (path === "/favicon.ico") return new Response(null, { status: 204 });
       return (
         (await hostAssets(request, path === "/host" ? "/index.html" : path)) ??
@@ -356,6 +449,7 @@ const server = Bun.serve<{
     });
   },
 });
+
 // Resolve ephemeral ports before publishing optional HTTP providers.
 const advertisedOrigin =
   process.env.ATLAS_PUBLIC_URL ??
@@ -364,11 +458,17 @@ await fips.updateOrigin(advertisedOrigin);
 if (process.env.ATLAS_DISCOVERY_AUTO !== "0")
   discovery.startAutomatic(advertisedOrigin);
 console.log(
-  `ATLAS server → ${server.url}\nPackage: ${mapPath} (${(snapshot.size / 1024 / 1024).toFixed(2)} MiB)\nServing a pinned file descriptor; restart to load a regenerated package.`,
+  snapshot && mapPath
+    ? `ATLAS server → ${server.url}\nPackage: ${mapPath} (${(snapshot.size / 1024 / 1024).toFixed(2)} MiB)\nServing a pinned file descriptor; restart to load a regenerated package.`
+    : `ATLAS server → ${server.url}\nCold-start mode: empty library (no base .atlas loaded). Use /host or /admin/* to prepare or import maps.`,
 );
 
-for (const signal of ["SIGINT", "SIGTERM"] as const)
-  process.on(signal, async () => {
+let shutdownPromise: Promise<void> | undefined;
+function gracefulShutdown(signal: "SIGINT" | "SIGTERM") {
+  if (shutdownPromise) return;
+  shutdownPromise = (async () => {
+    console.log(`Received ${signal}; shutting down cleanly…`);
+    eventBus.close();
     await fips.close();
     await federation.close();
     await discovery.close();
@@ -377,7 +477,16 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
     await library.close();
     await cvm?.close();
     await server.stop(true);
-    engine.destroy();
-    await snapshot.close();
-    process.exit(0);
-  });
+    engine?.destroy();
+    await snapshot?.close();
+  })()
+    .catch((error) => {
+      console.error("Shutdown error:", error);
+    })
+    .finally(() => {
+      process.exit(0);
+    });
+}
+
+for (const signal of ["SIGINT", "SIGTERM"] as const)
+  process.on(signal, () => gracefulShutdown(signal));

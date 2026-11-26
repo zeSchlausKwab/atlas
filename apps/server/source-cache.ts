@@ -10,7 +10,14 @@ import { WORLD_SOURCE } from "../../packages/provisioning/src/global-source";
 import { validateSelectionScope } from "../../packages/provisioning/src/selection";
 import { mkdir, readdir, rename } from "node:fs/promises";
 import { join } from "node:path";
-import { adminAccess, ADMIN_DENIED, type AdminAccess } from "./admin-access";
+import {
+  adminAccess,
+  ADMIN_DENIED,
+  isSameOriginMutation,
+  unauthorizedResponse,
+  type AdminAccess,
+} from "./admin-access";
+import type { AdminEventBus } from "./admin-events";
 import {
   inspectSource,
   partialSize,
@@ -21,17 +28,26 @@ import {
 } from "../../packages/provisioning/src/source-cache";
 import { readStorage } from "./storage";
 export class SourceCache {
+  onChange?: (reason: string, immediate?: boolean) => void;
   private regions = new PbfSources();
   private plans = new Map<string, CachedSource>();
   private children = new Map<string, Bun.Subprocess>();
   private busy = false;
   private queueTimer?: ReturnType<typeof setInterval>;
   private closing = false;
+  private events?: AdminEventBus;
   constructor(
     readonly directory: string,
     private access: AdminAccess = adminAccess(),
     private systemd = false,
   ) {}
+  setEventBus(events: AdminEventBus) {
+    this.events = events;
+  }
+  private notify(reason: string, id?: string, immediate = true) {
+    this.events?.emit("sources", { reason, id, immediate });
+    this.onChange?.(reason, immediate);
+  }
   beforeDelete?: (id: string) => Promise<void>;
   async delete(id: string) {
     if (this.busy)
@@ -65,6 +81,7 @@ export class SourceCache {
       return { deleted: id };
     } finally {
       this.busy = false;
+      this.onChange?.("deleted", true);
     }
   }
   startQueue() {
@@ -289,7 +306,10 @@ export class SourceCache {
             stderr: "ignore",
           });
           this.children.set(source.id, p);
-          void p.exited.finally(() => this.children.delete(source.id));
+          void p.exited.finally(() => {
+            this.children.delete(source.id);
+            this.onChange?.("worker-exited", true);
+          });
         }
       } catch (e) {
         job.state = "failed";
@@ -297,6 +317,7 @@ export class SourceCache {
         await Bun.write(record, JSON.stringify(job));
         throw e;
       }
+      this.onChange?.("launched", true);
       return job;
     } finally {
       this.busy = false;
@@ -308,7 +329,8 @@ export class SourceCache {
         status,
         headers: { "Cache-Control": "no-store" },
       });
-    if (!this.access(request, peer)) return json({ error: ADMIN_DENIED }, 403);
+    if (!this.access(request, peer))
+      return unauthorizedResponse(this.access, request, peer, ADMIN_DENIED, true);
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/admin/sources/europe") {
       try {
@@ -354,14 +376,17 @@ export class SourceCache {
       });
     if (
       request.method !== "POST" ||
-      request.headers.get("Origin") !== url.origin ||
+      !isSameOriginMutation(this.access, request) ||
       request.headers.get("Content-Type") !== "application/json"
     )
       return json({ error: "Same-origin JSON request required" }, 403);
     try {
       const body = await request.json();
-      if (url.pathname === "/admin/sources/delete")
-        return json(await this.delete(body.id));
+      if (url.pathname === "/admin/sources/delete") {
+        const res = await this.delete(body.id);
+        this.notify("deleted", body.id);
+        return json(res);
+      }
       if (url.pathname === "/admin/sources/location") {
         if (this.busy) throw new Error("A source action is already running");
         if (typeof body.path !== "string" || body.path.length > 2048)
@@ -384,6 +409,7 @@ export class SourceCache {
           })
           .finally(() => {
             this.busy = false;
+            this.onChange?.("location", true);
           });
         return json(
           {
@@ -436,26 +462,25 @@ export class SourceCache {
         const source = this.plans.get(body.id);
         if (!source || Date.now() - Date.parse(source.inspectedAt) > 150000)
           throw new Error("Check the source again before starting");
-        return json(
-          await this.launch({
-            ...source,
-            allowStorageRisk: body.allowStorageRisk ?? false,
-          }),
-          202,
-        );
+        const started = await this.launch({
+          ...source,
+          allowStorageRisk: body.allowStorageRisk ?? false,
+        });
+        this.notify("started", source.id);
+        return json(started, 202);
       }
       if (!/^[a-f0-9]{32}$/.test(body.id ?? ""))
         throw new Error("Invalid source ID");
       const job = (await this.list()).find((j) => j.id === body.id);
       if (!job) throw new Error("Source not found");
-      if (url.pathname === "/admin/sources/resume")
-        return json(
-          await this.launch({
-            ...job,
-            allowStorageRisk: body.allowStorageRisk ?? false,
-          }),
-          202,
-        );
+      if (url.pathname === "/admin/sources/resume") {
+        const resumed = await this.launch({
+          ...job,
+          allowStorageRisk: body.allowStorageRisk ?? false,
+        });
+        this.notify("resumed", job.id);
+        return json(resumed, 202);
+      }
       if (url.pathname === "/admin/sources/pause") {
         if (this.busy)
           throw new Error(
@@ -486,6 +511,7 @@ export class SourceCache {
           return json({ ok: true });
         } finally {
           this.busy = false;
+          this.onChange?.("paused", true);
         }
       }
       return json({ error: "Not found" }, 404);

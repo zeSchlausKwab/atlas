@@ -1,5 +1,7 @@
 import initCompositionRenderer from "../../../packages/renderer/pkg/atlas_renderer";
-import { closeMapTransport } from "./transport";
+import { closeMapTransport, FIPS_DEFAULT } from "./transport";
+import { serverAddress } from "../../shared/urls";
+import type { RasterLayerViews } from "../../../packages/renderer/src/raster";
 import { HashtreeSource } from "../../../packages/hashtree/src/source";
 import { setupMapWorkbench } from "./map-workbench";
 import {
@@ -32,11 +34,105 @@ import { OperationSession, executionText, type Capability } from "./operations";
 import { ExtractControls } from "./extract";
 setupMapWorkbench();
 setupTabs();
-const connection = await clientConnection().catch((error) => {
-  const element = document.getElementById("error")!;
-  element.textContent = String(error);
-  element.hidden = false;
-  throw error;
+function el<T extends HTMLElement = HTMLElement>(id: string): T {
+  return document.getElementById(id) as T;
+}
+function error(message: string) {
+  const textNode = document.getElementById("error-text");
+  if (textNode) textNode.textContent = message;
+  else el("error").textContent = message;
+  el("error").hidden = false;
+}
+document.getElementById("error-dismiss")?.addEventListener("click", () => {
+  el("error").hidden = true;
+});
+document.getElementById("pick-dismiss")?.addEventListener("click", () => {
+  map?.cancelPicking?.();
+});
+
+function fallbackConnection(
+  reason: unknown,
+): Awaited<ReturnType<typeof clientConnection>> {
+  const message =
+    reason instanceof Error ? reason.message : String(reason ?? "Unknown error");
+  error(
+    `${message}. You can still open a local .atlas file, connect to a server, or subscribe to a Nostr relay.`,
+  );
+  const input = document.getElementById(
+    "server-address",
+  ) as HTMLInputElement | null;
+  if (input) input.value = "";
+  const statusEl = document.getElementById("server-status");
+  if (statusEl)
+    statusEl.textContent =
+      "Configuration unavailable · open a local .atlas file or enter a server/relay.";
+  const hostConsole = document.getElementById(
+    "host-console",
+  ) as HTMLAnchorElement | null;
+  if (hostConsole) hostConsole.hidden = true;
+  const serverForm = document.getElementById("server-form");
+  if (serverForm && input) {
+    serverForm.onsubmit = (event) => {
+      event.preventDefault();
+      try {
+        const next = new URL(location.href);
+        next.searchParams.set("server", serverAddress(input.value));
+        for (const key of [
+          "map",
+          "maps",
+          "source",
+          "api",
+          "viewRecipe",
+          "publisher",
+          "relay",
+        ])
+          next.searchParams.delete(key);
+        next.hash = "tab=composer";
+        location.assign(next.href);
+      } catch (err) {
+        if (statusEl) statusEl.textContent = String(err);
+      }
+    };
+  }
+  const transport = document.getElementById(
+    "composition-transport",
+  ) as HTMLSelectElement | null;
+  const fallback = document.getElementById(
+    "composition-http-fallback",
+  ) as HTMLInputElement | null;
+  if (transport && fallback) {
+    transport.value = FIPS_DEFAULT.transport;
+    fallback.checked = FIPS_DEFAULT.allowHttpFallback;
+    fallback.disabled = false;
+    const changeDelivery = () => {
+      const next = new URL(location.href);
+      next.searchParams.set("transport", transport.value);
+      if (fallback.checked && transport.value === "fips")
+        next.searchParams.set("httpFallback", "1");
+      else next.searchParams.delete("httpFallback");
+      location.assign(next.href);
+    };
+    transport.onchange = fallback.onchange = changeDelivery;
+  }
+  return {
+    server: undefined,
+    discovery: undefined,
+    delivery: FIPS_DEFAULT,
+    catalog: undefined,
+    endpoint: () => {
+      throw new Error(
+        "No HTTP map host is configured. Use signed discovery or open a local .atlas file.",
+      );
+    },
+    source: undefined,
+    api: undefined,
+  };
+}
+
+let startupConfigFailed = false;
+const connection = await clientConnection().catch((err) => {
+  startupConfigFailed = true;
+  return fallbackConnection(err);
 });
 let operations: OperationSession | undefined;
 let extractor: ExtractControls | undefined;
@@ -66,9 +162,6 @@ let world: OfflineControls | undefined;
 let search: SearchControls | undefined;
 let routing: RouteControls | undefined;
 let reachability: ReachabilityControls | undefined;
-function el<T extends HTMLElement = HTMLElement>(id: string): T {
-  return document.getElementById(id) as T;
-}
 const LAYER_SETTINGS = "atlas-map-layers-v1";
 function selectedLayers(): MapLayer[] {
   const mask = [...document.querySelectorAll<HTMLInputElement>("[data-mask]")]
@@ -126,20 +219,24 @@ const formatBytes = (bytes: number) =>
     ? `${(bytes / 1_000_000).toFixed(2)} MB`
     : `${(bytes / 1_000).toFixed(1)} KB`;
 const number = (value: number) => value.toLocaleString("en-US");
-function error(message: string) {
-  el("error").textContent = message;
-  el("error").hidden = false;
-}
 const aiTransfers = new TransferLedger();
 function aiTransfer(event: ReadEvent) {
   aiTransfers.record(event);
   telemetry({ ...event, key: `AI · ${event.key}` });
 }
-function telemetry(event?: ReadEvent) {
-  if (event && !event.cached) {
-    events.unshift(event);
-    events = events.slice(0, 6);
-  }
+const TELEMETRY_THROTTLE_MS = 120;
+const STATS_THROTTLE_MS = 80;
+let telemetryTimer: ReturnType<typeof setTimeout> | undefined;
+let lastTelemetryAt = 0;
+let telemetryLogDirty = false;
+let statsTimer: ReturnType<typeof setTimeout> | undefined;
+let lastStatsAt = 0;
+let pendingStats: MapStats | undefined;
+let lastReadyKey = "";
+
+function renderTelemetry() {
+  telemetryTimer = undefined;
+  lastTelemetryAt = performance.now();
   if (!reader) return;
   const readers = compositionSources?.map((s) => s.reader) ?? [reader];
   const sum = (f: (r: AtlasReader) => number) =>
@@ -192,7 +289,8 @@ function telemetry(event?: ReadEvent) {
     el("transfer-percent").textContent =
       `${percent.toFixed(1)}% of ${compositionSources ? "selected packages" : "the package"} read`;
   }
-  if (!event || event.cached) return;
+  if (!telemetryLogDirty) return;
+  telemetryLogDirty = false;
   const list = el("read-log");
   list.replaceChildren();
   for (const read of events) {
@@ -211,8 +309,39 @@ function telemetry(event?: ReadEvent) {
     list.append(li);
   }
 }
+
+function telemetry(event?: ReadEvent, immediate = false) {
+  if (event && !event.cached) {
+    events.unshift(event);
+    events = events.slice(0, 6);
+    telemetryLogDirty = true;
+  }
+  if (!reader) return;
+  const now = performance.now();
+  const elapsed = now - lastTelemetryAt;
+  if (immediate || elapsed >= TELEMETRY_THROTTLE_MS) {
+    clearTimeout(telemetryTimer);
+    renderTelemetry();
+    return;
+  }
+  if (!telemetryTimer) {
+    telemetryTimer = setTimeout(
+      renderTelemetry,
+      Math.max(16, TELEMETRY_THROTTLE_MS - elapsed),
+    );
+  }
+}
+
+document.addEventListener("atlas-layout-change", (event) => {
+  const detail = (event as CustomEvent<{ inspectorOpen?: boolean }>).detail;
+  if (detail?.inspectorOpen) telemetry(undefined, true);
+});
+
 let memoryUpdated = 0;
-function stats(s: MapStats) {
+function renderStats(s: MapStats) {
+  statsTimer = undefined;
+  pendingStats = undefined;
+  lastStatsAt = performance.now();
   if (!reader?.index) return;
   if (map && performance.now() - memoryUpdated > 250) {
     memoryUpdated = performance.now();
@@ -284,6 +413,25 @@ function stats(s: MapStats) {
   composer?.updateStatus();
   telemetry();
 }
+function stats(s: MapStats) {
+  if (!reader?.index) return;
+  const readyKey = s.loading ? "loading" : s.missing ? "partial" : "ready";
+  const now = performance.now();
+  const elapsed = now - lastStatsAt;
+  if (readyKey !== lastReadyKey || elapsed >= STATS_THROTTLE_MS) {
+    lastReadyKey = readyKey;
+    clearTimeout(statsTimer);
+    renderStats(s);
+    return;
+  }
+  pendingStats = s;
+  if (!statsTimer) {
+    statsTimer = setTimeout(() => {
+      if (pendingStats) renderStats(pendingStats);
+      else statsTimer = undefined;
+    }, Math.max(16, STATS_THROTTLE_MS - elapsed));
+  }
+}
 let session = 0;
 let reopening:
   | {
@@ -300,6 +448,12 @@ function closeSession() {
   session++;
   clearTimeout(cacheTimer);
   cacheTimer = undefined;
+  clearTimeout(telemetryTimer);
+  telemetryTimer = undefined;
+  clearTimeout(statsTimer);
+  statsTimer = undefined;
+  pendingStats = undefined;
+  lastReadyKey = "";
   reader?.dispose();
   closeTools();
   composerAbort?.abort();
@@ -460,10 +614,26 @@ function bindTools() {
   document.querySelector(".map-heading .eyebrow")!.textContent =
     `${Math.abs(centerLat).toFixed(1)}° ${centerLat >= 0 ? "N" : "S"} / ${Math.abs(centerLon).toFixed(1)}° ${centerLon >= 0 ? "E" : "W"}`;
   map.onSceneChange = (scene) => appearance.receiveScene(scene);
-  const heights = m.buildingHeights;
+  const heights = compositionSources
+    ? compositionSources.reduce<
+        { tagged: number; estimated: number; missing: number } | undefined
+      >((acc, s) => {
+        const h = s.manifest.buildingHeights;
+        if (!h) return acc;
+        return acc
+          ? {
+              tagged: acc.tagged + h.tagged,
+              estimated: acc.estimated + h.estimated,
+              missing: acc.missing + h.missing,
+            }
+          : { ...h };
+      }, undefined)
+    : m.buildingHeights;
   el("height-coverage").textContent = heights
     ? `${number(heights.tagged)} tagged heights · ${number(heights.estimated)} estimated from floors · ${number(heights.missing)} use fallback.${m.featureCountKind === "tile-records" ? " Counts are tile records." : ""}`
-    : "This package has no height attributes. Buildings use the fallback height.";
+    : compositionSources
+      ? "Selected packages have no height attributes. Buildings use the fallback height."
+      : "This package has no height attributes. Buildings use the fallback height.";
   el("scene-badge").textContent = heights
     ? "3D · OSM heights + estimates"
     : "3D · fallback heights";
@@ -471,9 +641,63 @@ function bindTools() {
     !compositionSources &&
     !m.places.length &&
     !reader.index.blocks.some((b) => b.key === "labels/places");
+  const singleRasterBox = document.getElementById("single-raster-controls");
+  if (singleRasterBox) {
+    singleRasterBox.replaceChildren();
+    const rasters = !compositionSources ? (m.rasters ?? []) : [];
+    if (rasters.length) {
+      singleRasterBox.hidden = false;
+      const rasterHeading = document.createElement("h3");
+      rasterHeading.textContent = "Raster layers";
+      singleRasterBox.append(rasterHeading);
+      const views: RasterLayerViews = {};
+      for (const raster of rasters) {
+        views[raster.id] = { enabled: true, opacity: 0.6 };
+        const row = document.createElement("div");
+        row.className = "composer-raster";
+        const label = document.createElement("label");
+        const toggle = document.createElement("input");
+        toggle.type = "checkbox";
+        toggle.checked = true;
+        label.append(toggle, document.createTextNode(raster.name));
+        const dialLabel = document.createElement("label");
+        dialLabel.className = "composer-raster-opacity";
+        const opacityText = document.createElement("span");
+        opacityText.textContent = "Opacity";
+        const dial = document.createElement("input");
+        dial.type = "range";
+        dial.min = "0";
+        dial.max = "1";
+        dial.step = "0.05";
+        dial.value = "0.6";
+        dial.setAttribute("aria-label", `${raster.name} opacity`);
+        const out = document.createElement("output");
+        out.textContent = "60%";
+        const update = () => {
+          views[raster.id] = {
+            enabled: toggle.checked,
+            opacity: Number(dial.value),
+          };
+          dial.disabled = !toggle.checked;
+          out.textContent = `${Math.round(Number(dial.value) * 100)}%`;
+          map?.setRasterLayers({ ...views });
+        };
+        toggle.onchange = update;
+        dial.oninput = update;
+        dialLabel.append(opacityText, dial, out);
+        row.append(label, dialLabel);
+        singleRasterBox.append(row);
+      }
+      map.setRasterLayers({ ...views });
+    } else {
+      singleRasterBox.hidden = true;
+    }
+  }
   map.onPickModeChange = (hint) => {
     el("pick-banner").hidden = hint === null;
-    el("pick-banner").textContent = hint ?? "";
+    const textNode = document.getElementById("pick-banner-text");
+    if (textNode) textNode.textContent = hint ?? "";
+    else el("pick-banner").textContent = hint ?? "";
   };
   operations = new OperationSession(
     reader,
@@ -569,8 +793,6 @@ function bindTools() {
     el("read-scope").textContent = "Reads across the selected map sources.";
     el("layer-transport").textContent =
       "These display choices apply across sources. Source cards can further restrict each provider; analysis data remains independent.";
-    el("height-coverage").textContent =
-      "Composition uses 2D geometry. Open a source on its own in Client composer for building extrusion.";
     el("download").hidden = true;
   }
   for (const id of [
@@ -581,12 +803,12 @@ function bindTools() {
     "scene-shading",
   ]) {
     const input = document.getElementById(id) as HTMLInputElement | null;
-    if (input) input.disabled = !!compositionSources;
+    if (input) input.disabled = false;
   }
   document.dispatchEvent(new Event("atlas-sources-change"));
   toolSignature = `${m.snapshot}|${compositionSources?.map((s) => s.id).join("|") ?? "single"}`;
 }
-async function openComposition(local?: ByteSource) {
+async function openComposition(local?: ByteSource, preserveError = false) {
   closeSession();
   compositionInput = local;
   const opening = session;
@@ -602,7 +824,7 @@ async function openComposition(local?: ByteSource) {
   el("composition-scope").hidden = false;
   el("composition-single").hidden = true;
   el("composition-controls").hidden = false;
-  el("error").hidden = true;
+  if (!preserveError) el("error").hidden = true;
   el("query-result").hidden = true;
   el("connection-label").textContent = "Reading selected sources";
   el("tool-panels").inert = true;
@@ -717,7 +939,7 @@ async function openComposition(local?: ByteSource) {
     }
     composer = control;
     if (!compositionSources?.length) {
-      el("render-status").textContent = "Choose a source in Client composer";
+      el("render-status").textContent = "Choose a source in Map → Sources";
       el("ready-state").textContent = "NO SOURCES";
     }
   } catch (e) {
@@ -758,7 +980,46 @@ el<HTMLSelectElement>("cache-depth").onchange = () => void refreshCacheView();
 el<HTMLInputElement>("cache-view").onchange = () => {
   void refreshCacheView();
 };
+function confirmPurgeCaches(): Promise<boolean> {
+  const dialog = document.getElementById(
+    "purge-caches-dialog",
+  ) as HTMLDialogElement | null;
+  if (!dialog || typeof dialog.showModal !== "function") {
+    return Promise.resolve(
+      typeof window.confirm === "function"
+        ? window.confirm(
+            "Purge cached map tiles, routing cells, search blocks, and the offline app shell? Local files and preferences are kept.",
+          )
+        : true,
+    );
+  }
+  return new Promise<boolean>((resolve) => {
+    const confirmBtn = document.getElementById("purge-confirm");
+    const cancelBtn = document.getElementById("purge-cancel");
+    let settled = false;
+    const finish = (accepted: boolean) => {
+      if (settled) return;
+      settled = true;
+      confirmBtn?.removeEventListener("click", onConfirm);
+      cancelBtn?.removeEventListener("click", onCancel);
+      dialog.removeEventListener("cancel", onCancel);
+      dialog.removeEventListener("close", onClose);
+      if (dialog.open) dialog.close();
+      resolve(accepted);
+    };
+    const onConfirm = () => finish(true);
+    const onCancel = () => finish(false);
+    const onClose = () => finish(false);
+    confirmBtn?.addEventListener("click", onConfirm);
+    cancelBtn?.addEventListener("click", onCancel);
+    dialog.addEventListener("cancel", onCancel);
+    dialog.addEventListener("close", onClose);
+    dialog.showModal();
+  });
+}
+
 el("purge-caches").onclick = async () => {
+  if (!(await confirmPurgeCaches())) return;
   const button = el<HTMLButtonElement>("purge-caches");
   button.disabled = true;
   button.textContent = "Purging…";
@@ -937,8 +1198,8 @@ function setLayers() {
   saveLayers();
   world?.refresh();
 }
-el("zoom-in").onclick = () => map?.zoomBy(1);
-el("zoom-out").onclick = () => map?.zoomBy(-1);
+el("zoom-in").onclick = () => map?.smoothZoom(1);
+el("zoom-out").onclick = () => map?.smoothZoom(-1);
 el("fit").onclick = () => map?.fit();
 el<HTMLInputElement>("tile-grid").onchange = (event) =>
   map?.setGrid((event.target as HTMLInputElement).checked);
@@ -1010,7 +1271,7 @@ el<HTMLInputElement>("file-input").onchange = async (event) => {
 };
 if (connection.source)
   void open(new HttpSource(connection.source, connection.api));
-else void openComposition();
+else void openComposition(undefined, startupConfigFailed);
 window.addEventListener("pagehide", () => {
   closeSession();
   void closeMapTransport().catch(() => {});

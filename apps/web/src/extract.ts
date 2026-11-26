@@ -68,7 +68,7 @@ export class ExtractControls {
         "This package has no source geometry for extraction.";
     else if (!this.operations.enabled.has("features"))
       el("status").textContent =
-        "Enable Feature extraction in Data to use this tool.";
+        "Enable Feature extraction in Map → Layers & data to use this tool.";
     else
       el("status").textContent =
         "Zoom into an area, then extract its mapped objects.";

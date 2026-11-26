@@ -47,6 +47,7 @@ test("interactive chat continues past 12 rounds and 32 tools without dropping hi
         })),
       };
     },
+    { maxRounds: 24 },
   );
   await agent.send("long request " + "a".repeat(9000));
   expect(calls).toBe(34);

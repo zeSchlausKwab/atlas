@@ -10,6 +10,7 @@ import { STYLE_PRESETS } from "../../../packages/renderer/src/style";
 import { MAP_LAYERS, type MapLayer } from "../../../packages/format/src/index";
 import type { MapOffer } from "../../../packages/format/src/catalog";
 import { clientLinks, onClientDeliveryChange } from "./client-link";
+import { reportHostError } from "./host-toast";
 const node = (tag: string, text = "") => {
   const e = document.createElement(tag);
   e.textContent = text;
@@ -209,6 +210,7 @@ export async function startViews() {
       }
     } catch (e) {
       el("view-status").textContent = String(e);
+      reportHostError(e, "Published views");
     }
   }
   el("views-refresh").onclick = () => void load();
@@ -287,6 +289,7 @@ export async function startViews() {
         "View published. New clients can use these defaults; existing shared views stay pinned. No Atlas files were rebuilt.";
     } catch (error) {
       el("view-status").textContent = String(error);
+      reportHostError(error, "Publish view");
     } finally {
       button.disabled = false;
     }

@@ -1,4 +1,26 @@
 import type { PreparationProgress } from "./selection";
+
+const KIB = 1024;
+const MIB = 1024 ** 2;
+const GIB = 1024 ** 3;
+const TIB = 1024 ** 4;
+
+/** Format byte sizes cleanly, promoting >= 1024 MiB to GiB (and >= 1024 GiB to TiB). */
+export function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < KIB) return `${Math.round(bytes)} B`;
+  if (bytes < MIB) return `${(bytes / KIB).toFixed(1)} KiB`;
+  if (bytes < GIB) {
+    const mib = bytes / MIB;
+    return `${mib.toFixed(mib >= 100 ? 1 : 2)} MiB`;
+  }
+  if (bytes < TIB) {
+    const gib = bytes / GIB;
+    return `${gib.toFixed(gib >= 100 ? 1 : 2)} GiB`;
+  }
+  return `${(bytes / TIB).toFixed(2)} TiB`;
+}
+
 /** Native progress describes one measured stage, never an invented whole-build percent. */
 export function compilerProgress(
   line: string,
@@ -52,11 +74,13 @@ export function compilerProgress(
     return;
   }
 }
+
 export function approximateDuration(seconds: number) {
-  if (seconds < 60) return "less than a minute";
-  if (seconds < 3600) return `${Math.ceil(seconds / 60)} min`;
-  const hours = Math.floor(seconds / 3600),
-    minutes = Math.ceil((seconds % 3600) / 60);
+  if (!Number.isFinite(seconds) || seconds < 60) return "less than a minute";
+  const totalMinutes = Math.ceil(seconds / 60);
+  if (totalMinutes < 60) return `${totalMinutes} min`;
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
   return `${hours} h${minutes ? ` ${minutes} min` : ""}`;
 }
 
@@ -64,6 +88,7 @@ export function approximateDuration(seconds: number) {
 export class ProgressRate {
   private samples: { at: number; done: number }[] = [];
   private stage = "";
+  constructor(private readonly minWarmupSeconds = 15) {}
   estimate(stage: string, done: number, total: number, now = Date.now()) {
     const last = this.samples.at(-1);
     if (stage !== this.stage || (last && (done < last.done || now < last.at)))
@@ -75,7 +100,8 @@ export class ProgressRate {
       this.samples.shift();
     const first = this.samples[0]!,
       seconds = (now - first.at) / 1000;
-    if (seconds < 15 || done <= first.done || total <= 0) return undefined;
+    if (seconds < this.minWarmupSeconds || done <= first.done || total <= 0)
+      return undefined;
     return Math.max(0, (total - done) / ((done - first.done) / seconds));
   }
 }

@@ -6,46 +6,93 @@
     <meta name="theme-color" content="#f3f1e9" />
     <link rel="icon" type="image/svg+xml" href="/atlas-meridian.svg" />
     <title>Atlas — a geographic format experiment</title>
-    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/tokens.css" />
+    <link rel="stylesheet" href="/client.css" />
   </head>
-  <body>
+  <body class="client-page" data-sidebar="open" data-inspector="closed">
     <header class="masthead">
+      <button
+        id="toggle-sidebar"
+        type="button"
+        class="chrome-toggle"
+        aria-controls="workbench-sidebar"
+        aria-expanded="true"
+        title="Toggle map tools sidebar"
+      >
+        ☰ Tools
+      </button>
       <a class="brand" href="/" aria-label="Atlas home"
-        ><img class="brand-mark" src="/atlas-meridian.svg" alt="" width="40" height="40" /> atlas<span
-          class="brand-dot"
-          >.</span
-        ></a
+        ><img
+          class="brand-mark"
+          src="/atlas-meridian.svg"
+          alt=""
+          width="36"
+          height="36"
+        />
+        atlas<span class="brand-dot">.</span></a
       >
       <span class="masthead-note">CLIENT DEMO · independent map consumer</span>
       <div class="masthead-right">
         <button
+          id="toggle-inspector"
+          type="button"
+          class="chrome-toggle"
+          aria-controls="workbench-inspector"
+          aria-expanded="false"
+          title="Toggle package bytes and telemetry inspector"
+        >
+          Bytes
+        </button>
+        <button id="open-composer" type="button" class="cache-purge">
+          Map &amp; layers
+        </button>
+        <button
           id="purge-caches"
+          type="button"
           class="cache-purge"
           title="Clear Atlas map, routing, search and offline app caches. Stops active tools; keeps files and preferences."
         >
           Purge caches
         </button>
-        <button id="open-composer" class="cache-purge">Client composer</button
-        ><a
+        <a
           id="host-console"
+          class="masthead-link"
           href="#tab=composer"
           target="_blank"
           rel="noopener"
           >Host console ↗</a
-        ><span class="prototype">PROTOTYPE 009</span
-        ><a
+        >
+        <span class="prototype">PROTOTYPE 009</span>
+        <a
+          class="masthead-link"
           href="https://www.openstreetmap.org/copyright"
           target="_blank"
           rel="noreferrer"
-          >Built on open data ↗</a
+          >Open data ↗</a
         >
       </div>
     </header>
     <main class="workspace">
-      <aside class="sidebar" aria-label="Map tools">
+      <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+      <aside
+        id="workbench-sidebar"
+        class="sidebar"
+        aria-label="Map tools"
+      >
         <div class="workspace-heading">
-          <p class="eyebrow">ATLAS / FIELD TOOLS</p>
-          <h1>Map workspace.</h1>
+          <div>
+            <p class="eyebrow">ATLAS / FIELD TOOLS</p>
+            <h1>Map workspace.</h1>
+          </div>
+          <button
+            id="close-sidebar"
+            type="button"
+            class="drawer-close"
+            aria-label="Collapse map tools sidebar"
+            title="Collapse sidebar"
+          >
+            ×
+          </button>
         </div>
         <div class="tool-tabs" role="tablist" aria-label="Map tools">
           <button
@@ -173,9 +220,11 @@
           >
             <section class="client-composer">
               <p class="eyebrow">MANY SOURCES / ONE VIEW</p>
-              <h2>Client composer.</h2>
+              <h2>Map sources.</h2>
               <form id="server-form" class="host-field">
-                <label for="server-address">HTTP discovery bootstrap (optional)</label>
+                <label for="server-address"
+                  >HTTP discovery bootstrap (optional)</label
+                >
                 <input
                   id="server-address"
                   type="url"
@@ -195,7 +244,7 @@
               </p>
               <div id="composition-single" hidden>
                 <p class="quiet">
-                  You are viewing one map. Open the composer to combine the
+                  You are viewing one map. Open Map → Sources to combine the
                   hosted maps.
                 </p>
                 <a
@@ -212,8 +261,14 @@
                     <option value="fips">FIPS · verified peer delivery</option>
                     <option value="http">HTTP · explicit alternative</option>
                   </select>
-                  <label><input id="composition-http-fallback" type="checkbox" />Allow HTTP fallback for map reads</label>
-                  <p class="quiet">FIPS is the default. Only selected layers are read; server tools use the selected transport too.</p>
+                  <label
+                    ><input id="composition-http-fallback" type="checkbox" />Allow
+                    HTTP fallback for map reads</label
+                  >
+                  <p class="quiet">
+                    FIPS is the default. Only selected layers are read; server
+                    tools use the selected transport too.
+                  </p>
                 </div>
                 <div class="composition-actions">
                   <button id="composition-fit">Fit selected</button
@@ -225,8 +280,8 @@
                 <div class="composition-rule">
                   <p>
                     <strong>Top source wins, per layer.</strong> Lower maps fill
-                    the remaining coverage. Use ↑ to raise a source’s priority.
-                    Layers & data choices apply to all sources.
+                    the remaining coverage. Use ↑ and ↓ to reorder source
+                    priority. Layers &amp; data choices apply to all sources.
                   </p>
                   <label
                     ><input id="composition-coverage" type="checkbox" checked />
@@ -271,9 +326,10 @@
                   <button type="submit">Listen for maps</button>
                 </form>
                 <p class="quiet">
-                  Cross-map routing requires compatible OSM source revisions and routing contracts. Independently compiled maps can connect. Composition uses 2D
-                  geometry. The host library can pack selected maps into one
-                  file.
+                  Cross-map routing requires compatible OSM source revisions and
+                  routing contracts. Independently compiled maps can connect. 3D
+                  building extrusion works in both single-map and composed
+                  views. The host library can pack selected maps into one file.
                 </p>
               </div>
             </section>
@@ -531,7 +587,7 @@
                   </button>
                 </div>
                 <button id="route-compare" class="secondary-button" disabled>
-                  Compare device & server
+                  Compare device &amp; server
                 </button>
                 <p class="search-scope">
                   Runs the same request on this device and the server.
@@ -540,7 +596,7 @@
                 </p>
                 <p id="route-proof" role="status" hidden></p>
                 <details class="route-scope">
-                  <summary>Travel profiles & coverage</summary>
+                  <summary>Travel profiles &amp; coverage</summary>
                   <p>
                     Estimated travel times, mode-specific access, barriers,
                     one-way rules and common via-node turn restrictions. No
@@ -623,9 +679,9 @@
                 <label for="extract-kind">What to extract</label
                 ><select id="extract-kind">
                   <option value="buildings">Buildings</option>
-                  <option value="water">Lakes & water</option>
+                  <option value="water">Lakes &amp; water</option>
                   <option value="railways">Rail lines</option>
-                  <option value="roads">Roads & paths</option>
+                  <option value="roads">Roads &amp; paths</option>
                   <option value="land">Landscape areas</option>
                 </select>
                 <label for="extract-tag"
@@ -734,16 +790,20 @@
                     ><input id="world-routing" type="checkbox" /> Walking
                     routes</label
                   ><label
-                    ><input id="world-search" type="checkbox" /> Search &
+                    ><input id="world-search" type="checkbox" /> Search &amp;
                     streets</label
                   ><label
                     ><input id="world-queries" type="checkbox" /> Peak
-                    queries</label>
-                    <label><input id="world-ai-scene" type="checkbox" /> AI scene</label>
+                    queries</label
+                  >
+                  <label
+                    ><input id="world-ai-scene" type="checkbox" /> AI
+                    scene</label
+                  >
                 </div>
                 <p class="search-scope">
-                  Uses your selected map layers, street names and POIs from
-                  Data. Add routing or search when needed.
+                  Uses your selected map layers, street names and POIs from Map
+                  → Layers &amp; data. Add routing or search when needed.
                 </p>
                 <button id="world-export" class="primary-button" disabled>
                   Build offline file <span>↓</span>
@@ -956,7 +1016,8 @@
                 <p class="style-note">
                   Widths grow with zoom. Footways, trails, cycleways, tracks and
                   steps share the path style; pedestrian streets use Road width.
-                  Paint changes use loaded tiles. Choose downloads in Data.
+                  Paint changes use loaded tiles. Choose downloads in Map →
+                  Layers &amp; data.
                 </p>
                 <div class="style-actions">
                   <button id="style-export" class="text-button">
@@ -988,8 +1049,8 @@
                 </div>
                 <p class="scene-gestures">
                   <strong>Grab the view.</strong> Right-drag to tilt and rotate,
-                  or hold ⌘ and drag. On a Mac trackpad, hold ⌘ and drag with
-                  two fingers.
+                  or hold ⌘ and drag. On touch screens, twist two fingers to
+                  rotate or slide two fingers vertically to tilt.
                 </p>
                 <p id="scene-orientation" class="style-note"></p>
                 <label class="scene-toggle"
@@ -1048,8 +1109,8 @@
                   reveals more ground and may load more tiles.
                 </p>
                 <p class="style-note">
-                  Orthographic 3D · depth-tested roofs and walls · labels stay
-                  above the scene.
+                  Orthographic 3D · depth-tested roofs and walls · works in both
+                  single-map and composed views.
                 </p>
               </section>
             </div>
@@ -1083,7 +1144,8 @@
                     aria-label="Water"
                 /></label>
                 <label class="layer"
-                  ><span class="swatch roads"></span><span>Roads & paths</span
+                  ><span class="swatch roads"></span
+                  ><span>Roads &amp; paths</span
                   ><input
                     type="checkbox"
                     data-mask="56"
@@ -1140,12 +1202,17 @@
                     checked
                     aria-label="Mountain peaks"
                 /></label>
+                <div
+                  id="single-raster-controls"
+                  class="single-raster-controls"
+                  hidden
+                ></div>
                 <p id="layer-transport" class="search-scope">
                   Choose any combination. Only selected layers are requested.
                 </p>
                 <p class="search-scope">
-                  Hidden layers stop display requests, not analysis of those objects. Previously read bytes
-                  remain in the session counter.
+                  Hidden layers stop display requests, not analysis of those
+                  objects. Previously read bytes remain in the session counter.
                 </p>
               </section>
               <section
@@ -1160,7 +1227,10 @@
                 </p>
                 <label class="capability"
                   ><span
-                    ><strong>Routing</strong><small>Walking, cycling and driving where included</small></span
+                    ><strong>Routing</strong
+                    ><small
+                      >Walking, cycling and driving where included</small
+                    ></span
                   ><input
                     type="checkbox"
                     data-purpose="routing"
@@ -1168,12 +1238,12 @@
                     checked /></label
                 ><label class="capability"
                   ><span
-                    ><strong>Search & geocoding</strong
+                    ><strong>Search &amp; geocoding</strong
                     ><small>Places and nearest streets</small></span
                   ><input
                     type="checkbox"
                     data-purpose="search"
-                    aria-label="Enable search & geocoding"
+                    aria-label="Enable search &amp; geocoding"
                     checked /></label
                 ><label class="capability"
                   ><span
@@ -1194,7 +1264,19 @@
                     aria-label="Enable feature extraction"
                     checked
                 /></label>
-                <label class="capability"><span><strong>AI scene</strong><small>Look up bridges, islands and mapped water relationships</small></span><input type="checkbox" data-purpose="ai-scene" aria-label="Enable AI scene queries" checked /></label>
+                <label class="capability"
+                  ><span
+                    ><strong>AI scene</strong
+                    ><small
+                      >Look up bridges, islands and mapped water
+                      relationships</small
+                    ></span
+                  ><input
+                    type="checkbox"
+                    data-purpose="ai-scene"
+                    aria-label="Enable AI scene queries"
+                    checked
+                /></label>
                 <p class="search-scope">
                   Turning a tool off keeps already downloaded bytes in memory.
                   Map geometry, street names and POIs load independently in
@@ -1250,56 +1332,105 @@
           <span class="status-dot"></span
           ><span>Selected data · many possibilities</span><span>v0.2</span>
         </div>
+        <div
+          id="sidebar-resizer"
+          class="sidebar-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize map tools sidebar"
+          aria-valuemin="280"
+          aria-valuemax="640"
+          aria-valuenow="390"
+          tabindex="0"
+        ></div>
       </aside>
       <section class="map-area" aria-label="Interactive map">
         <canvas
           id="map"
           tabindex="0"
-          aria-label="Map. Drag to pan; scroll to zoom. Right-drag or Command-drag to tilt and rotate. R resets to top-down. Arrow keys pan; Shift plus arrows rotate."
+          aria-label="Map. Drag to pan; scroll or double-click to zoom. Right-drag or Command-drag to tilt and rotate. Two fingers pinch, rotate, or tilt. R resets to top-down. Arrow keys pan; Shift plus arrows rotate."
         ></canvas>
-        <div id="pick-banner" class="pick-banner" hidden>
-          Click the map to choose a point.
-        </div>
-        <div
-          id="world-map-tools"
-          class="draw-toolbar"
-          role="group"
-          aria-label="Finish drawing your offline area"
-          hidden
-        >
-          <span id="world-map-status" role="status"
-            >Click at least three corners.</span
+        <div class="map-top-left">
+          <button
+            id="map-open-sidebar"
+            type="button"
+            class="map-reopen-sidebar"
+            aria-controls="workbench-sidebar"
+            aria-label="Open map tools"
           >
-          <div>
-            <button id="world-map-finish" class="primary-button" disabled>
-              Finish area ✓
-            </button>
-            <button id="world-map-undo" class="text-button" disabled>
-              Undo
-            </button>
-            <button id="world-map-cancel" class="text-button">Cancel</button>
+            ☰ Tools
+          </button>
+          <div class="map-heading">
+            <span class="eyebrow">47° N / 9° E</span
+            ><span>Liechtenstein &amp; surroundings</span>
           </div>
         </div>
-        <div class="map-heading">
-          <span class="eyebrow">47° N / 9° E</span
-          ><span>Liechtenstein & surroundings</span>
+        <div class="map-banner-stack" aria-live="polite">
+          <div id="error" class="error" role="alert" hidden>
+            <span id="error-text"></span>
+            <button
+              id="error-dismiss"
+              type="button"
+              class="banner-dismiss"
+              aria-label="Dismiss error message"
+            >
+              ×
+            </button>
+          </div>
+          <div id="pick-banner" class="pick-banner" hidden>
+            <span id="pick-banner-text"
+              >Click the map to choose a point.</span
+            >
+            <button
+              id="pick-dismiss"
+              type="button"
+              class="banner-dismiss"
+              aria-label="Cancel map picking"
+            >
+              Cancel
+            </button>
+          </div>
+          <div
+            id="world-map-tools"
+            class="draw-toolbar"
+            role="group"
+            aria-label="Finish drawing your offline area"
+            hidden
+          >
+            <span id="world-map-status" role="status"
+              >Click at least three corners.</span
+            >
+            <div>
+              <button id="world-map-finish" class="primary-button" disabled>
+                Finish area ✓
+              </button>
+              <button id="world-map-undo" class="text-button" disabled>
+                Undo
+              </button>
+              <button id="world-map-cancel" class="text-button">Cancel</button>
+            </div>
+          </div>
         </div>
-        <div class="map-tools">
-          <button id="zoom-in" aria-label="Zoom in">+</button
-          ><button id="zoom-out" aria-label="Zoom out">−</button
-          ><span class="tool-divider"></span
-          ><button id="fit" aria-label="Fit dataset" title="Fit dataset">
-            ⌖
+        <div class="map-nav-stack">
+          <div class="map-tools">
+            <button id="zoom-in" aria-label="Zoom in">+</button
+            ><button id="zoom-out" aria-label="Zoom out">−</button
+            ><span class="tool-divider"></span
+            ><button id="fit" aria-label="Fit dataset" title="Fit dataset">
+              ⌖
+            </button>
+          </div>
+          <button
+            id="reset-view"
+            type="button"
+            class="compass-reset"
+            title="Reset north up and top-down (R)"
+            aria-label="Reset north up and top-down"
+            hidden
+          >
+            <span class="compass" aria-hidden="true"><span>N</span>↑</span>
           </button>
         </div>
-        <button
-          id="reset-view"
-          class="reset-view"
-          title="Reset to top-down, north up (R)"
-        >
-          ↑ Top-down
-        </button>
-        <div class="compass" aria-hidden="true"><span>N</span>↑</div>
         <div id="scene-badge" hidden>3D · OSM heights + estimates</div>
         <div class="transport-card">
           <div class="transport-top">
@@ -1316,14 +1447,23 @@
             ><label><input id="offline" type="checkbox" /> Cache only</label>
           </div>
           <div id="cache-legend" class="cache-legend" hidden>
-            <label>Inspect tile detail <select id="cache-depth" aria-label="Cache inspection depth">
-              <option value="0">Current zoom</option><option value="1">1 level deeper</option>
-              <option value="2" selected>2 levels deeper</option><option value="3">3 levels deeper</option>
-            </select></label> <span id="cache-detail-zoom"></span><br>
+            <label
+              >Inspect tile detail
+              <select id="cache-depth" aria-label="Cache inspection depth">
+                <option value="0">Current zoom</option>
+                <option value="1">1 level deeper</option>
+                <option value="2" selected>2 levels deeper</option>
+                <option value="3">3 levels deeper</option>
+              </select></label
+            >
+            <span id="cache-detail-zoom"></span>
             <span class="cache-ramp" aria-hidden="true"></span
             ><span>0% → 100% cached</span>
             <p>
-              Blue shows cached display geometry in memory or on disk. Dashed cells have incomplete directory information. ∅ means no geometry. Inspection stops at each map’s available detail and does not download tiles.
+              Blue shows cached display geometry in memory or on disk. Dashed
+              cells have incomplete directory information. ∅ means no geometry.
+              Inspection stops at each map’s available detail and does not
+              download tiles.
             </p>
           </div>
         </div>
@@ -1331,7 +1471,6 @@
           <p id="cache-purge-status" role="status"></p>
           <button id="reopen-map">Reopen map</button>
         </div>
-        <div id="error" class="error" role="alert" hidden></div>
         <div class="map-attribution">
           ©
           <a
@@ -1343,19 +1482,34 @@
           · ODbL
         </div>
         <div class="map-hint">
-          DRAG TO PAN <span>·</span> SCROLL TO ZOOM <span>·</span> ⌘ /
-          RIGHT-DRAG TO TILT
+          DRAG TO PAN <span>·</span> SCROLL / DBL-CLICK TO ZOOM <span>·</span> ⌘
+          / RIGHT-DRAG TO TILT
         </div>
       </section>
-      <aside class="inspector" aria-label="Package inspector">
-        <div class="inspector-title">
-          <span class="eyebrow">UNDER THE SURFACE</span>
-          <h2>Follow the bytes.</h2>
-          <p id="read-scope">Reads across the selected map sources.</p>
-          <p class="chat-read-note">
-            Includes map display and AI analysis reads. Cached reuse adds no
-            package bytes.
-          </p>
+      <aside
+        id="workbench-inspector"
+        class="inspector"
+        aria-label="Package inspector"
+      >
+        <div class="inspector-header">
+          <div class="inspector-title">
+            <span class="eyebrow">UNDER THE SURFACE</span>
+            <h2>Follow the bytes.</h2>
+            <p id="read-scope">Reads across the selected map sources.</p>
+            <p class="chat-read-note">
+              Includes map display and AI analysis reads. Cached reuse adds no
+              package bytes.
+            </p>
+          </div>
+          <button
+            id="close-inspector"
+            type="button"
+            class="drawer-close"
+            aria-label="Close package inspector"
+            title="Close inspector"
+          >
+            ×
+          </button>
         </div>
         <div class="execution-ledger">
           <span class="tiny-note">LAST OPERATION</span>
@@ -1404,7 +1558,10 @@
           <div>
             <dt>Source geometry</dt>
             <dd id="bytes-features">0 KB</dd>
-            <dt>AI scene</dt><dd id="bytes-ai-scene">0 KB</dd>
+          </div>
+          <div>
+            <dt>AI scene</dt>
+            <dd id="bytes-ai-scene">0 KB</dd>
           </div>
         </dl>
         <details class="map-layer-bytes">
@@ -1423,7 +1580,7 @@
               <dd id="bytes-layer-buildings">0 KB</dd>
             </div>
             <div>
-              <dt>Roads & paths</dt>
+              <dt>Roads &amp; paths</dt>
               <dd id="bytes-layer-roads">0 KB</dd>
             </div>
             <div>
@@ -1455,8 +1612,8 @@
           <summary>Memory &amp; reuse</summary>
           <dl id="cache-memory" class="transfer-breakdown"></dl>
           <p class="transfer-note">
-            Retained / budget. Meshes count vertex buffers; labels and
-            directories use estimates. A visible view may exceed the mesh or
+            Retained / budget. Meshes count vertex &amp; index buffers; labels
+            and directories use estimates. A visible view may exceed the mesh or
             label budget. Root metadata, active work, WASM heaps and regional
             search indexes are additional memory.
           </p>
@@ -1497,6 +1654,24 @@
       </div>
       <span class="footer-note">Geography, packaged.</span>
     </footer>
+    <dialog
+      id="purge-caches-dialog"
+      class="confirm-dialog"
+      aria-labelledby="purge-dialog-title"
+    >
+      <h2 id="purge-dialog-title">Purge Atlas caches?</h2>
+      <p>
+        This clears cached map tiles, routing cells, search blocks, and the
+        offline app shell across open Atlas tabs. Active tools will stop, while
+        your local files and appearance preferences are kept.
+      </p>
+      <div class="confirm-dialog-actions">
+        <button id="purge-cancel" type="button">Cancel</button>
+        <button id="purge-confirm" type="button" class="danger-button">
+          Purge caches
+        </button>
+      </div>
+    </dialog>
     <script type="module" src="/main.js"></script>
   </body>
 </html>

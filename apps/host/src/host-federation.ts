@@ -4,6 +4,8 @@ import { unproject } from "../../../packages/format/src/index";
 import type { inspectRouting } from "../../../packages/coverage/src/routing-inspection";
 import { createPreview, type HostPreview } from "./host-preview";
 import { storageRequest } from "./host-storage";
+import { onAdminEvent, onAdminEventsFallback } from "./host-events";
+import { reportHostError } from "./host-toast";
 import {
   COVERAGE_COLORS,
   type CoverageRequest,
@@ -71,8 +73,11 @@ export async function startFederation() {
   const status = (value: string) => {
     el("status").textContent = value;
   };
-  const fail = (error: unknown) =>
-    status(error instanceof Error ? error.message : String(error));
+  const fail = (error: unknown) => {
+    const msg = error instanceof Error ? error.message : String(error);
+    status(msg);
+    reportHostError(msg, "Network & coverage");
+  };
   const run = (fn: () => Promise<void>) => {
     void fn().catch(fail);
   };
@@ -321,6 +326,10 @@ export async function startFederation() {
     clearTimeout(timer);
     try {
       const r = await fetch("/admin/federation", { cache: "no-store" });
+      if (r.status === 401) {
+        document.dispatchEvent(new Event("atlas-admin-auth-required"));
+        return;
+      }
       const s = await r.json();
       if (!r.ok) throw Error(s.error ?? "Coverage service unavailable");
       state = s;
@@ -330,16 +339,18 @@ export async function startFederation() {
       status(s.status);
       el<HTMLButtonElement>("refresh").disabled = s.refreshing;
     } finally {
-      timer = setTimeout(
-        () => run(refresh),
+      // Poll ONLY while an active refresh/mirror/acquisition is running — never perpetually when idle!
+      const isBusy =
         state?.refreshing ||
-          state?.mirrors.some((m) => m.state === "downloading") ||
-          state?.acquisitions.some((j) =>
-            ["planning", "fetching", "packing"].includes(j.state),
-          )
-          ? 2000
-          : 10000,
-      );
+        state?.mirrors.some((m) => m.state === "downloading") ||
+        state?.acquisitions.some((j) =>
+          ["planning", "fetching", "packing"].includes(j.state),
+        );
+      if (isBusy) {
+        timer = setTimeout(() => {
+          if (!document.hidden) run(refresh);
+        }, 2000);
+      }
     }
   }
   function request(): CoverageRequest {
@@ -474,6 +485,7 @@ export async function startFederation() {
         );
       } catch (e) {
         el("detail").textContent = String(e);
+        reportHostError(e, "Routing inspection");
       } finally {
         button.disabled = false;
       }
@@ -538,7 +550,9 @@ export async function startFederation() {
     }
   };
   el("preview-provider").onchange = () => run(makePreview);
-  // Keep the existing host console useful even if a publisher or preview is offline.
+  onAdminEvent("federation", () => run(refresh));
+  onAdminEventsFallback(() => run(refresh));
+  // Only initialized lazily when the Network tab is opened.
   await Promise.all([makePreview().catch(fail), refresh().catch(fail)]);
   run(async () => {
     await post("refresh");

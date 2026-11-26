@@ -1,4 +1,5 @@
 import { storageSize } from "./host-budget";
+import { reportHostError } from "./host-toast";
 const el = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById("work-" + id) as T;
 const policy = () =>
@@ -92,6 +93,7 @@ export async function startWorkStorage() {
       setMode();
     } catch (e) {
       el("status").textContent = String(e);
+      reportHostError(e, "Build storage");
     }
   };
   const run = async (action: () => Promise<void>) => {
@@ -101,6 +103,7 @@ export async function startWorkStorage() {
       await action();
     } catch (e) {
       el("status").textContent = String(e);
+      reportHostError(e, "Build storage");
     } finally {
       buttons.forEach((b) => (b.disabled = false));
     }

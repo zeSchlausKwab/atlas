@@ -12,7 +12,8 @@ import {
   type RoadLabel,
 } from "../../labels/src/index";
 import type { Position, Location } from "../../geocoding/src/model";
-type Box = [number, number, number, number];
+
+export type Box = [number, number, number, number];
 export interface LabelStats {
   places?: number;
   roads: number;
@@ -23,6 +24,64 @@ export interface LabelStats {
 export function overlaps(a: Box, b: Box) {
   return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
 }
+
+/** O(1) amortized screen-space collision grid replacing O(N^2) label box scans. */
+export class SpatialBoxGrid {
+  private cells = new Map<number, Box[]>();
+  private count = 0;
+
+  constructor(private readonly cellSize = 64) {}
+
+  get size() {
+    return this.count;
+  }
+
+  private cellKey(cx: number, cy: number) {
+    return (cy + 0x4000) * 0x8000 + (cx + 0x4000);
+  }
+
+  collides(box: Box): boolean {
+    const x0 = Math.floor(box[0] / this.cellSize);
+    const x1 = Math.floor(box[2] / this.cellSize);
+    const y0 = Math.floor(box[1] / this.cellSize);
+    const y1 = Math.floor(box[3] / this.cellSize);
+    for (let cy = y0; cy <= y1; cy++) {
+      for (let cx = x0; cx <= x1; cx++) {
+        const bucket = this.cells.get(this.cellKey(cx, cy));
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i++) {
+          if (overlaps(bucket[i]!, box)) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  insert(box: Box) {
+    const x0 = Math.floor(box[0] / this.cellSize);
+    const x1 = Math.floor(box[2] / this.cellSize);
+    const y0 = Math.floor(box[1] / this.cellSize);
+    const y1 = Math.floor(box[3] / this.cellSize);
+    for (let cy = y0; cy <= y1; cy++) {
+      for (let cx = x0; cx <= x1; cx++) {
+        const key = this.cellKey(cx, cy);
+        let bucket = this.cells.get(key);
+        if (!bucket) {
+          bucket = [];
+          this.cells.set(key, bucket);
+        }
+        bucket.push(box);
+      }
+    }
+    this.count++;
+  }
+
+  clear() {
+    this.cells.clear();
+    this.count = 0;
+  }
+}
+
 /** Straight text spans only run where the road is long enough and bends gently. */
 export function roadPlacement(
   points: Position[],
@@ -117,6 +176,7 @@ export function roadPlacement(
   }
   return null;
 }
+
 export class MapLabels {
   roads = true;
   pois = true;
@@ -207,7 +267,7 @@ export class MapLabels {
     ctx: CanvasRenderingContext2D,
     camera: Camera,
     style: MapStyle["labels"],
-    occupied: Box[],
+    occupied: Box[] | SpatialBoxGrid,
     accepts: (box: Box) => boolean = () => true,
   ): LabelStats {
     this.hits = [];
@@ -248,16 +308,17 @@ export class MapLabels {
             .filter((b) => b.key.startsWith("labels/"))
             .map((b) => b.key),
         );
+        // Parallelize spatial directory queries across all active kinds and zoom tiers.
+        const queries: Promise<Array<{ key: string }>>[] = [];
         for (const kind of ["roads", "pois"] as const)
           if (this[kind])
             for (const tier of [13, 14, 15, 16, 17])
               if (zoom >= tier)
-                for (const b of await this.reader.spatial(
-                  `labels/${kind}/${tier}`,
-                  z,
-                  ...range,
-                ))
-                  keys.add(b.key);
+                queries.push(
+                  this.reader.spatial(`labels/${kind}/${tier}`, z, ...range),
+                );
+        const batches = await Promise.all(queries);
+        for (const batch of batches) for (const b of batch) keys.add(b.key);
         if (!this.dead) this.keys = keys;
       })()
         .catch((e) => {
@@ -328,6 +389,14 @@ export class MapLabels {
     stats.missing =
       this.wanted.filter((k) => !this.blocks.has(k)).length +
       (this.directoryFailed ? 1 : 0);
+
+    const grid =
+      occupied instanceof SpatialBoxGrid ? occupied : new SpatialBoxGrid();
+    const outArray = Array.isArray(occupied) ? occupied : undefined;
+    if (outArray) {
+      for (const box of outArray) grid.insert(box);
+    }
+
     const toScreen = worldProjector(camera);
     const screen = (p: Position) => toScreen(project(...p));
     const signature = this.wanted
@@ -385,7 +454,7 @@ export class MapLabels {
         const { x, y, angle, box } = placement;
         if (
           !accepts(box) ||
-          occupied.some((b) => overlaps(b, box)) ||
+          grid.collides(box) ||
           named
             .get(road.name)
             ?.some((p) => Math.hypot(p[0] - x, p[1] - y) < 280)
@@ -400,7 +469,8 @@ export class MapLabels {
         ctx.fillStyle = style.color;
         ctx.fillText(road.name, 0, 0);
         ctx.restore();
-        occupied.push(box);
+        grid.insert(box);
+        outArray?.push(box);
         named.set(road.name, [...(named.get(road.name) ?? []), [x, y]]);
         stats.roads++;
       }
@@ -427,7 +497,7 @@ export class MapLabels {
           box[1] < 6 ||
           box[2] > width - 6 ||
           box[3] > height - 6 ||
-          occupied.some((b) => overlaps(b, box))
+          grid.collides(box)
         )
           continue;
         // Avoid a node and area label for the same establishment occupying the same place.
@@ -447,7 +517,8 @@ export class MapLabels {
         ctx.strokeText(text, x + 10, y);
         ctx.fillStyle = style.color;
         ctx.fillText(text, x + 10, y);
-        occupied.push(box);
+        grid.insert(box);
+        outArray?.push(box);
         this.hits.push({ box, poi });
         stats.pois++;
       }

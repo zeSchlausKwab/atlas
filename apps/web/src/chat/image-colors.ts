@@ -11,6 +11,12 @@ export interface ColorTrace {
   region?: [number, number, number, number];
 }
 
+export interface ColorTraceResult {
+  collection: FeatureCollection;
+  sampledColor: string;
+  omitted: number;
+}
+
 function ringArea(ring: number[][]) {
   let area = 0;
   for (let j = 1; j < ring.length; j++) {
@@ -26,7 +32,7 @@ export function traceScanColor(
   alignment: Registration,
   options: ColorTrace,
   file: string,
-) {
+): ColorTraceResult {
   const { data, width, height } = pixels;
   const [left, top, right, bottom] = options.region ?? [0, 0, 1000, 1000];
   if (left >= right || top >= bottom)
@@ -118,4 +124,78 @@ export function traceScanColor(
     sampledColor: ink,
     omitted: candidates.length - features.length,
   };
+}
+
+let traceJobSeq = 0;
+
+/** Offload pixel color tracing to chat-data-worker.js when Web Workers are available,
+ * falling back cleanly to inline execution in headless/test environments. */
+export async function traceScanColorAsync(
+  pixels: ScanPixels,
+  alignment: Registration,
+  options: ColorTrace,
+  file: string,
+  signal?: AbortSignal,
+): Promise<ColorTraceResult> {
+  signal?.throwIfAborted();
+  if (typeof Worker === "undefined") {
+    return traceScanColor(pixels, alignment, options, file);
+  }
+  let worker: Worker;
+  try {
+    worker = new Worker("/chat-data-worker.js", { type: "module" });
+  } catch {
+    return traceScanColor(pixels, alignment, options, file);
+  }
+  const id = ++traceJobSeq;
+  return new Promise<ColorTraceResult>((resolve, reject) => {
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+      worker.onmessage = worker.onerror = null;
+      worker.terminate();
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(
+        signal?.reason ?? new DOMException("Image trace cancelled", "AbortError"),
+      );
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    worker.onmessage = ({ data: m }) => {
+      if (m?.id !== id) return;
+      cleanup();
+      if (m.type === "image_error") reject(new Error(m.error));
+      else if (m.type === "image_result") resolve(m.value as ColorTraceResult);
+    };
+    worker.onerror = () => {
+      cleanup();
+      try {
+        signal?.throwIfAborted();
+        resolve(traceScanColor(pixels, alignment, options, file));
+      } catch (err) {
+        reject(err);
+      }
+    };
+    try {
+      worker.postMessage({
+        type: "trace_color",
+        id,
+        pixels: {
+          width: pixels.width,
+          height: pixels.height,
+          data: pixels.data,
+        },
+        controls: alignment.controls,
+        options,
+        file,
+      });
+    } catch {
+      cleanup();
+      try {
+        resolve(traceScanColor(pixels, alignment, options, file));
+      } catch (err) {
+        reject(err);
+      }
+    }
+  });
 }

@@ -3,6 +3,7 @@ import { mkdir, readdir, rename, rm, stat, statfs } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileHash } from "../../cli/src/source";
+import { formatByteSize } from "./compiler-progress";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 /** A recipe describes inputs, never an output map's name, style or selection. */
@@ -23,10 +24,12 @@ export interface PreparationReceipt {
   sha256: string;
   createdAt: string;
 }
+export type LeaseMode = "shared" | "exclusive";
 export interface PreparedLease {
   path: string;
   receipt: PreparationReceipt;
   reused: boolean;
+  lease: LeaseMode;
   release(): void;
 }
 const digest = /^[a-f0-9]{64}$/;
@@ -70,10 +73,16 @@ function validateReceipt(value: PreparationReceipt, id: string) {
   return value;
 }
 
-/** Local-disk store. SQLite leases are released by the OS after a worker crash.
- * Readers hold the lease too: explicit eviction cannot remove an active input.
- * There is no automatic eviction and no deletion of the original source PBF.
- */
+interface InternalLease {
+  directory: string;
+  mode: LeaseMode;
+  db: Database;
+  release(): void;
+}
+
+/** Local-disk store. SQLite rollback-journal locks are released by the OS after a worker crash.
+ * Concurrent readers hold shared read leases (preventing eviction without blocking each other);
+ * builders and eviction hold exclusive write leases. */
 export class PreparationStore {
   constructor(
     readonly root: string,
@@ -83,23 +92,61 @@ export class PreparationStore {
     if (!digest.test(id)) throw new Error("Invalid preparation identity");
     return join(this.root, id);
   }
+  private async ensureLeaseDb(directory: string): Promise<string> {
+    await mkdir(directory, { recursive: true });
+    const dbPath = join(directory, "lease.sqlite");
+    if (!(await Bun.file(dbPath).exists())) {
+      const init = new Database(dbPath);
+      try {
+        init.run(
+          "PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE; CREATE TABLE IF NOT EXISTS lease(id INTEGER PRIMARY KEY);",
+        );
+      } catch (error) {
+        if (!/locked|busy/i.test(String(error))) throw error;
+      } finally {
+        init.close();
+      }
+    }
+    return dbPath;
+  }
   private async lock(
     id: string,
+    mode: LeaseMode,
     signal: AbortSignal,
     wait: boolean,
     progress: (message: string) => void,
-  ) {
+  ): Promise<InternalLease> {
     const directory = this.directory(id);
-    await mkdir(directory, { recursive: true });
-    const db = new Database(join(directory, "lease.sqlite"));
+    const dbPath = await this.ensureLeaseDb(directory);
+    const db = new Database(dbPath);
+    let closed = false;
+    const release = () => {
+      if (closed) return;
+      closed = true;
+      try {
+        db.run("ROLLBACK");
+      } catch {}
+      db.close();
+    };
     try {
+      db.run("PRAGMA busy_timeout=0;");
       let reported = false;
       for (;;) {
         signal.throwIfAborted();
         try {
-          db.run("BEGIN IMMEDIATE");
+          if (mode === "exclusive") {
+            db.run("BEGIN EXCLUSIVE");
+          } else {
+            db.run("BEGIN DEFERRED");
+            // A read inside DEFERRED acquires a POSIX SHARED lock on the rollback-journal DB.
+            // Multiple shared readers succeed concurrently while blocking BEGIN EXCLUSIVE.
+            db.query("SELECT 1 FROM sqlite_master LIMIT 1").get();
+          }
           break;
         } catch (error) {
+          try {
+            db.run("ROLLBACK");
+          } catch {}
           if (!/locked|busy/i.test(String(error))) throw error;
           if (!wait)
             throw new Error(
@@ -110,12 +157,12 @@ export class PreparationStore {
               "Waiting for another build using this shared preparation…",
             );
           reported = true;
-          await delay(100, undefined, { signal });
+          await delay(50, undefined, { signal });
         }
       }
-      return { directory, release: () => db.close() };
+      return { directory, mode, db, release };
     } catch (error) {
-      db.close();
+      release();
       throw error;
     }
   }
@@ -144,6 +191,58 @@ export class PreparationStore {
     }
     return entries;
   }
+  /** Acquire a shared read lease on an already-verified preparation without taking an exclusive write lock. */
+  async acquireRead(
+    recipe: PreparationRecipe,
+    signal = new AbortController().signal,
+    progress: (message: string) => void = () => {},
+  ): Promise<PreparedLease | undefined> {
+    const id = preparationIdentity(recipe);
+    const directory = this.directory(id);
+    const receiptPath = join(directory, "receipt.json");
+    if (!(await Bun.file(receiptPath).exists())) return undefined;
+    const lease = await this.lock(id, "shared", signal, true, progress);
+    const path = join(lease.directory, "artifact");
+    try {
+      if (!(await Bun.file(receiptPath).exists())) {
+        lease.release();
+        return undefined;
+      }
+      const receipt = validateReceipt(await Bun.file(receiptPath).json(), id);
+      const actualHash = await fileHash(
+        path,
+        (completed, total) =>
+          progress(
+            "ATLAS_PROGRESS " +
+              JSON.stringify({
+                stage: `shared-${recipe.stage}-verification`,
+                message: `Verifying shared ${recipe.stage}`,
+                completed,
+                total,
+                unit: "bytes",
+              }),
+          ),
+        signal,
+      );
+      if ((await stat(path)).size !== receipt.bytes || actualHash !== receipt.sha256)
+        throw new Error(
+          `Shared preparation ${id} changed on disk; remove this derived entry before retrying`,
+        );
+      progress(
+        `Reusing shared ${recipe.stage} (${formatByteSize(receipt.bytes)})`,
+      );
+      return {
+        path,
+        receipt,
+        reused: true,
+        lease: "shared",
+        release: lease.release,
+      };
+    } catch (error) {
+      lease.release();
+      throw error;
+    }
+  }
   async acquire(
     recipe: PreparationRecipe,
     build: (path: string, work: string, signal: AbortSignal) => Promise<void>,
@@ -151,7 +250,11 @@ export class PreparationStore {
     progress: (message: string) => void = () => {},
   ): Promise<PreparedLease> {
     const id = preparationIdentity(recipe);
-    const lease = await this.lock(id, signal, true, progress);
+    // Fast path: if the immutable receipt already exists, take a shared read lease immediately.
+    const existing = await this.acquireRead(recipe, signal, progress);
+    if (existing) return existing;
+
+    const lease = await this.lock(id, "exclusive", signal, true, progress);
     const path = join(lease.directory, "artifact"),
       receiptPath = join(lease.directory, "receipt.json");
     let timer: ReturnType<typeof setInterval> | undefined;
@@ -183,18 +286,11 @@ export class PreparationStore {
       );
     try {
       if (await Bun.file(receiptPath).exists()) {
-        const receipt = validateReceipt(await Bun.file(receiptPath).json(), id);
-        if (
-          (await stat(path)).size !== receipt.bytes ||
-          (await hash(path)) !== receipt.sha256
-        )
-          throw new Error(
-            `Shared preparation ${id} changed on disk; remove this derived entry before retrying`,
-          );
-        progress(
-          `Reusing shared ${recipe.stage} (${(receipt.bytes / 1024 ** 2).toFixed(1)} MiB)`,
-        );
-        return { path, receipt, reused: true, release: lease.release };
+        // Another builder finished while we waited; downgrade to a shared read lease.
+        lease.release();
+        const shared = await this.acquireRead(recipe, signal, progress);
+        if (shared) return shared;
+        return this.acquire(recipe, build, signal, progress);
       }
       await space();
       timer = setInterval(
@@ -228,7 +324,21 @@ export class PreparationStore {
       await rename(receiptPath + ".part", receiptPath);
       await rm(work, { recursive: true, force: true });
       progress(`Saved shared ${recipe.stage}`);
-      return { path, receipt, reused: false, release: lease.release };
+      // Downgrade from exclusive write lease to shared read lease once immutable receipt is durable,
+      // so concurrent consumers can immediately read while eviction remains blocked.
+      lease.release();
+      const readLease = await this.lock(id, "shared", signal, true, progress);
+      if (!(await Bun.file(receiptPath).exists())) {
+        readLease.release();
+        return this.acquire(recipe, build, signal, progress);
+      }
+      return {
+        path,
+        receipt,
+        reused: false,
+        lease: "shared",
+        release: readLease.release,
+      };
     } catch (error) {
       lease.release();
       throw failure ?? error;
@@ -239,6 +349,7 @@ export class PreparationStore {
   async remove(id: string) {
     const lease = await this.lock(
       id,
+      "exclusive",
       new AbortController().signal,
       false,
       () => {},
