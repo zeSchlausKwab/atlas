@@ -1324,6 +1324,144 @@ mod tests {
     }
 
     #[test]
+    fn mld_omitted_middle_z8_descends_cleanly_to_z11_with_exact_shortest_path() {
+        // 4.8 degrees longitude spans >= 4 z8 macro-cells so the interior z8 cell(s) are strictly
+        // outside endpoint_z8; removing the interior z8 cell must fall back seamlessly to its child
+        // z11 macro-cells while still using surviving z8 cells elsewhere and matching flat Dijkstra.
+        let mut seed = 2026_1127_u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize
+        };
+        let w = 48;
+        let h = 4;
+        let nodes: Vec<_> = (0..w * h)
+            .map(|i| Node {
+                id: i as i64 + 1,
+                position: [
+                    11.5 + (i % w) as f64 * 0.1,
+                    48.0 + (i / w) as f64 * 0.08,
+                ],
+            })
+            .collect();
+        let mut segments = Vec::new();
+        for i in 0..w * h {
+            for j in [
+                if i % w + 1 < w { Some(i + 1) } else { None },
+                if i / w + 1 < h { Some(i + w) } else { None },
+            ]
+            .into_iter()
+            .flatten()
+            {
+                segments.push(Segment {
+                    a: i as u32,
+                    b: j as u32,
+                    way: (random() % 12 + 1) as i64,
+                    directions: 3,
+                });
+            }
+        }
+        let speed = crate::Graph::MAX_PROFILE_SPEEDS[0];
+        let costs = segments
+            .iter()
+            .map(|e| {
+                let base = distance(nodes[e.a as usize].position, nodes[e.b as usize].position)
+                    / speed;
+                [
+                    base * (1.0 + (random() % 25) as f64 / 10.0),
+                    base * (1.0 + (random() % 25) as f64 / 10.0),
+                ]
+            })
+            .collect();
+        let g = Graph::new(nodes, segments)
+            .unwrap()
+            .with_costs(0, costs, vec![])
+            .unwrap();
+        let full_data = payloads_with_mld(&g);
+        let mut z8_keys: Vec<_> = full_data
+            .keys()
+            .filter(|k| k.contains("/8/"))
+            .cloned()
+            .collect();
+        z8_keys.sort();
+        assert!(z8_keys.len() >= 4, "expected >=4 z8 macro-cells, got {}", z8_keys.len());
+
+        // Omit one interior z8 cell (simulating an oversized walking z8 macro-cell omitted by the builder).
+        let omitted_z8 = z8_keys[1].clone();
+        let omitted_parts: Vec<u32> = omitted_z8
+            .rsplit('/')
+            .take(2)
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let (omitted_x8, omitted_y8) = (omitted_parts[1], omitted_parts[0]);
+
+        let mut without_mid_z8 = full_data.clone();
+        without_mid_z8.remove(&omitted_z8);
+
+        let mut flat = PagedRouter::new(64 * 1024 * 1024, 100_000);
+        flat.forward_only = true;
+        flat.set_profile(0).unwrap();
+
+        let mut mld_fallback = PagedRouter::new(64 * 1024 * 1024, 100_000);
+        mld_fallback.set_profile(0).unwrap();
+        mld_fallback.set_mld_enabled(true);
+
+        let a = g.nodes[0].position;
+        let b = g.nodes[(h - 1) * w + (w - 1)].position;
+        flat.begin(a, b).unwrap();
+        mld_fallback.begin(a, b).unwrap();
+        let expected = solve(&mut flat, &full_data);
+        let actual = solve(&mut mld_fallback, &without_mid_z8);
+
+        match (&expected, &actual) {
+            (
+                Route::Found {
+                    seconds: s0,
+                    meters: m0,
+                    coordinates: c0,
+                    ..
+                },
+                Route::Found {
+                    seconds: s1,
+                    meters: m1,
+                    coordinates: c1,
+                    ..
+                },
+            ) => {
+                assert!((s0 - s1).abs() < 1e-6, "omitted-z8 MLD {s1} != flat {s0}");
+                assert!((m0 - m1).abs() < 1e-3, "omitted-z8 meters {m1} != flat {m0}");
+                assert_eq!(c0.first(), c1.first());
+                assert_eq!(c0.last(), c1.last());
+            }
+            _ => panic!("expected identical Found routes, got {expected:?} vs {actual:?}"),
+        }
+
+        let used = mld_fallback.used_keys();
+        assert!(
+            !used.contains(&omitted_z8),
+            "omitted z8 key should not be resident/used"
+        );
+        // Must descend to child z11 macro-cells inside the omitted z8 macro-cell...
+        assert!(
+            used.iter().any(|k| {
+                let Some(rest) = k.strip_prefix("routing/cells/11/") else {
+                    return false;
+                };
+                let mut it = rest.split('/');
+                let x11: u32 = it.next().unwrap().parse().unwrap();
+                let y11: u32 = it.next().unwrap().parse().unwrap();
+                (x11 >> 3, y11 >> 3) == (omitted_x8, omitted_y8)
+            }),
+            "expected search to descend to child z11 cells of omitted z8 ({omitted_x8}/{omitted_y8}); used={used:?}"
+        );
+        // ...while still using surviving interior z8 macro-cells elsewhere on the same route!
+        assert!(
+            used.iter().any(|k| k.starts_with("routing/cells/8/")),
+            "expected search to still use surviving z8 macro-cells; used={used:?}"
+        );
+    }
+
+    #[test]
     fn rcl4_codec_roundtrip_way_metadata_and_snap_grid() {
         let mut way_meta = FastMap::default();
         way_meta.insert(

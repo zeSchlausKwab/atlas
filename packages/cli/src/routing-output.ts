@@ -45,6 +45,25 @@ export async function consumeRoutingOutput(
     }
     return out;
   }
+  async function peekAvailable(n: number): Promise<Uint8Array> {
+    const out = new Uint8Array(n);
+    let at = 0;
+    while (at < n) {
+      if (signal.aborted) break;
+      if (offset === buffer.length) {
+        const v = await iterator.next();
+        if (v.done) break;
+        buffer = v.value;
+        offset = 0;
+      }
+      const len = Math.min(n - at, buffer.length - offset);
+      out.set(buffer.subarray(offset, offset + len), at);
+      offset += len;
+      at += len;
+      position += len;
+    }
+    return out.subarray(0, at);
+  }
   let protocol = false,
     windowBytes = LEGACY_WINDOW_BYTES,
     pending = 0,
@@ -56,10 +75,24 @@ export async function consumeRoutingOutput(
     const v = new DataView(header.buffer),
       kl = v.getUint32(0, true),
       len = v.getUint32(4, true);
-    if (!kl || kl > 256 || len > CELL_BYTES)
+    if (!kl || kl > 256 || len > CELL_BYTES) {
+      const framePos = position - 8;
+      let keyHint = "";
+      if (kl > 0 && kl <= 256 && len > CELL_BYTES) {
+        try {
+          const raw = await peekAvailable(kl);
+          if (raw.length > 0) {
+            const safe = decoder.decode(raw).replace(/[^\x20-\x7e]/g, "?");
+            keyHint = ` for "${safe}"`;
+          }
+        } catch {
+          // Best-effort diagnostic only; preserve the frame length error.
+        }
+      }
       throw new Error(
-        `Invalid routing output frame at byte ${position - 8} after ${lastKey}: key ${kl} bytes, payload ${len} bytes (maximum ${CELL_BYTES})`,
+        `Invalid routing output frame at byte ${framePos} after ${lastKey}: key ${kl} bytes, payload ${len} bytes (maximum ${CELL_BYTES})${keyHint}`,
       );
+    }
     const key = decoder.decode((await take(kl))!);
     lastKey = key;
     if (!protocol && key !== "protocol")

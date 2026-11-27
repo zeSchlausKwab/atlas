@@ -4,6 +4,7 @@ import { PagedRouter, type CellRead } from "../packages/routing/src/paged";
 import { RoutingComposition } from "../packages/routing/src/composition";
 import { project } from "../packages/format/src/index";
 import type { Position } from "../packages/routing/src/index";
+import type { InputBlock } from "../packages/format/src/writer";
 import { transportFixture, points as fixturePoints } from "./helpers/transport-fixture";
 
 beforeAll(async () => {
@@ -953,6 +954,352 @@ describe("Phase 3: MLD/CRP, RCL4, Maneuvers, Waypoints, Isodistance & Cancellati
       westReader.dispose();
       eastReader.dispose();
       badEastReader.dispose();
+    }
+  });
+
+  test("single-chunk and multi-chunk federated routing descend seamlessly to z11 with zero missing-cell pauses when a z8 block is omitted in a zooms:[14,11,8] archive", async () => {
+    const { AtlasReader, FileSource } = await import(
+      "../packages/format/src/reader"
+    );
+    const { encodePackage } = await import(
+      "../packages/format/src/writer"
+    );
+    const { unproject } = await import("../packages/format/src/index");
+    const { OSM_ROUTING_CONTRACT } = await import(
+      "../packages/format/src/routing-contract"
+    );
+    const { AtlasRouter } = await import("../packages/routing/src/index");
+
+    // 7-node east-west walking corridor spanning 3 distinct z8 macro-cells:
+    // z8_west (nodes 1-2), z8_mid (nodes 3-4-5, OMITTED as oversized!), z8_east (nodes 6-7).
+    // Each z8 tile is 1.40625 deg wide: x=136 is [11.25, 12.65625), x=137 is [12.65625, 14.0625), x=138 is [14.0625, 15.46875).
+    // Place nodes 3-4-5 inside a single z11 macro-cell inside z8_mid, with adjacent z11 cells
+    // keeping z14 segment spans tiny (< 4096 cells).
+    const chain: Position[] = [
+      [12.50, 48.0], // z8=136 (start)
+      [12.64, 48.0], // z8=136 (just west of 12.65625)
+      [12.67, 48.0], // z8=137, z11_a (west boundary of z8_mid)
+      [12.74, 48.0], // z8=137, z11_a (interior)
+      [12.81, 48.0], // z8=137, z11_a (east boundary of z11_a)
+      [12.88, 48.0], // z8=137, z11_b
+      [13.05, 48.0], // z8=137, z11_c
+      [13.30, 48.0], // z8=137, z11_d
+      [13.55, 48.0], // z8=137, z11_e
+      [13.80, 48.0], // z8=137, z11_f
+      [14.04, 48.0], // z8=137, z11_g (just west of 14.0625)
+      [14.08, 48.0], // z8=138 (east of z8_mid)
+      [14.20, 48.0], // z8=138 (end)
+    ];
+    const z8s = chain.map((p) => cellAt(8, p));
+    const z11s = chain.map((p) => cellAt(11, p));
+    expect(z8s[0]![0]).toBe(136);
+    expect(z8s[1]![0]).toBe(136);
+    expect(z8s[2]![0]).toBe(137);
+    expect(z8s[10]![0]).toBe(137);
+    expect(z8s[11]![0]).toBe(138);
+    expect(z8s[12]![0]).toBe(138);
+    // Nodes 2,3,4 share one z11 macro-cell inside z8_mid so we can verify z11 macro-cell ascension!
+    expect(z11s[2]).toEqual(z11s[3]);
+    expect(z11s[3]).toEqual(z11s[4]);
+    expect(z11s[4]![0]).toBeLessThan(z11s[5]![0]);
+
+    const speed = 1.3; // walking m/s (<= 4.8 km/h max)
+    const ways = [{ way: 900, name: "Wanderweg", roadClass: 8 }];
+    // Build walking z14 RCL4 cells.
+    const cellSegs = new Map<string, number[]>();
+    for (let i = 0; i < chain.length - 1; i++) {
+      const a = cellAt(14, chain[i]!);
+      const b = cellAt(14, chain[i + 1]!);
+      for (let x = Math.min(a[0], b[0]); x <= Math.max(a[0], b[0]); x++) {
+        for (let y = Math.min(a[1], b[1]); y <= Math.max(a[1], b[1]); y++) {
+          const key = `routing/walking/cells/14/${x}/${y}`;
+          cellSegs.set(key, [...(cellSegs.get(key) ?? []), i]);
+        }
+      }
+    }
+    const segCost = (i: number) => {
+      const m = haversine(chain[i]!, chain[i + 1]!);
+      return { m, s: Math.fround(Math.fround(m / speed) + 0.001) };
+    };
+    const baseBlocks = new Map<string, Uint8Array>();
+    for (const [key, segIndices] of cellSegs) {
+      const parts = key.split("/");
+      const x = Number(parts[4]);
+      const y = Number(parts[5]);
+      const nodeIdxs = [
+        ...new Set(segIndices.flatMap((i) => [i, i + 1])),
+      ].sort((a, b) => a - b);
+      const nodes: RawNode[] = nodeIdxs.map((idx) => ({
+        id: idx + 1,
+        position: chain[idx]!,
+      }));
+      const segs: RawSeg[] = segIndices.map((idx) => {
+        const c = segCost(idx);
+        return {
+          a: nodeIdxs.indexOf(idx),
+          b: nodeIdxs.indexOf(idx + 1),
+          way: 900,
+          directions: 3,
+          costs: [c.s, c.s],
+          ordinal: idx,
+        };
+      });
+      baseBlocks.set(key, encodeRcl4(x, y, 0, nodes, segs, ways));
+    }
+
+    // Build z11 MLD1 cell for z11_a (nodes 3-4-5, boundary nodes id=3 and id=5) inside omitted z8_mid.
+    const z11a = z11s[2]!;
+    const e12 = segCost(1); // node 2 -> node 3 (cross in)
+    const e23 = segCost(2); // node 3 -> node 4 (internal)
+    const e34 = segCost(3); // node 4 -> node 5 (internal)
+    const e45 = segCost(4); // node 5 -> node 6 (cross out)
+    const z11aKey = `routing/walking/cells/11/${z11a[0]}/${z11a[1]}`;
+    const z11aBytes = encodeMld1({
+      z: 11,
+      x: z11a[0],
+      y: z11a[1],
+      profile: 0,
+      nodes: [
+        { id: 3, position: chain[2]!, entry: true, exit: true },
+        { id: 5, position: chain[4]!, entry: true, exit: true },
+      ],
+      portals: [
+        { nodeIdx: 0, way: 0, before: 0 },
+        { nodeIdx: 1, way: 0, before: 0 },
+      ],
+      shortcuts: [
+        { from: 0, to: 1, first: 0, seconds: e23.s + e34.s, meters: e23.m + e34.m },
+        { from: 1, to: 0, first: 1, seconds: e23.s + e34.s, meters: e23.m + e34.m },
+      ],
+      crossOut: [
+        { fromIdx: 0, toId: 2, toPosition: chain[1]!, way: 900, seconds: e12.s, meters: e12.m },
+        { fromIdx: 1, toId: 6, toPosition: chain[5]!, way: 900, seconds: e45.s, meters: e45.m },
+      ],
+      crossIn: [
+        { toIdx: 0, fromId: 2, fromPosition: chain[1]!, way: 900, seconds: e12.s, meters: e12.m },
+        { toIdx: 1, fromId: 6, fromPosition: chain[5]!, way: 900, seconds: e45.s, meters: e45.m },
+      ],
+    });
+
+    // Include an unrelated surviving z8 block (135/88) so the archive legitimately advertises
+    // zooms: [14, 11, 8] and readerHasOverlay(reader, "routing/walking/cells", 8) === true,
+    // while z8_mid (137/88) is ABSENT from the directory (simulating an oversized omitted z8!).
+    const otherZ8 = [135, z8s[0]![1]] as const;
+    const otherZ8Center = unproject((otherZ8[0] + 0.5) / 256, (otherZ8[1] + 0.5) / 256);
+    const otherZ8Key = `routing/walking/cells/8/${otherZ8[0]}/${otherZ8[1]}`;
+    const otherZ8Bytes = encodeMld1({
+      z: 8,
+      x: otherZ8[0],
+      y: otherZ8[1],
+      profile: 0,
+      nodes: [{ id: 9999, position: otherZ8Center, entry: true, exit: true }],
+      portals: [{ nodeIdx: 0, way: 0, before: 0 }],
+      shortcuts: [],
+      crossOut: [],
+      crossIn: [],
+    });
+
+    const rev = "b".repeat(64);
+    const wholeBounds: [number, number, number, number] = [9.5, 47.0, 16.0, 49.0];
+    const poly = (b: [number, number, number, number]): [number, number][] => [
+      [b[0], b[1]],
+      [b[2], b[1]],
+      [b[2], b[3]],
+      [b[0], b[3]],
+    ];
+    const makeArchive = async (
+      name: string,
+      bounds: [number, number, number, number],
+      completeBounds: [number, number, number, number],
+      blocks: InputBlock[],
+      selectionBounds?: [number, number, number, number],
+    ) => {
+      const pkg = await encodePackage(
+        {
+          format: "atlas",
+          version: 1,
+          name,
+          source: { url: "test", sha256: rev, attribution: "test" },
+          bounds,
+          minZoom: 0,
+          maxZoom: 0,
+          features: 0,
+          peaks: 0,
+          places: [],
+          capabilities: ["transport-routing"],
+          limitations: [],
+          ...(selectionBounds
+            ? {
+                selection: {
+                  polygon: poly(selectionBounds),
+                  parentSnapshot: rev,
+                  boundaryPolicy: "padded-whole-routing-cells" as const,
+                  routingPaddingCells: 0,
+                },
+              }
+            : {}),
+          transport: {
+            version: 1,
+            federation: {
+              version: 1,
+              namespace: "openstreetmap",
+              sourceRevision: rev,
+              contract: OSM_ROUTING_CONTRACT,
+              segmentIdentity: "osm-way-segment-v1",
+              completeBounds,
+            },
+            profiles: {
+              walking: {
+                prefix: "routing/walking/cells",
+                zoom: 14,
+                zooms: [14, 11, 8],
+                count: blocks.length,
+                codec: "rcl4",
+                overlayCodec: "mld1",
+                nodes: chain.length,
+                segments: chain.length - 1,
+                turns: 0,
+                skippedWays: 0,
+                unsupportedRestrictions: 0,
+                excludedRestrictionWays: 0,
+              },
+            },
+          },
+        },
+        blocks,
+        { paged: true },
+      );
+      return new AtlasReader(new FileSource(new Blob([pkg]))).open();
+    };
+
+    const allInputs: InputBlock[] = [
+      ...[...baseBlocks.entries()].map(([key, bytes]) => ({ key, bytes })),
+      { key: z11aKey, bytes: z11aBytes },
+      { key: otherZ8Key, bytes: otherZ8Bytes },
+    ];
+    // Split into overlapping west & east federated chunks across the omitted z8_mid (137/88):
+    // West covers [9.5, 47.0, 13.6, 49.0], East covers [13.2, 47.0, 16.0, 49.0].
+    // Both share completeBounds = wholeBounds (e.g. sibling excerpts or overlapping extracts)
+    // and both advertise zooms:[14,11,8] with 8/137/<y> absent!
+    const westBox: [number, number, number, number] = [9.5, 47.0, 13.6, 49.0];
+    const eastBox: [number, number, number, number] = [13.2, 47.0, 16.0, 49.0];
+    const filterBlocks = (b: [number, number, number, number]) =>
+      allInputs.filter((blk) => {
+        if (blk.key === otherZ8Key) return true;
+        if (blk.key === z11aKey) return b[0] <= 12.67 && b[2] >= 12.81;
+        const parts = blk.key.split("/");
+        const x = Number(parts[4]);
+        const y = Number(parts[5]);
+        const c = unproject((x + 0.5) / 16384, (y + 0.5) / 16384);
+        return c[0] >= b[0] - 0.05 && c[0] <= b[2] + 0.05;
+      });
+
+    const singleReader = await makeArchive("Whole", wholeBounds, wholeBounds, allInputs);
+    const westReader = await makeArchive(
+      "West",
+      westBox,
+      wholeBounds,
+      filterBlocks(westBox),
+      westBox,
+    );
+    const eastReader = await makeArchive(
+      "East",
+      eastBox,
+      wholeBounds,
+      filterBlocks(eastBox),
+      eastBox,
+    );
+
+    const singleRouter = new AtlasRouter(singleReader, async () => {});
+    const comp = new RoutingComposition([
+      { id: "west", reader: westReader },
+      { id: "east", reader: eastReader },
+    ]);
+    const compRouter = new PagedRouter(
+      comp.snapshot,
+      (key) => comp.read(key),
+      () => {},
+      async () => {},
+    );
+    const flatRouter = new PagedRouter(
+      "flat-walk",
+      async (key) => {
+        const bytes = baseBlocks.get(key);
+        return bytes
+          ? { bytes, fetchedBytes: bytes.byteLength }
+          : { empty: true, noOverlay: true, fetchedBytes: 0 };
+      },
+      () => {},
+      async () => {},
+    );
+
+    try {
+      const [flatRes, singleRes, compRes] = await Promise.all([
+        flatRouter.route(chain[0]!, chain[chain.length - 1]!, "walking", "routing/walking/cells"),
+        singleRouter.route(chain[0]!, chain[chain.length - 1]!, "walking"),
+        compRouter.route(
+          chain[0]!,
+          chain[chain.length - 1]!,
+          "walking",
+          comp.prefix("walking"),
+        ),
+      ]);
+
+      expect(flatRes.status).toBe("found");
+      expect(singleRes.status).toBe("found");
+      expect(compRes.status).toBe("found");
+      if (
+        flatRes.status !== "found" ||
+        singleRes.status !== "found" ||
+        compRes.status !== "found"
+      )
+        throw new Error("expected all routes to succeed without missing-data pauses");
+
+      expect(singleRes.seconds!).toBeCloseTo(flatRes.seconds!, 4);
+      expect(singleRes.meters).toBeCloseTo(flatRes.meters, 2);
+      expect(singleRes.coordinates).toEqual(flatRes.coordinates);
+      // Verify it descended to the z11 macro-cell inside the omitted z8_mid!
+      expect(singleRes.cells?.cells.some((c) => c.key === z11aKey)).toBe(true);
+
+      expect(compRes.seconds!).toBeCloseTo(flatRes.seconds!, 4);
+      expect(compRes.meters).toBeCloseTo(flatRes.meters, 2);
+      expect(compRes.coordinates).toEqual(flatRes.coordinates);
+      expect(compRes.cells?.cells.some((c) => c.key === z11aKey)).toBe(true);
+
+      // Direct read of the omitted z8 key on RoutingComposition returns empty (never missing!).
+      const omittedZ8Key = `routing/walking/cells/8/${z8s[2]![0]}/${z8s[2]![1]}`;
+      const omittedRead = await comp.read(omittedZ8Key);
+      expect(omittedRead.empty).toBe(true);
+      expect(omittedRead.missing).toBeUndefined();
+
+      // Mixed online+offline composition: if the only covering chunk for an overlay cell is offline
+      // with a cold cache, overlay read falls back to empty (not missing!).
+      const coldWest = await makeArchive(
+        "ColdWest",
+        westBox,
+        wholeBounds,
+        filterBlocks(westBox),
+        westBox,
+      );
+      coldWest.offline = true;
+      try {
+        const mixedComp = new RoutingComposition([
+          { id: "cold-west", reader: coldWest },
+          { id: "east", reader: eastReader },
+        ]);
+        const offlineOverlay = await mixedComp.read(z11aKey);
+        expect(offlineOverlay.empty).toBe(true);
+        expect(offlineOverlay.missing).toBeUndefined();
+      } finally {
+        coldWest.dispose();
+      }
+    } finally {
+      singleRouter.destroy();
+      compRouter.destroy();
+      flatRouter.destroy();
+      singleReader.dispose();
+      westReader.dispose();
+      eastReader.dispose();
     }
   });
 });

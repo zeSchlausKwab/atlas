@@ -21,11 +21,93 @@ pub const MLD_ZOOM_L1: u8 = 11;
 pub const MLD_ZOOM_L2: u8 = 8;
 pub const MLD_MAGIC: &[u8; 4] = b"MLD1";
 
+/// Maximum encoded byte length of a single emitted `MLD1` macro-cell (`z11` or `z8`).
+///
+/// Chosen at 8 MiB so every emitted macro-cell:
+/// - stays 4× below the 32 MiB `routing-output.ts` frame ceiling (`CELL_BYTES`),
+/// - fits inside `AtlasReader`'s 16 MiB `DEFAULT_DECODED_BUDGETS.routing` cache (2× headroom),
+/// - stays under ~19 MiB decoded WASM RAM (`MldCell::memory()` ≈ 2.29× encoded bytes
+///   for shortcut-dominated cells), fitting 5× inside the default 96 MiB `PagedRouter`
+///   budget and still fitting inside a 32 MiB `PagedRouter` cache,
+/// - keeps dense European driving/cycling `z8` cells (up to ~546 fully connected
+///   bidirectional boundary nodes, or up to 768 one-way/multi-component boundary nodes)
+///   and dense city-center `z11` cells enabled, while shedding bloated walking /
+///   ultra-dense `z8` blobs (e.g. DACH 34.5+ MiB) where traversing ~8–16 child `z11`
+///   cells transfers far fewer bytes over HTTP/FIPS.
+///
+/// Macro-cells exceeding this cap are omitted (`Ok(None)`), letting `PagedRouter`
+/// seamlessly descend to the next finer level (`z8` -> `z11` -> `z14`).
+pub const MAX_MLD_CELL_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum boundary-node count before abandoning a `z8` macro-cell prior to quadratic
+/// all-pairs Dijkstra construction.
+///
+/// At 28 bytes/shortcut, a fully connected bidirectional `z8` cell reaches
+/// `MAX_MLD_CELL_BYTES` (8 MiB) around ~546 boundary nodes. Allowing up to 768 boundary
+/// nodes preserves dense European driving/cycling `z8` cells (including divided highways
+/// and multi-component regions) whose shortcut matrix stays under 8 MiB, while immediately
+/// rejecting dense walking `z8` cells (1,000+ boundary nodes) in O(1) without wasting
+/// quadratic Dijkstra CPU.
+pub const MAX_MLD_Z8_BOUNDARY_NODES: usize = 768;
+
+/// Maximum boundary-node count before abandoning a `z11` macro-cell prior to all-pairs
+/// Dijkstra construction. Ultra-dense city-center `z11` cells exceeding this bound (or
+/// `MAX_MLD_CELL_BYTES`) are omitted along with their parent `z8` cell so search
+/// descends cleanly to base `z14` cells.
+pub const MAX_MLD_Z11_BOUNDARY_NODES: usize = 768;
+
 const MAX_MLD_NODES: usize = 200_000;
 const MAX_MLD_PORTALS: usize = 400_000;
 const MAX_MLD_SHORTCUTS: usize = 2_000_000;
 const MAX_MLD_CROSS: usize = 200_000;
 const MAX_MLD_TURNS: usize = 50_000;
+
+/// Exact encoded byte size of an `MLD1` macro-cell payload for the given section counts.
+#[inline]
+pub const fn mld_encoded_bytes(
+    nodes: usize,
+    portals: usize,
+    shortcuts: usize,
+    cross_out: usize,
+    cross_in: usize,
+    turns: usize,
+) -> usize {
+    44usize
+        .saturating_add(nodes.saturating_mul(25))
+        .saturating_add(portals.saturating_mul(20))
+        .saturating_add(shortcuts.saturating_mul(28))
+        .saturating_add(cross_out.saturating_mul(53))
+        .saturating_add(cross_in.saturating_mul(53))
+        .saturating_add(turns.saturating_mul(32))
+}
+
+/// Outcome of building a single `z11` or `z8` MLD macro-cell.
+///
+/// Distinguishing `Empty` (no cross-boundary edges at all) from `OmittedOversized`
+/// (had boundary crossings, but exceeded boundary-node or byte caps) lets callers
+/// omit parent `z8` cells whenever any non-empty child `z11` cell was skipped.
+#[derive(Clone, Debug)]
+pub enum MldBuildOutcome {
+    Built(MldCell),
+    Empty,
+    OmittedOversized {
+        boundary_nodes: usize,
+        estimated_bytes: usize,
+    },
+}
+
+impl MldBuildOutcome {
+    pub fn into_option(self) -> Option<MldCell> {
+        match self {
+            Self::Built(cell) => Some(cell),
+            Self::Empty | Self::OmittedOversized { .. } => None,
+        }
+    }
+
+    pub fn is_oversized(&self) -> bool {
+        matches!(self, Self::OmittedOversized { .. })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BoundaryNode {
@@ -263,14 +345,19 @@ impl MldCell {
         )
     }
 
+    pub fn encoded_bytes(&self) -> usize {
+        mld_encoded_bytes(
+            self.nodes.len(),
+            self.portals.len(),
+            self.shortcuts.len(),
+            self.cross_out.len(),
+            self.cross_in.len(),
+            self.turns.len(),
+        )
+    }
+
     pub fn encode(&self) -> Vec<u8> {
-        let size = 44
-            + self.nodes.len() * 25
-            + self.portals.len() * 20
-            + self.shortcuts.len() * 28
-            + self.cross_out.len() * 53
-            + self.cross_in.len() * 53
-            + self.turns.len() * 32;
+        let size = self.encoded_bytes();
         let mut out = Vec::with_capacity(size);
         out.extend_from_slice(MLD_MAGIC);
         out.extend_from_slice(&(self.address.z as u32).to_le_bytes());
@@ -530,16 +617,26 @@ pub fn build_mld_overlay(base_cells: &[Cell], profile: u32) -> Result<MldOverlay
     }
 
     let mut level_11 = BTreeMap::new();
+    let mut poisoned_z8 = FastSet::<(u32, u32)>::default();
     for (addr_11, cells) in groups_11 {
-        if let Some(mld) = build_mld_cell_z11(addr_11, &cells, profile)? {
-            level_11.insert(addr_11, mld);
+        match build_mld_cell_z11_checked(addr_11, &cells, profile)? {
+            MldBuildOutcome::Built(mld) => {
+                level_11.insert(addr_11, mld);
+            }
+            MldBuildOutcome::Empty => {}
+            MldBuildOutcome::OmittedOversized { .. } => {
+                // Never build a z8 macro-cell on top of an incomplete set of non-empty z11 children.
+                poisoned_z8.insert((addr_11.0 >> 3, addr_11.1 >> 3));
+            }
         }
     }
 
     let mut groups_8 = BTreeMap::<(u32, u32), Vec<&MldCell>>::new();
     for (&addr_11, mld_cell) in &level_11 {
         let m8 = (addr_11.0 >> 3, addr_11.1 >> 3);
-        groups_8.entry(m8).or_default().push(mld_cell);
+        if !poisoned_z8.contains(&m8) {
+            groups_8.entry(m8).or_default().push(mld_cell);
+        }
     }
 
     let mut level_8 = BTreeMap::new();
@@ -628,14 +725,41 @@ fn rte2_round(c: f64) -> f64 {
 }
 
 /// Build a single z11 macro-cell from all base z14 cells belonging to `macro_addr`.
-/// Returns `Ok(None)` when the macro-cell has no boundary nodes.
+/// Returns `Ok(None)` when the macro-cell has no boundary nodes or exceeds MLD bounds.
 pub fn build_mld_cell_z11(
     macro_addr: (u32, u32),
     base_cells: &[&Cell],
     profile: u32,
 ) -> Result<Option<MldCell>, String> {
+    build_mld_cell_z11_checked(macro_addr, base_cells, profile).map(MldBuildOutcome::into_option)
+}
+
+/// Build a single z11 macro-cell using the default `MAX_MLD_Z11_BOUNDARY_NODES` and
+/// `MAX_MLD_CELL_BYTES` bounds, distinguishing empty cells from oversized omissions.
+pub fn build_mld_cell_z11_checked(
+    macro_addr: (u32, u32),
+    base_cells: &[&Cell],
+    profile: u32,
+) -> Result<MldBuildOutcome, String> {
+    build_mld_cell_z11_with_limits(
+        macro_addr,
+        base_cells,
+        profile,
+        MAX_MLD_Z11_BOUNDARY_NODES,
+        MAX_MLD_CELL_BYTES,
+    )
+}
+
+/// Build a single z11 macro-cell with explicit boundary-node and encoded-byte caps.
+pub fn build_mld_cell_z11_with_limits(
+    macro_addr: (u32, u32),
+    base_cells: &[&Cell],
+    profile: u32,
+    max_boundary_nodes: usize,
+    max_bytes: usize,
+) -> Result<MldBuildOutcome, String> {
     if base_cells.is_empty() {
-        return Ok(None);
+        return Ok(MldBuildOutcome::Empty);
     }
 
     // Collect every node owned by a z14 cell inside this z11 macro-cell.
@@ -678,7 +802,7 @@ pub fn build_mld_cell_z11(
     }
 
     if owned_nodes.is_empty() {
-        return Ok(None);
+        return Ok(MldBuildOutcome::Empty);
     }
 
     let mut internal_adj: Vec<Vec<LocalArc>> = vec![Vec::new(); owned_nodes.len()];
@@ -759,7 +883,26 @@ pub fn build_mld_cell_z11(
         .filter(|&i| is_entry[i] || is_exit[i])
         .collect();
     if boundary_locals.is_empty() {
-        return Ok(None);
+        return Ok(MldBuildOutcome::Empty);
+    }
+    let pre_bytes = mld_encoded_bytes(
+        boundary_locals.len(),
+        boundary_locals.len(),
+        0,
+        raw_cross_out.len(),
+        raw_cross_in.len(),
+        0,
+    );
+    if boundary_locals.len() > max_boundary_nodes
+        || boundary_locals.len() > MAX_MLD_NODES
+        || raw_cross_out.len() > MAX_MLD_CROSS
+        || raw_cross_in.len() > MAX_MLD_CROSS
+        || pre_bytes > max_bytes
+    {
+        return Ok(MldBuildOutcome::OmittedOversized {
+            boundary_nodes: boundary_locals.len(),
+            estimated_bytes: pre_bytes,
+        });
     }
     boundary_locals.sort_by_key(|&i| owned_nodes[i].id);
 
@@ -842,20 +985,26 @@ pub fn build_mld_cell_z11(
     }
     entry_portals.sort_by_key(|&(_, k)| k);
 
+    let base_bytes = mld_encoded_bytes(
+        boundary_nodes.len(),
+        entry_portals.len(),
+        0,
+        cross_out.len(),
+        cross_in.len(),
+        boundary_turns.len(),
+    );
+    if boundary_turns.len() > MAX_MLD_TURNS
+        || entry_portals.len() > MAX_MLD_PORTALS
+        || base_bytes > max_bytes
+    {
+        return Ok(MldBuildOutcome::OmittedOversized {
+            boundary_nodes: boundary_nodes.len(),
+            estimated_bytes: base_bytes,
+        });
+    }
+
     let mut portals: Vec<Portal> = Vec::new();
     let mut portal_map = FastMap::<Portal, u32>::default();
-    let mut intern_portal = |bidx: u32, way: i64, before: i64| -> u32 {
-        let p = Portal {
-            node_idx: bidx,
-            way,
-            before,
-        };
-        *portal_map.entry(p).or_insert_with(|| {
-            let idx = portals.len() as u32;
-            portals.push(p);
-            idx
-        })
-    };
 
     let mut shortcuts: Vec<Shortcut> = Vec::new();
     let mut dist = FastMap::<Key, (f64, f64, Key)>::default();
@@ -866,7 +1015,13 @@ pub fn build_mld_cell_z11(
         queue.clear();
         let start_bidx = local_to_bidx[&start_local];
         let start_restricted = owned_nodes[start_local].restricted;
-        let from_portal_idx = intern_portal(start_bidx, entry_key.way, entry_key.before);
+        let from_portal_idx = intern_portal(
+            &mut portals,
+            &mut portal_map,
+            start_bidx,
+            entry_key.way,
+            entry_key.before,
+        );
 
         // If unrestricted, block useless cycles back to start_local at 0 cost without emitting a 0-edge shortcut.
         if !start_restricted {
@@ -932,9 +1087,20 @@ pub fn build_mld_cell_z11(
             let u_local = owned_idx[&cur.key.node];
             if is_exit[u_local] && (start_restricted || cur.key != entry_key) {
                 let to_bidx = local_to_bidx[&u_local];
-                let to_portal_idx = intern_portal(to_bidx, cur.key.way, cur.key.before);
-                let first_portal_idx =
-                    intern_portal(start_bidx, first_key.way, first_key.before);
+                let to_portal_idx = intern_portal(
+                    &mut portals,
+                    &mut portal_map,
+                    to_bidx,
+                    cur.key.way,
+                    cur.key.before,
+                );
+                let first_portal_idx = intern_portal(
+                    &mut portals,
+                    &mut portal_map,
+                    start_bidx,
+                    first_key.way,
+                    first_key.before,
+                );
                 shortcuts.push(Shortcut {
                     from_portal: from_portal_idx,
                     to_portal: to_portal_idx,
@@ -942,6 +1108,23 @@ pub fn build_mld_cell_z11(
                     seconds: best_s,
                     meters: best_m,
                 });
+                let current_bytes = mld_encoded_bytes(
+                    boundary_nodes.len(),
+                    portals.len(),
+                    shortcuts.len(),
+                    cross_out.len(),
+                    cross_in.len(),
+                    boundary_turns.len(),
+                );
+                if current_bytes > max_bytes
+                    || portals.len() > MAX_MLD_PORTALS
+                    || shortcuts.len() > MAX_MLD_SHORTCUTS
+                {
+                    return Ok(MldBuildOutcome::OmittedOversized {
+                        boundary_nodes: boundary_nodes.len(),
+                        estimated_bytes: current_bytes,
+                    });
+                }
             }
             for arc in &internal_adj[u_local] {
                 let to_node = &owned_nodes[arc.to];
@@ -980,7 +1163,22 @@ pub fn build_mld_cell_z11(
         }
     }
 
-    Ok(Some(MldCell::new(
+    let final_bytes = mld_encoded_bytes(
+        boundary_nodes.len(),
+        portals.len(),
+        shortcuts.len(),
+        cross_out.len(),
+        cross_in.len(),
+        boundary_turns.len(),
+    );
+    if final_bytes > max_bytes {
+        return Ok(MldBuildOutcome::OmittedOversized {
+            boundary_nodes: boundary_nodes.len(),
+            estimated_bytes: final_bytes,
+        });
+    }
+
+    Ok(MldBuildOutcome::Built(MldCell::new(
         CellAddr::new(MLD_ZOOM_L1, macro_addr.0, macro_addr.1),
         profile,
         boundary_nodes,
@@ -992,15 +1190,62 @@ pub fn build_mld_cell_z11(
     )?))
 }
 
+#[inline]
+fn intern_portal(
+    portals: &mut Vec<Portal>,
+    portal_map: &mut FastMap<Portal, u32>,
+    bidx: u32,
+    way: i64,
+    before: i64,
+) -> u32 {
+    let p = Portal {
+        node_idx: bidx,
+        way,
+        before,
+    };
+    *portal_map.entry(p).or_insert_with(|| {
+        let idx = portals.len() as u32;
+        portals.push(p);
+        idx
+    })
+}
+
 /// Build a single z8 macro-cell directly from its child z11 macro-cells.
-/// Returns `Ok(None)` when the z8 macro-cell has no boundary nodes.
+/// Returns `Ok(None)` when the z8 macro-cell has no boundary nodes or exceeds MLD bounds.
 pub fn build_mld_cell_z8(
     macro_addr: (u32, u32),
     z11_cells: &[&MldCell],
     profile: u32,
 ) -> Result<Option<MldCell>, String> {
+    build_mld_cell_z8_checked(macro_addr, z11_cells, profile).map(MldBuildOutcome::into_option)
+}
+
+/// Build a single z8 macro-cell using the default `MAX_MLD_Z8_BOUNDARY_NODES` and
+/// `MAX_MLD_CELL_BYTES` bounds, distinguishing empty cells from oversized omissions.
+pub fn build_mld_cell_z8_checked(
+    macro_addr: (u32, u32),
+    z11_cells: &[&MldCell],
+    profile: u32,
+) -> Result<MldBuildOutcome, String> {
+    build_mld_cell_z8_with_limits(
+        macro_addr,
+        z11_cells,
+        profile,
+        MAX_MLD_Z8_BOUNDARY_NODES,
+        MAX_MLD_CELL_BYTES,
+    )
+}
+
+/// Build a single z8 macro-cell with explicit boundary-node and encoded-byte caps.
+pub fn build_mld_cell_z8_with_limits(
+    macro_addr: (u32, u32),
+    z11_cells: &[&MldCell],
+    profile: u32,
+    max_boundary_nodes: usize,
+    max_bytes: usize,
+) -> Result<MldBuildOutcome, String> {
     if z11_cells.is_empty() {
-        return Ok(None);
+        return Ok(MldBuildOutcome::Empty);
     }
     let mut sorted_children: Vec<&MldCell> = z11_cells.to_vec();
     sorted_children.sort_by_key(|c| (c.address.x, c.address.y));
@@ -1072,7 +1317,26 @@ pub fn build_mld_cell_z8(
         .into_iter()
         .collect();
     if boundary_ids.is_empty() {
-        return Ok(None);
+        return Ok(MldBuildOutcome::Empty);
+    }
+    let pre_bytes = mld_encoded_bytes(
+        boundary_ids.len(),
+        boundary_ids.len(),
+        0,
+        raw_cross_out.len(),
+        raw_cross_in.len(),
+        0,
+    );
+    if boundary_ids.len() > max_boundary_nodes
+        || boundary_ids.len() > MAX_MLD_NODES
+        || raw_cross_out.len() > MAX_MLD_CROSS
+        || raw_cross_in.len() > MAX_MLD_CROSS
+        || pre_bytes > max_bytes
+    {
+        return Ok(MldBuildOutcome::OmittedOversized {
+            boundary_nodes: boundary_ids.len(),
+            estimated_bytes: pre_bytes,
+        });
     }
     boundary_ids.sort();
 
@@ -1153,20 +1417,26 @@ pub fn build_mld_cell_z8(
     }
     entry_portals.sort();
 
+    let base_bytes = mld_encoded_bytes(
+        boundary_nodes.len(),
+        entry_portals.len(),
+        0,
+        cross_out.len(),
+        cross_in.len(),
+        boundary_turns.len(),
+    );
+    if boundary_turns.len() > MAX_MLD_TURNS
+        || entry_portals.len() > MAX_MLD_PORTALS
+        || base_bytes > max_bytes
+    {
+        return Ok(MldBuildOutcome::OmittedOversized {
+            boundary_nodes: boundary_nodes.len(),
+            estimated_bytes: base_bytes,
+        });
+    }
+
     let mut portals: Vec<Portal> = Vec::new();
     let mut portal_map = FastMap::<Portal, u32>::default();
-    let mut intern_portal = |bidx: u32, way: i64, before: i64| -> u32 {
-        let p = Portal {
-            node_idx: bidx,
-            way,
-            before,
-        };
-        *portal_map.entry(p).or_insert_with(|| {
-            let idx = portals.len() as u32;
-            portals.push(p);
-            idx
-        })
-    };
 
     let mut shortcuts = Vec::new();
     // Map (key, via_shortcut) -> (seconds, meters, first_key)
@@ -1178,7 +1448,13 @@ pub fn build_mld_cell_z8(
         queue.clear();
         let start_bidx = id_to_bidx[&entry_key.node];
         let start_restricted = boundary_nodes[start_bidx as usize].restricted;
-        let from_portal_idx = intern_portal(start_bidx, entry_key.way, entry_key.before);
+        let from_portal_idx = intern_portal(
+            &mut portals,
+            &mut portal_map,
+            start_bidx,
+            entry_key.way,
+            entry_key.before,
+        );
         let (start_ci, start_bi) = node_owner[&entry_key.node];
         let start_child = sorted_children[start_ci];
 
@@ -1355,8 +1631,20 @@ pub fn build_mld_cell_z8(
         exits.sort_by_key(|&(k, _)| k);
         for (to_key, (seconds, meters, first_key)) in exits {
             let to_bidx = id_to_bidx[&to_key.node];
-            let to_portal_idx = intern_portal(to_bidx, to_key.way, to_key.before);
-            let first_portal_idx = intern_portal(start_bidx, first_key.way, first_key.before);
+            let to_portal_idx = intern_portal(
+                &mut portals,
+                &mut portal_map,
+                to_bidx,
+                to_key.way,
+                to_key.before,
+            );
+            let first_portal_idx = intern_portal(
+                &mut portals,
+                &mut portal_map,
+                start_bidx,
+                first_key.way,
+                first_key.before,
+            );
             shortcuts.push(Shortcut {
                 from_portal: from_portal_idx,
                 to_portal: to_portal_idx,
@@ -1364,10 +1652,42 @@ pub fn build_mld_cell_z8(
                 seconds,
                 meters,
             });
+            let current_bytes = mld_encoded_bytes(
+                boundary_nodes.len(),
+                portals.len(),
+                shortcuts.len(),
+                cross_out.len(),
+                cross_in.len(),
+                boundary_turns.len(),
+            );
+            if current_bytes > max_bytes
+                || portals.len() > MAX_MLD_PORTALS
+                || shortcuts.len() > MAX_MLD_SHORTCUTS
+            {
+                return Ok(MldBuildOutcome::OmittedOversized {
+                    boundary_nodes: boundary_nodes.len(),
+                    estimated_bytes: current_bytes,
+                });
+            }
         }
     }
 
-    Ok(Some(MldCell::new(
+    let final_bytes = mld_encoded_bytes(
+        boundary_nodes.len(),
+        portals.len(),
+        shortcuts.len(),
+        cross_out.len(),
+        cross_in.len(),
+        boundary_turns.len(),
+    );
+    if final_bytes > max_bytes {
+        return Ok(MldBuildOutcome::OmittedOversized {
+            boundary_nodes: boundary_nodes.len(),
+            estimated_bytes: final_bytes,
+        });
+    }
+
+    Ok(MldBuildOutcome::Built(MldCell::new(
         CellAddr::new(MLD_ZOOM_L2, macro_addr.0, macro_addr.1),
         profile,
         boundary_nodes,
@@ -1377,4 +1697,238 @@ pub fn build_mld_cell_z8(
         cross_in,
         boundary_turns,
     )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cells::extract_cell_v4, Graph, Node, Segment};
+
+    fn synthetic_z11_child(
+        z11_addr: (u32, u32),
+        n_nodes: usize,
+        fully_connected: bool,
+    ) -> MldCell {
+        // Place all nodes just east of the z8 x=136|137 seam (12.65625°) inside z11=(1096, 712)
+        // with cross-in/cross-out edges crossing west into z8=(136, 89).
+        let seam_lon = (137.0 / 256.0) * 360.0 - 180.0; // 12.65625
+        let inside_lon = seam_lon + 0.002;
+        let outside_lon = seam_lon - 0.002;
+        let base_lat = 48.0;
+        assert_eq!(cell_at(MLD_ZOOM_L1, [inside_lon, base_lat]), z11_addr);
+        assert_ne!(
+            cell_at(MLD_ZOOM_L2, [outside_lon, base_lat]),
+            (z11_addr.0 >> 3, z11_addr.1 >> 3)
+        );
+
+        let speed = crate::Graph::MAX_PROFILE_SPEEDS[0];
+        let mut nodes = Vec::with_capacity(n_nodes);
+        let mut portals = Vec::with_capacity(n_nodes);
+        let mut cross_out = Vec::with_capacity(n_nodes);
+        let mut cross_in = Vec::with_capacity(n_nodes);
+        for i in 0..n_nodes {
+            let lat = base_lat + (i as f64) * 1e-5;
+            let pos = [inside_lon, lat];
+            let ext_pos = [outside_lon, lat];
+            let d = distance(pos, ext_pos);
+            let s = d / speed + 1.0;
+            nodes.push(BoundaryNode {
+                id: (i + 1) as i64,
+                position: pos,
+                restricted: false,
+                is_entry: true,
+                is_exit: true,
+            });
+            portals.push(Portal {
+                node_idx: i as u32,
+                way: 0,
+                before: 0,
+            });
+            cross_out.push(CrossOutEdge {
+                from_idx: i as u32,
+                to_id: 100_000 + i as i64,
+                to_position: ext_pos,
+                way: 1000 + i as i64,
+                seconds: s,
+                meters: d,
+                to_restricted: false,
+            });
+            cross_in.push(CrossInEdge {
+                to_idx: i as u32,
+                from_id: 100_000 + i as i64,
+                from_position: ext_pos,
+                way: 1000 + i as i64,
+                seconds: s,
+                meters: d,
+                from_restricted: false,
+            });
+        }
+        let mut shortcuts = Vec::new();
+        if fully_connected {
+            shortcuts.reserve(n_nodes * n_nodes.saturating_sub(1));
+            for i in 0..n_nodes {
+                for j in 0..n_nodes {
+                    if i == j {
+                        continue;
+                    }
+                    let d = distance(nodes[i].position, nodes[j].position);
+                    let s = d / speed + 1.0;
+                    shortcuts.push(Shortcut {
+                        from_portal: i as u32,
+                        to_portal: j as u32,
+                        first_portal: i as u32,
+                        seconds: s,
+                        meters: d,
+                    });
+                }
+            }
+        }
+        MldCell::new(
+            CellAddr::new(MLD_ZOOM_L1, z11_addr.0, z11_addr.1),
+            0,
+            nodes,
+            portals,
+            shortcuts,
+            cross_out,
+            cross_in,
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn z8_exceeding_boundary_node_cap_returns_none_before_dijkstra() {
+        let z11_addr = cell_at(MLD_ZOOM_L1, [12.65825, 48.0]);
+        let z8_addr = (z11_addr.0 >> 3, z11_addr.1 >> 3);
+        let child = synthetic_z11_child(z11_addr, MAX_MLD_Z8_BOUNDARY_NODES + 8, false);
+        let outcome = build_mld_cell_z8_checked(z8_addr, &[&child], 0).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                MldBuildOutcome::OmittedOversized { boundary_nodes, .. }
+                if boundary_nodes == MAX_MLD_Z8_BOUNDARY_NODES + 8
+            ),
+            "expected OmittedOversized, got {outcome:?}"
+        );
+        assert!(build_mld_cell_z8(z8_addr, &[&child], 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn z8_exceeding_byte_cap_aborts_cleanly_and_returns_none() {
+        let z11_addr = cell_at(MLD_ZOOM_L1, [12.65825, 48.0]);
+        let z8_addr = (z11_addr.0 >> 3, z11_addr.1 >> 3);
+        // 560 fully connected boundary nodes is under MAX_MLD_Z8_BOUNDARY_NODES (768),
+        // yet produces 560*559 = 313,040 shortcuts (~8.83 MiB > MAX_MLD_CELL_BYTES = 8 MiB).
+        let dense_child = synthetic_z11_child(z11_addr, 560, true);
+        let outcome = build_mld_cell_z8_checked(z8_addr, &[&dense_child], 0).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                MldBuildOutcome::OmittedOversized { estimated_bytes, .. }
+                if estimated_bytes > MAX_MLD_CELL_BYTES
+            ),
+            "expected OmittedOversized above 8 MiB, got {outcome:?}"
+        );
+        assert!(build_mld_cell_z8(z8_addr, &[&dense_child], 0).unwrap().is_none());
+
+        // A dense driving-sized z8 cell (~420 boundary nodes, ~5.0 MiB) stays enabled under 8 MiB!
+        let medium_child = synthetic_z11_child(z11_addr, 420, true);
+        let kept = build_mld_cell_z8(z8_addr, &[&medium_child], 0)
+            .unwrap()
+            .expect("dense European driving-sized z8 cell (~5 MiB) should remain enabled");
+        assert_eq!(kept.encode().len(), kept.encoded_bytes());
+        assert!(kept.encoded_bytes() > 4 * 1024 * 1024);
+        assert!(kept.encoded_bytes() <= MAX_MLD_CELL_BYTES);
+    }
+
+    #[test]
+    fn oversized_z11_omits_z11_and_poisons_parent_z8_in_overlay() {
+        // Place > MAX_MLD_Z11_BOUNDARY_NODES crossings across a single z11 seam (which is also
+        // inside a z8 cell that has another small sibling z11 cell). The oversized z11 must be
+        // omitted AND its parent z8 must also be omitted (never built from partial z11 children!).
+        let seam_lon = (1097.0 / 2048.0) * 360.0 - 180.0; // seam between z11 x=1096 and x=1097 (both inside z8 x=137)
+        let crossings = MAX_MLD_Z11_BOUNDARY_NODES + 4;
+        let mut nodes = Vec::with_capacity(crossings * 2 + 2);
+        let mut segments = Vec::with_capacity(crossings + 1);
+        let mut costs = Vec::with_capacity(crossings + 1);
+        let speed = crate::Graph::MAX_PROFILE_SPEEDS[0];
+        for i in 0..crossings {
+            let lat = 48.0 + (i as f64) * 1e-5;
+            let a = (i * 2) as u32;
+            let b = a + 1;
+            nodes.push(Node {
+                id: (a + 1) as i64,
+                position: [seam_lon - 0.001, lat],
+            });
+            nodes.push(Node {
+                id: (b + 1) as i64,
+                position: [seam_lon + 0.001, lat],
+            });
+            let d = distance(nodes[a as usize].position, nodes[b as usize].position);
+            segments.push(Segment {
+                a,
+                b,
+                way: (20_000 + i) as i64,
+                directions: 3,
+            });
+            costs.push([d / speed, d / speed]);
+        }
+        // Also add a small crossing at the outer z8 seam (x=136|137) inside sibling z11=(1096, 711)
+        // so z8=(137, 89) would have had a valid boundary node if it weren't poisoned by its oversized sibling!
+        let z8_seam_lon = (137.0 / 256.0) * 360.0 - 180.0;
+        let a_idx = nodes.len() as u32;
+        let b_idx = a_idx + 1;
+        nodes.push(Node {
+            id: 900_001,
+            position: [z8_seam_lon - 0.001, 48.12],
+        });
+        nodes.push(Node {
+            id: 900_002,
+            position: [z8_seam_lon + 0.001, 48.12],
+        });
+        let d = distance(nodes[a_idx as usize].position, nodes[b_idx as usize].position);
+        segments.push(Segment {
+            a: a_idx,
+            b: b_idx,
+            way: 99_999,
+            directions: 3,
+        });
+        costs.push([d / speed, d / speed]);
+
+        let g = Graph::new(nodes, segments)
+            .unwrap()
+            .with_costs(0, costs, vec![])
+            .unwrap();
+        let mut by_cell: BTreeMap<(u32, u32), Vec<u32>> = BTreeMap::new();
+        for (idx, seg) in g.segments.iter().enumerate() {
+            let ca = cell(g.nodes[seg.a as usize].position);
+            let cb = cell(g.nodes[seg.b as usize].position);
+            for x in ca.0.min(cb.0)..=ca.0.max(cb.0) {
+                for y in ca.1.min(cb.1)..=ca.1.max(cb.1) {
+                    by_cell.entry((x, y)).or_default().push(idx as u32);
+                }
+            }
+        }
+        let base_cells: Vec<Cell> = by_cell
+            .into_iter()
+            .map(|(addr, ids)| extract_cell_v4(&g, addr, ids).unwrap())
+            .collect();
+        let overlay = build_mld_overlay(&base_cells, 0).unwrap();
+        let dense_z11 = cell_at(MLD_ZOOM_L1, [seam_lon - 0.001, 48.0]);
+        let sibling_z11 = cell_at(MLD_ZOOM_L1, [z8_seam_lon + 0.001, 48.12]);
+        let parent_z8 = (dense_z11.0 >> 3, dense_z11.1 >> 3);
+        assert_eq!(parent_z8, (sibling_z11.0 >> 3, sibling_z11.1 >> 3));
+        assert!(
+            !overlay.level_11.contains_key(&dense_z11),
+            "oversized z11 must be omitted"
+        );
+        assert!(
+            overlay.level_11.contains_key(&sibling_z11),
+            "small sibling z11 should still be built"
+        );
+        assert!(
+            !overlay.level_8.contains_key(&parent_z8),
+            "parent z8 must be poisoned when any non-empty child z11 is omitted"
+        );
+    }
 }

@@ -1005,7 +1005,14 @@ export class PagedRouter {
             Math.max(1, step.mandatory),
           );
           for (let i = 0; i < cells.length; i++) {
-            const key = cells[i]!.key;
+            const cell = cells[i]!;
+            const key = cell.key;
+            if (
+              (cell.z === 11 || cell.z === 8) &&
+              this.noOverlayZooms.has(`${this.prefix}:${cell.z}`)
+            ) {
+              continue;
+            }
             if (i < mandatoryCount || !speculativeMissing.has(key)) {
               this.states.set(key, "loading");
             }
@@ -1014,6 +1021,16 @@ export class PagedRouter {
           // Fetch all needed frontier cells concurrently (up to FETCH_CONCURRENCY in parallel).
           const reads = await raceAbort(
             mapBounded(cells, FETCH_CONCURRENCY, signal, (cell, i) => {
+              if (
+                (cell.z === 11 || cell.z === 8) &&
+                this.noOverlayZooms.has(`${this.prefix}:${cell.z}`)
+              ) {
+                return Promise.resolve({
+                  empty: true,
+                  noOverlay: true,
+                  fetchedBytes: 0,
+                });
+              }
               if (i >= mandatoryCount) {
                 const cachedMissing = speculativeMissing.get(cell.key);
                 if (cachedMissing) return Promise.resolve(cachedMissing);

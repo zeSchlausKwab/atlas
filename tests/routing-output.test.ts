@@ -118,6 +118,25 @@ test("bad lengths report the exact stream position before payload allocation", a
   ).rejects.toThrow(
     /at byte \d+ after protocol: key 20 bytes, payload 34603008 bytes/,
   );
+
+  // When key bytes follow the oversized header, include a safe key preview without allocating payload.
+  const key = text.encode("routing/walking/cells/8/134/88");
+  const oversized = new Uint8Array(8 + key.length);
+  const ov = new DataView(oversized.buffer);
+  ov.setUint32(0, key.length, true);
+  ov.setUint32(4, 34_534_282, true);
+  oversized.set(key, 8);
+  await expect(
+    consumeRoutingOutput(
+      { add: async () => {} },
+      parts([protocol(), oversized]),
+      [],
+      true,
+      async () => {},
+    ),
+  ).rejects.toThrow(
+    /at byte \d+ after protocol: key 30 bytes, payload 34534282 bytes \(maximum 33554432\) for "routing\/walking\/cells\/8\/134\/88"/,
+  );
 });
 test("truncation, missing final metadata and malformed credit never silently succeed", async () => {
   for (const frames of [
@@ -180,6 +199,10 @@ test("protocol v2 pipelined sliding credit window accepts larger batches and enf
       frame("ack"),
       cell(3, 2_000_000),
       frame("ack"),
+      // A single macro-cell between windowBytes (4 MiB) and MAX_MLD_CELL_BYTES (8 MiB)
+      // starts a fresh credit window (pending == 0) and flushes immediately on ack.
+      cell(4, 7_500_000),
+      frame("ack"),
       metadata(),
     ]),
     ["walking"],
@@ -188,8 +211,8 @@ test("protocol v2 pipelined sliding credit window accepts larger batches and enf
       acks++;
     },
   );
-  expect(written).toBe(3);
-  expect(acks).toBe(2);
+  expect(written).toBe(4);
+  expect(acks).toBe(3);
   expect(result).toEqual({ walking: { count: 2 } });
 
   // Exceeding v2 negotiated window without ack must still fail.

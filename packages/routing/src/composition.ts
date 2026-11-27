@@ -318,7 +318,7 @@ export class RoutingComposition implements RoutingCellProvider {
         unavailable = true;
       }
     }
-    if (isOverlay && this.sources.every((s) => s.reader.offline)) {
+    if (isOverlay && sources.every((s) => s.reader.offline)) {
       return { empty: true, fetchedBytes: 0 };
     }
     return {

@@ -11,7 +11,9 @@ use atlas_routing::{
     cells::{cell, Cell},
     distance,
     hash::FastMap,
-    mld::{build_mld_cell_z11, build_mld_cell_z8, MldCell},
+    mld::{
+        build_mld_cell_z11_checked, build_mld_cell_z8_checked, MldBuildOutcome, MldCell,
+    },
     Graph, Node, RoadClass, Segment, Turn, WayMeta,
 };
 use osmpbfreader::{blocks, NodeId, OsmId};
@@ -194,8 +196,11 @@ struct MldStreamBuilder {
     z11_col: BTreeMap<u32, Vec<Cell>>,
     current_mx8: Option<u32>,
     z8_col: BTreeMap<u32, Vec<MldCell>>,
+    poisoned_z8_rows: HashSet<u32>,
     emitted_z11: u64,
     emitted_z8: u64,
+    omitted_z11: u64,
+    omitted_z8: u64,
 }
 
 impl MldStreamBuilder {
@@ -207,8 +212,11 @@ impl MldStreamBuilder {
             z11_col: BTreeMap::new(),
             current_mx8: None,
             z8_col: BTreeMap::new(),
+            poisoned_z8_rows: HashSet::new(),
             emitted_z11: 0,
             emitted_z8: 0,
+            omitted_z11: 0,
+            omitted_z8: 0,
         }
     }
 
@@ -216,25 +224,38 @@ impl MldStreamBuilder {
         let Some(mx8) = self.current_mx8.take() else {
             return Ok(());
         };
-        let col = std::mem::take(&mut self.z8_col);
+        let mut col = std::mem::take(&mut self.z8_col);
+        let poisoned = std::mem::take(&mut self.poisoned_z8_rows);
+        for my8 in &poisoned {
+            col.remove(my8);
+        }
+        self.omitted_z8 += poisoned.len() as u64;
         if col.is_empty() {
             return Ok(());
         }
         let entries: Vec<(u32, Vec<MldCell>)> = col.into_iter().collect();
         let profile = self.profile;
-        let built: Vec<Option<MldCell>> = entries
+        let built: Vec<MldBuildOutcome> = entries
             .into_par_iter()
             .map(|(my8, cells)| {
                 let refs: Vec<&MldCell> = cells.iter().collect();
-                build_mld_cell_z8((mx8, my8), &refs, profile)
+                build_mld_cell_z8_checked((mx8, my8), &refs, profile)
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| -> Error { e.into() })?;
-        for mld in built.into_iter().flatten() {
-            let key = mld.mode_key(self.mode_name);
-            let bytes = mld.encode();
-            emit(&key, &bytes)?;
-            self.emitted_z8 += 1;
+        for outcome in built {
+            match outcome {
+                MldBuildOutcome::Built(mld) => {
+                    let key = mld.mode_key(self.mode_name);
+                    let bytes = mld.encode();
+                    emit(&key, &bytes)?;
+                    self.emitted_z8 += 1;
+                }
+                MldBuildOutcome::Empty => {}
+                MldBuildOutcome::OmittedOversized { .. } => {
+                    self.omitted_z8 += 1;
+                }
+            }
         }
         Ok(())
     }
@@ -256,21 +277,32 @@ impl MldStreamBuilder {
         self.current_mx8 = Some(mx8);
         let entries: Vec<(u32, Vec<Cell>)> = col.into_iter().collect();
         let profile = self.profile;
-        let built: Vec<(u32, Option<MldCell>)> = entries
+        let built: Vec<(u32, MldBuildOutcome)> = entries
             .into_par_iter()
             .map(|(my11, cells)| {
                 let refs: Vec<&Cell> = cells.iter().collect();
-                build_mld_cell_z11((mx11, my11), &refs, profile).map(|m| (my11, m))
+                build_mld_cell_z11_checked((mx11, my11), &refs, profile).map(|m| (my11, m))
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| -> Error { e.into() })?;
-        for (my11, maybe_mld) in built {
-            if let Some(mld) = maybe_mld {
-                let key = mld.mode_key(self.mode_name);
-                let bytes = mld.encode();
-                emit(&key, &bytes)?;
-                self.emitted_z11 += 1;
-                self.z8_col.entry(my11 >> 3).or_default().push(mld);
+        for (my11, outcome) in built {
+            let my8 = my11 >> 3;
+            match outcome {
+                MldBuildOutcome::Built(mld) => {
+                    let key = mld.mode_key(self.mode_name);
+                    let bytes = mld.encode();
+                    emit(&key, &bytes)?;
+                    self.emitted_z11 += 1;
+                    if !self.poisoned_z8_rows.contains(&my8) {
+                        self.z8_col.entry(my8).or_default().push(mld);
+                    }
+                }
+                MldBuildOutcome::Empty => {}
+                MldBuildOutcome::OmittedOversized { .. } => {
+                    self.omitted_z11 += 1;
+                    self.poisoned_z8_rows.insert(my8);
+                    self.z8_col.remove(&my8);
+                }
             }
         }
         Ok(())
@@ -299,6 +331,16 @@ impl MldStreamBuilder {
     ) -> Result<(), Error> {
         self.flush_z11(emit)?;
         self.flush_z8(emit)?;
+        if self.omitted_z11 > 0 || self.omitted_z8 > 0 {
+            eprintln!(
+                "mld({}): emitted {} z11 and {} z8 macro-cells; omitted {} oversized z11 and {} oversized z8 macro-cells",
+                self.mode_name,
+                self.emitted_z11,
+                self.emitted_z8,
+                self.omitted_z11,
+                self.omitted_z8
+            );
+        }
         Ok(())
     }
 }
@@ -1366,6 +1408,95 @@ mod output_tests {
             .unwrap();
         assert!(builder.emitted_z11 >= 2);
         assert!(builder.emitted_z8 >= 1);
+        assert_eq!(streamed, expected);
+    }
+
+    #[test]
+    fn streaming_mld_builder_matches_batch_overlay_when_dense_z8_is_omitted() {
+        use atlas_routing::{
+            cells::extract_cell_v4,
+            mld::{build_mld_overlay, MAX_MLD_Z8_BOUNDARY_NODES},
+        };
+        // Construct > MAX_MLD_Z8_BOUNDARY_NODES parallel crossings across a single z8 boundary
+        // (135/88 <-> 136/88, around lon=16.875°, lat=48.0°) spread across multiple z11 rows so
+        // every child z11 stays well under MAX_MLD_Z11_BOUNDARY_NODES while the z8 cell exceeds
+        // MAX_MLD_Z8_BOUNDARY_NODES and must be omitted identically in batch and streaming modes.
+        let crossings = MAX_MLD_Z8_BOUNDARY_NODES + 24;
+        let boundary_lon = (136.0 / 256.0) * 360.0 - 180.0; // exact z8 x=135|136 seam (11.25 deg)
+        let mut nodes = Vec::with_capacity(crossings * 2);
+        let mut segments = Vec::with_capacity(crossings);
+        let mut costs = Vec::with_capacity(crossings);
+        for i in 0..crossings {
+            // Keep all crossings inside one z8 row (y8=88 spans ~47.99°..48.92°) across
+            // multiple child z11 rows (~80 crossings per z11, >512 per z8).
+            let lat = 48.05 + (i as f64 / crossings as f64) * 0.80;
+            let a_idx = (i * 2) as u32;
+            let b_idx = a_idx + 1;
+            nodes.push(Node {
+                id: (a_idx + 1) as i64,
+                position: [boundary_lon - 0.002, lat],
+            });
+            nodes.push(Node {
+                id: (b_idx + 1) as i64,
+                position: [boundary_lon + 0.002, lat],
+            });
+            let d = distance(nodes[a_idx as usize].position, nodes[b_idx as usize].position);
+            let t = d / (4.8 / 3.6);
+            segments.push(Segment {
+                a: a_idx,
+                b: b_idx,
+                way: (50_000 + i) as i64,
+                directions: 3,
+            });
+            costs.push([t, t]);
+        }
+        let graph = Graph::new(nodes, segments)
+            .unwrap()
+            .with_costs(0, costs, vec![])
+            .unwrap();
+        let mut by_cell: BTreeMap<(u32, u32), Vec<u32>> = BTreeMap::new();
+        for (idx, seg) in graph.segments.iter().enumerate() {
+            let a = cell(graph.nodes[seg.a as usize].position);
+            let b = cell(graph.nodes[seg.b as usize].position);
+            for x in a.0.min(b.0)..=a.0.max(b.0) {
+                for y in a.1.min(b.1)..=a.1.max(b.1) {
+                    by_cell.entry((x, y)).or_default().push(idx as u32);
+                }
+            }
+        }
+        let mut batch_cells = Vec::new();
+        let mut stream_cells = Vec::new();
+        for (addr, ids) in by_cell {
+            batch_cells.push(extract_cell_v4(&graph, addr, ids.clone()).unwrap());
+            stream_cells.push(extract_cell_v4(&graph, addr, ids).unwrap());
+        }
+        let overlay = build_mld_overlay(&batch_cells, 0).unwrap();
+        assert!(!overlay.level_11.is_empty(), "z11 cells should still be built");
+        assert!(
+            overlay.level_8.is_empty(),
+            "dense z8 cells exceeding MAX_MLD_Z8_BOUNDARY_NODES must be omitted"
+        );
+        let expected: BTreeMap<String, Vec<u8>> = overlay.blocks("walking").into_iter().collect();
+
+        let mut streamed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut builder = MldStreamBuilder::new(0, "walking");
+        for c in stream_cells {
+            builder
+                .push(c, &mut |k, b| {
+                    streamed.insert(k.to_string(), b.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+        }
+        builder
+            .finish(&mut |k, b| {
+                streamed.insert(k.to_string(), b.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert!(builder.emitted_z11 > 0);
+        assert_eq!(builder.emitted_z8, 0);
+        assert!(builder.omitted_z8 >= 2);
         assert_eq!(streamed, expected);
     }
 }
