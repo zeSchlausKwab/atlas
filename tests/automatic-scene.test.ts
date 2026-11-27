@@ -104,9 +104,12 @@ test.skipIf(!Bun.which("osmium"))(
         aiScene: true,
       };
       const file = dir + "/full.atlas";
+      // Regression: shared PreparationStore artifacts have no .osm.pbf extension (e.g. ".../artifact").
+      const extensionlessInput = dir + "/artifact";
+      await Bun.write(extensionlessInput, Bun.file(dir + "/test.osm.pbf"));
       await compilePartitioned({
         selection,
-        input: dir + "/test.osm.pbf",
+        input: extensionlessInput,
         work: dir + "/work",
         output: file,
         reserveBytes: 0,

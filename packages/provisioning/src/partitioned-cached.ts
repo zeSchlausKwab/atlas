@@ -199,6 +199,7 @@ export async function importPartitionedCached(
           [
             "osmium",
             "extract",
+            "--input-format=pbf",
             source.path,
             `--bbox=${bounds.join(",")}`,
             "--strategy=smart",

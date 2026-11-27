@@ -282,6 +282,7 @@ export async function prepareWorldInput(
       [
         "osmium",
         "tags-filter",
+        "--input-format=pbf",
         source.path,
         ...WORLD_INPUT_FILTERS,
         "--overwrite",

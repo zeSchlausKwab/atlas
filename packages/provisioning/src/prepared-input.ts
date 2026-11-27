@@ -109,6 +109,7 @@ export async function preparedInput(o: {
           [
             executable,
             "extract",
+            "--input-format=pbf",
             o.source.path,
             `--bbox=${(selected.parameters.bounds as number[]).join(",")}`,
             "--strategy=smart",

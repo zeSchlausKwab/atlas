@@ -312,6 +312,7 @@ export async function importCachedPbf(
         [
           "osmium",
           "extract",
+          "--input-format=pbf",
           input,
           `--bbox=${bounds.join(",")}`,
           "--strategy=smart",

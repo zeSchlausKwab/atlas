@@ -228,6 +228,7 @@ export async function writePbfScene(
       [
         "osmium",
         "tags-filter",
+        "--input-format=pbf",
         resolve(input),
         "nwr/bridge",
         "nwr/man_made=bridge",
@@ -244,6 +245,7 @@ export async function writePbfScene(
       [
         "osmium",
         "export",
+        "--input-format=pbf",
         themes,
         "-u",
         "type_id",

@@ -97,6 +97,7 @@ export async function importPbf(
     [
       "osmium",
       "extract",
+      "--input-format=pbf",
       downloaded.path,
       `--bbox=${plan.bounds.join(",")}`,
       "--strategy=smart",
