@@ -21,6 +21,12 @@ import { AtlasReader, HttpSource } from "../../../packages/format/src/reader";
 import { objectCatalog } from "../../../packages/objects/src/index";
 import { publishMap } from "./host-discovery";
 import {
+  formatAccessBadge,
+  getMapAccessPolicy,
+  onMapAccessChange,
+  openAccessDrawer,
+} from "./host-access";
+import {
   currentObservation,
   type CompilerObservation,
 } from "../../../packages/provisioning/src/compiler-observation";
@@ -673,6 +679,10 @@ onClientDeliveryChange(() => {
   lastJobs = "";
   jobs(exportJobs);
 });
+onMapAccessChange(() => {
+  lastJobs = "";
+  jobs(exportJobs);
+});
 let observations = new Map<string, CompilerObservation>();
 let nextObservationRead = 0;
 const passHistories = new Map<string, CompilerPassHistory>();
@@ -687,7 +697,12 @@ type JobCardState = {
 function createLibraryCard(item: JobCardState): HTMLElement {
   const card = text("article", "", "preparation-card");
   const heading = text("div", "", "preparation-card-heading");
-  heading.append(text("h3", ""), text("span", "", "state-badge"));
+  const badges = text("div", "", "card-badge-group");
+  badges.append(
+    text("span", "Public", "access-badge"),
+    text("span", "", "state-badge"),
+  );
+  heading.append(text("h3", ""), badges);
   const workspaceNote = text("p", "", "quiet card-workspace-note");
   const sourceNote = text("p", "", "quiet card-source-note");
   const stats = text("p", "", "card-stats");
@@ -710,14 +725,17 @@ function createLibraryCard(item: JobCardState): HTMLElement {
   select.append(check, checkText);
 
   const actions = text("div", "", "host-actions host-card-actions");
-  const reuse = text("button", "Use as source") as HTMLButtonElement;
+  const accessBtn = text("button", "Access", "card-access-btn") as HTMLButtonElement;
+  accessBtn.type = "button";
+  const reuse = text("button", "Use as source", "card-reuse-btn") as HTMLButtonElement;
   reuse.type = "button";
-  const imagery = text("button", "Manage imagery") as HTMLButtonElement;
+  const imagery = text("button", "Manage imagery", "card-imagery-btn") as HTMLButtonElement;
   imagery.type = "button";
-  const serve = text("button", "") as HTMLButtonElement;
+  const serve = text("button", "", "card-serve-btn") as HTMLButtonElement;
   serve.type = "button";
   const remove = deleteButton(item.job);
-  actions.append(reuse, imagery, serve, remove);
+  remove.classList.add("card-delete-btn");
+  actions.append(accessBtn, reuse, imagery, serve, remove);
 
   card.append(
     heading,
@@ -743,6 +761,15 @@ function updateLibraryCard(card: HTMLElement, item: JobCardState) {
   if (card.dataset.state !== visibleState) card.dataset.state = visibleState;
   setText(card.querySelector(".preparation-card-heading h3"), job.name);
   setText(card.querySelector(".preparation-card-heading .state-badge"), visibleState);
+
+  const accessBadge = card.querySelector<HTMLElement>(".access-badge");
+  if (accessBadge) {
+    const info = formatAccessBadge(getMapAccessPolicy(job.id));
+    if (accessBadge.dataset.visibility !== info.visibility) {
+      accessBadge.dataset.visibility = info.visibility;
+    }
+    setText(accessBadge, info.text);
+  }
 
   const wsNote = card.querySelector<HTMLElement>(".card-workspace-note")!;
   wsNote.hidden = !job.workspace;
@@ -888,9 +915,14 @@ function updateLibraryCard(card: HTMLElement, item: JobCardState) {
   };
   setText(select.querySelector("span"), `Compose ${job.name}`);
 
-  const [reuse, imagery, serve, removeBtn] = Array.from(
-    card.querySelectorAll<HTMLButtonElement>(".host-card-actions button"),
-  );
+  const accessBtn = card.querySelector<HTMLButtonElement>(".card-access-btn");
+  const reuse = card.querySelector<HTMLButtonElement>(".card-reuse-btn");
+  const imagery = card.querySelector<HTMLButtonElement>(".card-imagery-btn");
+  const serve = card.querySelector<HTMLButtonElement>(".card-serve-btn");
+  const removeBtn = card.querySelector<HTMLButtonElement>(".card-delete-btn");
+  if (accessBtn) {
+    accessBtn.onclick = () => void openAccessDrawer(job.id, job.name);
+  }
   if (reuse) {
     reuse.hidden = !!job.imageImport || !m.tileLayers?.length;
     reuse.onclick = () => void chooseSource("atlas", `atlas:${job.id}`);
@@ -1788,62 +1820,121 @@ export async function startBuilder(options: { lazyPreview?: boolean } = {}) {
   );
   document.addEventListener("atlas-coverage-prepare", (event) => {
     void (async () => {
-      const req = (event as CustomEvent<CoverageRequest>).detail;
+      type CoveragePrepareDetail = Partial<CoverageRequest> & {
+        polygon: Polygon;
+        families?: string[];
+        family?: string;
+        paddingCells?: number;
+        suggestedName?: string;
+        cachedSourceId?: string;
+        zoom?: number;
+      };
+      const req = (event as CustomEvent<CoveragePrepareDetail>).detail;
+      if (!req?.polygon?.length) return;
       await refresh();
-      await ensureBuilderPreview();
+      showHostSection("prepare");
+
+      const matchedCached = req.cachedSourceId
+        ? cachedSources.find((s) => s.id === req.cachedSourceId)
+        : undefined;
       const planet = cachedSources.find((s) => s.kind === "planet");
+      const chosenCached = matchedCached ?? planet;
       await chooseSource(
-        planet ? "cached" : "geofabrik",
-        planet ? `cached:${planet.id}` : "global",
+        chosenCached ? "cached" : "geofabrik",
+        chosenCached ? `cached:${chosenCached.id}` : "global",
       );
+
       for (const field of fields.values()) field.checked = false;
-      const family = req.family;
-      const keys = family.startsWith("tile:")
-        ? [`layer-${family.slice(5)}`]
-        : family.startsWith("routing:")
-          ? [`profile-${family.slice(8)}`]
-          : family === "labels"
-            ? ["places", "streets", "pois"]
-            : family === "search" || family === "addresses"
-              ? ["search", "reverse"]
-              : family === "ai-scene"
-                ? ["ai-scene"]
-                : family === "query"
-                  ? ["query-peaks"]
-                  : family.startsWith("features:")
-                    ? [`feature-${family.slice(9)}`]
-                    : family === "features"
-                      ? [
-                          "feature-water",
-                          "feature-buildings",
-                          "feature-roads",
-                          "feature-railways",
-                          "feature-land",
-                        ]
-                      : [`feature-${family}`];
-      for (const key of keys) {
-        const field = fields.get(key);
-        if (field && !field.disabled) field.checked = true;
+      const requestedFamilies = req.families?.length
+        ? req.families
+        : req.family
+          ? [req.family]
+          : [];
+      const keysForFamily = (family: string): string[] =>
+        family.startsWith("tile:")
+          ? [`layer-${family.slice(5)}`]
+          : family.startsWith("routing:")
+            ? [`profile-${family.slice(8)}`]
+            : family === "labels"
+              ? ["places", "streets", "pois"]
+              : family === "search" || family === "addresses"
+                ? ["search", "reverse"]
+                : family === "ai-scene"
+                  ? ["ai-scene"]
+                  : family === "query" || family === "peaks"
+                    ? ["query-peaks"]
+                    : family.startsWith("features:")
+                      ? [`feature-${family.slice(9)}`]
+                      : family === "features"
+                        ? [
+                            "feature-water",
+                            "feature-buildings",
+                            "feature-roads",
+                            "feature-railways",
+                            "feature-land",
+                          ]
+                        : [`feature-${family}`];
+
+      for (const family of requestedFamilies) {
+        for (const key of keysForFamily(family)) {
+          const field = fields.get(key);
+          if (field && !field.disabled) field.checked = true;
+        }
       }
+      if (requestedFamilies.includes("tile:water")) {
+        const oceanField = fields.get("ocean");
+        if (oceanField && !oceanField.disabled) oceanField.checked = true;
+      }
+
       points = structuredClone(req.polygon);
       closed = true;
       mode = null;
-      el<HTMLInputElement>("name").value = `Coverage · ${family}`;
+
+      if (typeof req.paddingCells === "number" && Number.isFinite(req.paddingCells)) {
+        const padSelect = el<HTMLSelectElement>("padding");
+        const exact = String(Math.max(0, Math.round(req.paddingCells)));
+        if ([...padSelect.options].some((o) => o.value === exact)) {
+          padSelect.value = exact;
+        } else {
+          padSelect.value = req.paddingCells >= 3 ? "4" : req.paddingCells >= 2 ? "2" : req.paddingCells >= 1 ? "1" : "0";
+        }
+      }
+
+      const singleFamily =
+        requestedFamilies.length === 1 ? requestedFamilies[0]! : undefined;
+      el<HTMLInputElement>("name").value =
+        req.suggestedName?.trim() ||
+        (singleFamily ? `Coverage · ${singleFamily}` : "Volunteer contribution chunk");
       el<HTMLSelectElement>("preset").value = "custom";
       el<HTMLInputElement>("min").value = "0";
+      const targetMaxZoom =
+        typeof req.zoom === "number" && Number.isFinite(req.zoom)
+          ? Math.max(0, Math.min(16, Math.round(req.zoom)))
+          : 16;
       el<HTMLInputElement>("max").value = String(
-        family.startsWith("tile:") ? Math.min(16, req.zoom) : 16,
+        singleFamily?.startsWith("tile:") || typeof req.zoom === "number"
+          ? targetMaxZoom
+          : 16,
       );
+
+      showHostSection("prepare");
       await ensureBuilderPreview();
-      preview?.fitArea([
+      const bbox: [number, number, number, number] = [
         Math.min(...points.map((p) => p[0])),
         Math.min(...points.map((p) => p[1])),
         Math.max(...points.map((p) => p[0])),
         Math.max(...points.map((p) => p[1])),
-      ]);
+      ];
+      preview?.fitArea(bbox);
+      requestAnimationFrame(() => preview?.fitArea(bbox));
       update();
-      el("message").textContent =
-        "Area and capability copied from coverage planning. Review the source and options before starting. A different source snapshot may not stitch with existing routing.";
+      el("message").textContent = req.suggestedName
+        ? "Volunteer contribution chunk loaded in Prepare with z11-aligned bounds, capabilities, and seam padding. Review the PBF source before starting."
+        : "Area and capability copied from coverage planning. Review the source and options before starting. A different source snapshot may not stitch with existing routing.";
+      reportHostNotice(
+        `Loaded "${el<HTMLInputElement>("name").value}" into Prepare.`,
+        "Prepare",
+      );
     })().catch((e) => {
       el("message").textContent = String(e);
       reportHostError(e, "Coverage transfer");

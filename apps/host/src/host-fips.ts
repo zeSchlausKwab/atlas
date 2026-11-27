@@ -3,6 +3,7 @@ export { fipsStatusView } from "../../shared/fips-status-view";
 import { updateClientDiscovery } from "./client-link";
 import { patchKeyedList, setText } from "./host-dom";
 import { reportHostError } from "./host-toast";
+import { activeHostTab } from "./host-workbench";
 interface FipsStatus {
   version: 2;
   state: "connected" | "connecting" | "stopped" | "failed";
@@ -15,6 +16,7 @@ interface FipsStatus {
     httpEnabled: boolean;
     seedUrls: string[];
     relayUrls: string[];
+    blossomUrls?: string[];
   };
   connectedPeers: string[];
   counters: {
@@ -54,7 +56,9 @@ export function startFips() {
   let closed = false,
     pending: AbortController | undefined,
     settingsLoaded = false;
-  const active = () => location.hash === "#fips" && !document.hidden;
+  const active = () =>
+    (location.hash === "#fips" || activeHostTab() === "fips") &&
+    !document.hidden;
   function paint() {
     const view = fipsStatusView(snapshot);
     section!.dataset.state = view.state;
@@ -100,9 +104,13 @@ export function startFips() {
       `${(w.reconnectsScheduled ?? 0).toLocaleString()} / ${(w.invalidFrames ?? 0).toLocaleString()}`,
     );
     text("activity", "Live counters include all published maps");
+    const blossomUrls = s.settings.blossomUrls ?? [];
+    const blossomNote = blossomUrls.length
+      ? ` · ${blossomUrls.length} Blossom ${blossomUrls.length === 1 ? "mirror" : "mirrors"}`
+      : "";
     text(
       "policy",
-      `FIPS ${s.settings.enabled ? "enabled" : "off"} · HTTP map delivery ${s.settings.httpEnabled ? "enabled" : "off"}. Administration stays on this local/LAN address.`,
+      `FIPS ${s.settings.enabled ? "enabled" : "off"} · HTTP map delivery ${s.settings.httpEnabled ? "enabled" : "off"}${blossomNote}. Administration stays on this local/LAN address.`,
     );
     const list = el("maps");
     patchKeyedList(list, s.maps, {
@@ -136,6 +144,7 @@ export function startFips() {
             seedUrls: s.settings.seedUrls,
             servicePort: 39018,
             rpcPort: 39019,
+            ...(blossomUrls.length ? { blossomUrls } : {}),
           },
           maps: s.maps.map(({ id, root }) => ({ id, root })),
         },
@@ -151,8 +160,15 @@ export function startFips() {
         s.settings.seedUrls.join("\n");
       el<HTMLTextAreaElement>("relay-input").value =
         s.settings.relayUrls.join("\n");
+      const blossomInput = document.getElementById(
+        "fips-blossom-input",
+      ) as HTMLTextAreaElement | null;
+      if (blossomInput) blossomInput.value = blossomUrls.join("\n");
       settingsLoaded = true;
     }
+    document.dispatchEvent(
+      new CustomEvent("atlas-delivery-changed", { detail: s }),
+    );
     text(
       "message",
       s.error ??
@@ -172,10 +188,22 @@ export function startFips() {
     pending = new AbortController();
     refresh.disabled = true;
     try {
-      const response = await fetch("/fips-status.json", {
-        cache: "no-store",
-        signal: AbortSignal.any([pending.signal, AbortSignal.timeout(5000)]),
-      });
+      const signal = AbortSignal.any([pending.signal, AbortSignal.timeout(5000)]);
+      let response: Response;
+      if (!settingsLoaded) {
+        response = await fetch("/admin/fips", { cache: "no-store", signal });
+        if (!response.ok) {
+          response = await fetch("/fips-status.json", {
+            cache: "no-store",
+            signal,
+          });
+        }
+      } else {
+        response = await fetch("/fips-status.json", {
+          cache: "no-store",
+          signal,
+        });
+      }
       if (!response.ok)
         throw new Error(`Status request failed (HTTP ${response.status})`);
       const value = await response.json();
@@ -207,11 +235,14 @@ export function startFips() {
       "settings-status",
       "Applying delivery settings and updating signed announcements…",
     );
-    const urls = (id: string) =>
-      el<HTMLTextAreaElement>(id)
-        .value.split(/[\n,]/)
+    const urls = (id: string) => {
+      const node = document.getElementById(`fips-${id}`) as HTMLTextAreaElement | null;
+      if (!node) return [];
+      return node.value
+        .split(/[\n,]/)
         .map((s) => s.trim())
         .filter(Boolean);
+    };
     try {
       const response = await fetch("/admin/fips", {
         method: "POST",
@@ -221,8 +252,13 @@ export function startFips() {
           httpEnabled: el<HTMLInputElement>("http").checked,
           seedUrls: urls("seed-input"),
           relayUrls: urls("relay-input"),
+          blossomUrls: urls("blossom-input"),
         }),
       });
+      if (response.status === 401) {
+        document.dispatchEvent(new Event("atlas-admin-auth-required"));
+        throw new Error("Administrator sign-in required.");
+      }
       const value = await response.json();
       if (!response.ok)
         throw new Error(value.error ?? `HTTP ${response.status}`);

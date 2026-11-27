@@ -29,8 +29,11 @@ export async function publishMap(id: string) {
 export async function startDiscovery() {
   try {
     const identity = await (await fetch("/discovery")).json();
+    const relayText = Array.isArray(identity.relays) && identity.relays.length
+      ? `${identity.relay} (+ ${identity.relays.length} external ${identity.relays.length === 1 ? "relay" : "relays"})`
+      : identity.relay ?? "Local host relay";
     document.getElementById("discovery-identity")!.textContent =
-      `Relay: ${identity.relay} · Publisher: ${identity.pubkey}`;
+      `Relay: ${relayText} · Publisher: ${identity.pubkey}`;
   } catch (e) {
     reportHostError(e, "Discovery");
   }
@@ -85,11 +88,25 @@ export async function startDiscovery() {
           progress.value = job.completed ?? 0;
           const info = card.querySelector<HTMLElement>(".discovery-info")!;
           info.hidden = !job.offer;
-          if (job.offer)
-            setText(
-              info,
-              `Root ${job.offer.hashtree.root} · ${(job.offer.hashtree.chunkBytes / 1024).toFixed(0)} KiB blocks`,
-            );
+          if (job.offer) {
+            const tree = job.offer.hashtree;
+            const parts = [
+              `Root ${tree.root}`,
+              `${(tree.chunkBytes / 1024).toFixed(0)} KiB blocks`,
+            ];
+            if (typeof tree.fileHash === "string" && tree.fileHash) {
+              parts.push(`SHA-256 ${tree.fileHash.slice(0, 12)}…`);
+            }
+            if (Array.isArray(tree.blossom) && tree.blossom.length) {
+              parts.push(
+                `${tree.blossom.length} Blossom ${tree.blossom.length === 1 ? "mirror" : "mirrors"}`,
+              );
+            }
+            if (job.state === "ready" && !job.event) {
+              parts.push("Withheld from public relays");
+            }
+            setText(info, parts.join(" · "));
+          }
         },
       });
     } catch (e) {

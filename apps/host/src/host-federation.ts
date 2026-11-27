@@ -1,5 +1,6 @@
 import { hostActivity } from "./host-workbench";
 import { createAreaAcquisitions } from "./host-acquisitions";
+import { startContribute } from "./host-contribute";
 import { unproject } from "../../../packages/format/src/index";
 import type { inspectRouting } from "../../../packages/coverage/src/routing-inspection";
 import { createPreview, type HostPreview } from "./host-preview";
@@ -14,7 +15,10 @@ import {
 import { type Polygon } from "../../../packages/offline/src/geometry";
 import type { Position } from "../../../packages/geocoding/src/model";
 import type { Federation } from "../../server/federation";
-type State = ReturnType<Federation["view"]>;
+type State = ReturnType<Federation["view"]> & {
+  community?: { enabled: boolean; relays: string[]; count: number };
+  freeDiskBytes?: number;
+};
 const el = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(`federation-${id}`) as T;
 const text = (tag: string, value: string) => {
@@ -70,6 +74,11 @@ export async function startFederation() {
     () => request(),
     () => refresh(),
   );
+  const contribute = startContribute({
+    getPreview: () => preview,
+    getDrawnPolygon: () => ({ points, closed }),
+    refreshFederation: () => refresh(),
+  });
   const status = (value: string) => {
     el("status").textContent = value;
   };
@@ -206,11 +215,18 @@ export async function startFederation() {
           invalidate();
         };
         label.append(input, ` ${source.manifest.name}`);
+        const trust = (source as { trust?: string }).trust;
+        const locationLabel =
+          source.location === "local"
+            ? "On this server"
+            : trust === "community"
+              ? "Community relay"
+              : "Remote host";
         card.append(
           label,
           text(
             "p",
-            `${source.location === "local" ? "On this server" : "Remote host"} · ${source.verified ? "Archive metadata verified" : "Unknown / unavailable"} · ${size(source.bytes)}`,
+            `${locationLabel} · ${source.verified ? "Archive metadata verified" : "Unknown / unavailable"} · ${size(source.bytes)}`,
           ),
         );
         const detail = text(
@@ -333,6 +349,9 @@ export async function startFederation() {
       const s = await r.json();
       if (!r.ok) throw Error(s.error ?? "Coverage service unavailable");
       state = s;
+      if (typeof s.community?.enabled === "boolean") {
+        contribute.syncCommunity(s.community.enabled);
+      }
       renderSources(s);
       renderMirrors(s);
       acquisitions.render(s);

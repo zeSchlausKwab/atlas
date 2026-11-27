@@ -12,6 +12,12 @@ import { startImagery } from "./host-imagery";
 import { startDiscovery } from "./host-discovery";
 import { startFips } from "./host-fips";
 import { startSources } from "./host-sources";
+import {
+  closeAccessDrawer,
+  listPrivateMapCount,
+  onMapAccessChange,
+  startAccess,
+} from "./host-access";
 import { clientLinks, onClientDeliveryChange } from "./client-link";
 import { ensureBuilderPreview, startBuilder } from "./host-builder";
 import { storageSize } from "./host-budget";
@@ -32,7 +38,12 @@ const ORIENTATION_KEY = "atlas-host-orientation-dismissed";
 type HostConfigPayload = {
   clientUrl?: string;
   discovery?: { pubkey?: string; relays?: string[] };
-  delivery?: { fips?: boolean; http?: boolean; blossomUrls?: string[] };
+  delivery?: {
+    fips?: boolean;
+    http?: boolean;
+    blossom?: string[];
+    blossomUrls?: string[];
+  };
   administration?: {
     allowed?: boolean;
     networkAllowed?: boolean;
@@ -46,6 +57,8 @@ type HostConfigPayload = {
 let latestConfig: HostConfigPayload | undefined;
 let latestPubkey = "";
 let overviewRefreshPending = false;
+let overviewRefreshQueued = false;
+let overviewQueuedAuth = false;
 
 function setPill(id: string, state: string, label: string) {
   const pill = document.getElementById(id);
@@ -167,7 +180,11 @@ function setupOverviewPubkeyCopy() {
 }
 
 async function refreshOverview(authenticated = false) {
-  if (overviewRefreshPending) return;
+  if (overviewRefreshPending) {
+    overviewRefreshQueued = true;
+    overviewQueuedAuth = overviewQueuedAuth || authenticated;
+    return;
+  }
   overviewRefreshPending = true;
   try {
     setText(
@@ -175,8 +192,9 @@ async function refreshOverview(authenticated = false) {
       location.host || "Atlas Map Host",
     );
 
-    const [healthRes, catalogRes, fipsRes, storageRes] =
+    const [configRes, healthRes, catalogRes, fipsRes, storageRes] =
       await Promise.allSettled([
+        fetch("/host-config.json", { cache: "no-store" }),
         fetch("/health", { cache: "no-store" }),
         fetch("/catalog", { cache: "no-store" }),
         fetch("/fips-status.json", { cache: "no-store" }),
@@ -184,6 +202,12 @@ async function refreshOverview(authenticated = false) {
           ? fetch("/admin/preparations/work-storage", { cache: "no-store" })
           : Promise.resolve(null),
       ]);
+
+    const refreshedConfig =
+      configRes.status === "fulfilled" && configRes.value.ok
+        ? ((await configRes.value.json().catch(() => null)) as HostConfigPayload | null)
+        : null;
+    if (refreshedConfig) latestConfig = refreshedConfig;
 
     const health =
       healthRes.status === "fulfilled" && healthRes.value.ok
@@ -291,6 +315,7 @@ async function refreshOverview(authenticated = false) {
 
     const blossomUrls: string[] =
       fipsStatus?.settings?.blossomUrls ??
+      latestConfig?.delivery?.blossom ??
       latestConfig?.delivery?.blossomUrls ??
       [];
     if (blossomUrls.length > 0) {
@@ -324,6 +349,8 @@ async function refreshOverview(authenticated = false) {
     for (const m of maps) {
       for (const c of m.manifest?.capabilities ?? []) caps.add(c);
     }
+    const privateCount = authenticated ? listPrivateMapCount() : 0;
+    const privateSuffix = privateCount > 0 ? ` · ${privateCount} private` : "";
     if (maps.length > 0) {
       setText(
         document.getElementById("overview-maps-count"),
@@ -331,13 +358,15 @@ async function refreshOverview(authenticated = false) {
       );
       setText(
         document.getElementById("overview-maps-detail"),
-        `${storageSize(totalBytes)} served · .atlas v3`,
+        `${storageSize(totalBytes)} served${privateSuffix} · .atlas v3`,
       );
     } else if (health?.baseMap) {
       setText(document.getElementById("overview-maps-count"), "1 base map");
       setText(
         document.getElementById("overview-maps-detail"),
-        health.bytes ? `${storageSize(health.bytes)} hosted` : "Ready to publish",
+        health.bytes
+          ? `${storageSize(health.bytes)} hosted${privateSuffix}`
+          : "Ready to publish",
       );
     } else {
       setText(document.getElementById("overview-maps-count"), "0 maps");
@@ -381,6 +410,12 @@ async function refreshOverview(authenticated = false) {
     }
   } finally {
     overviewRefreshPending = false;
+    if (overviewRefreshQueued) {
+      const nextAuth = overviewQueuedAuth;
+      overviewRefreshQueued = false;
+      overviewQueuedAuth = false;
+      void refreshOverview(nextAuth);
+    }
   }
 }
 
@@ -513,9 +548,9 @@ updateClientLink();
 
 function setWorkbenchDisabled(disabled: boolean) {
   for (const input of document.querySelectorAll<
-    HTMLInputElement | HTMLButtonElement | HTMLSelectElement
+    HTMLInputElement | HTMLButtonElement | HTMLSelectElement | HTMLTextAreaElement
   >(
-    "#prepare input, #prepare select, #prepare button, #sources button, #sources select, #contribute-section input, #contribute-section select, #contribute-section button, #host-refresh",
+    "#prepare input, #prepare select, #prepare button, #sources button, #sources select, #contribute-section input, #contribute-section select, #contribute-section button, #host-access-drawer input, #host-access-drawer textarea, #host-access-drawer select, #host-access-drawer button, #host-refresh",
   )) {
     if (disabled) {
       if (!input.disabled) {
@@ -605,6 +640,7 @@ async function bootConsole() {
   await ensureSpatialWasm();
   if (!consoleBooted) {
     consoleBooted = true;
+    void runOnce("access", () => startAccess());
     await startBuilder({ lazyPreview: activeHostTab() !== "prepare" });
     onHostTabChange((tabId, hashId) => {
       void activateTab(tabId, hashId);
@@ -613,9 +649,16 @@ async function bootConsole() {
       "atlas-jobs-changed",
       () => void refreshOverview(true),
     );
+    document.addEventListener(
+      "atlas-delivery-changed",
+      () => void refreshOverview(consoleBooted),
+    );
+    onMapAccessChange(() => void refreshOverview(consoleBooted));
     onAdminEvent("preparations", () => void refreshOverview(true));
     onAdminEvent("discovery", () => void refreshOverview(true));
     onAdminEvent("policy", () => void refreshOverview(true));
+    onAdminEvent("sources", () => void refreshOverview(true));
+    onAdminEvent("federation", () => void refreshOverview(true));
   }
   await activateTab(activeHostTab(), location.hash.slice(1));
   void refreshOverview(true);
@@ -637,6 +680,7 @@ function setupAuthUi(modeLabel: string) {
 
   const showSignIn = (message?: string) => {
     stopAdminEvents();
+    closeAccessDrawer();
     if (panel) panel.hidden = false;
     if (signOutBtn) signOutBtn.hidden = true;
     if (errorEl) errorEl.textContent = message ?? "";
