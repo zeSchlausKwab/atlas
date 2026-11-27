@@ -129,10 +129,11 @@ pub(super) struct Bidirectional {
     way_meta: FastMap<i64, WayMeta>,
     plan: Option<Vec<PlanItem>>,
     unpack: Option<UnpackState>,
+    summary_only: bool,
 }
 
 impl Bidirectional {
-    pub(super) fn new(start: Endpoint, end: Endpoint, speed: f64) -> Self {
+    pub(super) fn new(start: Endpoint, end: Endpoint, speed: f64, summary_only: bool) -> Self {
         let mut endpoint_z11 = FastSet::default();
         let mut endpoint_z8 = FastSet::default();
         for pos in [
@@ -163,6 +164,7 @@ impl Bidirectional {
             way_meta: FastMap::default(),
             plan: None,
             unpack: None,
+            summary_only,
         };
         let delta = s.end.snap.t - s.start.snap.t;
         if s.start.id == s.end.id
@@ -394,15 +396,17 @@ impl Bidirectional {
             return self.step_unpack(cells, profile, touched, limit, search_limit);
         }
 
-        // Capture metadata for snapped start/end ways if resident.
-        for (pos, way) in [
-            (self.start.snap.coordinates, self.start.snap_way()),
-            (self.end.snap.coordinates, self.end.snap_way()),
-        ] {
-            if !self.way_meta.contains_key(&way) {
-                if let Some(c) = cells.get_base(profile, &cell(pos)) {
-                    if let Some(meta) = c.way_meta.get(&way) {
-                        self.way_meta.insert(way, meta.clone());
+        // Capture metadata for snapped start/end ways if resident (skip in summary-only mode).
+        if !self.summary_only {
+            for (pos, way) in [
+                (self.start.snap.coordinates, self.start.snap_way()),
+                (self.end.snap.coordinates, self.end.snap_way()),
+            ] {
+                if !self.way_meta.contains_key(&way) {
+                    if let Some(c) = cells.get_base(profile, &cell(pos)) {
+                        if let Some(meta) = c.way_meta.get(&way) {
+                            self.way_meta.insert(way, meta.clone());
+                        }
                     }
                 }
             }
@@ -504,7 +508,9 @@ impl Bidirectional {
                             visited: self.visited,
                         });
                     }
-                    self.record_way_meta(c, seg.way);
+                    if !self.summary_only {
+                        self.record_way_meta(c, seg.way);
+                    }
                     let potential =
                         self.potential(n.position) * if side == 0 { 1.0 } else { -1.0 };
                     self.fronts[side].insert(
@@ -785,6 +791,20 @@ impl Bidirectional {
                     start: self.start.snap.clone(),
                     end: self.end.snap.clone(),
                     visited: self.visited,
+                },
+            });
+        }
+        if self.summary_only {
+            return Ok(Step::Complete {
+                result: Route::Found {
+                    coordinates: Vec::new(),
+                    way_ids: Vec::new(),
+                    meters: self.best_meters,
+                    seconds: self.best,
+                    visited: self.visited,
+                    start: self.start.snap.clone(),
+                    end: self.end.snap.clone(),
+                    maneuvers: Vec::new(),
                 },
             });
         }

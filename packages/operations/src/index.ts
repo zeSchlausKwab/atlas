@@ -10,6 +10,7 @@ import type { Peak } from "../../format/src/index";
 import { peakSummary, selectedPeaks } from "../../format/src/peaks";
 import {
   AtlasRouter,
+  type MatrixOptions,
   type Position,
   type TransportMode,
 } from "../../routing/src/index";
@@ -497,6 +498,14 @@ export class AtlasEngine {
     profile: TransportMode = "walking",
   ) {
     return this.router.isochrone(start, bands, profile);
+  }
+  matrix(
+    origins: Position[],
+    destinations: Position[],
+    profile: TransportMode = "walking",
+    options?: MatrixOptions,
+  ) {
+    return this.router.matrix(origins, destinations, profile, options);
   }
   async search(
     query: string,
@@ -1031,5 +1040,24 @@ export class RemoteOperations {
       ...data,
       execution: { ...data.execution, responseBytes: bytes.length },
     };
+  }
+  matrix(
+    origins: Position[],
+    destinations: Position[],
+    profile: TransportMode = "walking",
+    options?: { snapLimitMeters?: number; signal?: AbortSignal },
+  ) {
+    return this.call(
+      "matrix",
+      {
+        origins,
+        destinations,
+        profile,
+        ...(options?.snapLimitMeters !== undefined
+          ? { snapLimitMeters: options.snapLimitMeters }
+          : {}),
+      },
+      options?.signal,
+    );
   }
 }

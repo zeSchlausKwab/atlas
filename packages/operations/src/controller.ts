@@ -6,7 +6,7 @@ export interface OperationProgress {
   progress: RoutingProgress;
 }
 const channel = (op: Operation) =>
-  op === "route" || op === "isochrone" ? "transport" : op;
+  op === "route" || op === "isochrone" || op === "matrix" ? "transport" : op;
 /** Latest request wins within a resource channel. Cancellation is scoped to the
  * requesting tool, so clearing an old route cannot kill an active isochrone. */
 export class OperationController {

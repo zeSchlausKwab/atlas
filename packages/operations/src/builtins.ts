@@ -8,7 +8,13 @@ import {
   featureResultSchema,
 } from "./registry";
 import { validateFeatureQuery, FEATURE_KINDS } from "../../features/src/index";
-import { validateTransport } from "../../routing/src/index";
+import {
+  MAX_MATRIX_POINTS,
+  SERVER_MAX_MATRIX_PAIRS,
+  validateMatrix,
+  validateSnapLimit,
+  validateTransport,
+} from "../../routing/src/index";
 import { validatePolygon } from "../../offline/src/geometry";
 import { normalize } from "../../geocoding/src/model";
 const profile = {
@@ -50,6 +56,47 @@ export function builtins(e: AtlasEngine): Plugin[] {
       ),
       validate: (i: any) => validateTransport(i.profile ?? "walking", i.bands),
       run: (i: any) => e.isochrone(i.start, i.bands, i.profile),
+    },
+    {
+      id: "matrix",
+      title: "Travel-time matrix",
+      description:
+        "Compute travel durations and distances between origins and destinations using the package transport graph.",
+      purposes: ["routing"],
+      schema: objectSchema(
+        {
+          origins: {
+            type: "array",
+            items: positionSchema,
+            minItems: 1,
+            maxItems: MAX_MATRIX_POINTS,
+          },
+          destinations: {
+            type: "array",
+            items: positionSchema,
+            minItems: 1,
+            maxItems: MAX_MATRIX_POINTS,
+          },
+          profile,
+          snapLimitMeters: {
+            type: "number",
+            minimum: 1,
+            maximum: 2000,
+          },
+        },
+        ["origins", "destinations"],
+      ),
+      validate: (i: any) => {
+        validateTransport(i.profile ?? "walking");
+        validateMatrix(i.origins, i.destinations, SERVER_MAX_MATRIX_PAIRS);
+        validateSnapLimit(i.snapLimitMeters);
+      },
+      run: (i: any, c: any) =>
+        e.matrix(i.origins, i.destinations, i.profile, {
+          snapLimitMeters: i.snapLimitMeters,
+          signal: c.signal,
+          maxPairs: SERVER_MAX_MATRIX_PAIRS,
+        }),
     },
     {
       id: "search",

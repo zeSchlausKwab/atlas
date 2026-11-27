@@ -7,6 +7,7 @@ import init, { CellWalkingRouter } from "../pkg/atlas_routing_wasm";
 import type { AtlasReader } from "../../format/src/reader";
 import {
   DEFAULT_SNAP_LIMIT_METERS,
+  validateMatrix,
   validateSnapLimit,
   validateTransport,
   validateWaypoints,
@@ -14,11 +15,15 @@ import {
   type IsochroneResult,
   type IsochroneUnit,
   type Maneuver,
+  type MatrixCell,
+  type MatrixOptions,
+  type MatrixResult,
   type Position,
   type Reachable,
   type RouteLeg,
   type RouteOptions,
   type RouteResult,
+  type Snap,
   type TransportMode,
   type WalkingResult,
 } from "./index";
@@ -57,6 +62,7 @@ const CELL_KEY_RE =
   /^(routing\/(?:(?:walking|cycling|driving)\/)?cells)\/(14|11|8)\/(\d+)\/(\d+)$/;
 const FETCH_CONCURRENCY = 16;
 const YIELD_SLICE_MS = 12;
+const textDecoder = new TextDecoder();
 
 export function parseRoutingCellKey(key: string) {
   const m = CELL_KEY_RE.exec(key);
@@ -97,7 +103,7 @@ export function checkRoutingCodec(
   bytes: Uint8Array,
 ) {
   const parsed = parseRoutingCellKey(key);
-  const magic = new TextDecoder().decode(bytes.subarray(0, 4));
+  const magic = textDecoder.decode(bytes.subarray(0, 4));
   if (parsed && (parsed.z === 11 || parsed.z === 8)) {
     if (magic !== "MLD1")
       throw new Error(
@@ -210,11 +216,70 @@ export async function readRoutingCell(
   }
 }
 
-type Step =
-  | { status: "need-blocks"; keys: string[]; mandatory?: number; visited: number }
+export interface ParsedCellRef {
+  key: string;
+  z: number;
+  x: number;
+  y: number;
+}
+
+export type DecodedStep =
+  | {
+      status: "need-blocks";
+      cells: ParsedCellRef[];
+      mandatory: number;
+      visited: number;
+    }
   | { status: "running" | "budget-exceeded"; visited: number }
   | { status: "complete"; result: WalkingResult }
   | { status: "reachable"; result: Reachable };
+
+/** Decode compact little-endian binary step payloads returned by `CellWalkingRouter.step_bin()`. */
+export function decodeStepBin(buf: Uint8Array, prefix: string): DecodedStep {
+  if (buf.byteLength < 1) throw new Error("Empty binary step payload");
+  const tag = buf[0]!;
+  if (tag === 0) {
+    if (buf.byteLength < 5) throw new Error("Truncated Running step payload");
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    return { status: "running", visited: view.getUint32(1, true) };
+  }
+  if (tag === 1) {
+    if (buf.byteLength < 13)
+      throw new Error("Truncated NeedBlocks step payload");
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const visited = view.getUint32(1, true);
+    const mandatory = view.getUint32(5, true);
+    const count = view.getUint32(9, true);
+    if (buf.byteLength < 13 + count * 9)
+      throw new Error("Truncated NeedBlocks cell list");
+    const cells = new Array<ParsedCellRef>(count);
+    for (let i = 0; i < count; i++) {
+      const off = 13 + i * 9;
+      const z = buf[off]!;
+      const x = view.getUint32(off + 1, true);
+      const y = view.getUint32(off + 5, true);
+      cells[i] = { key: `${prefix}/${z}/${x}/${y}`, z, x, y };
+    }
+    return { status: "need-blocks", cells, mandatory, visited };
+  }
+  if (tag === 2) {
+    if (buf.byteLength < 5)
+      throw new Error("Truncated BudgetExceeded step payload");
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    return { status: "budget-exceeded", visited: view.getUint32(1, true) };
+  }
+  if (tag === 3) {
+    const result = JSON.parse(
+      textDecoder.decode(buf.subarray(1)),
+    ) as WalkingResult;
+    return { status: "complete", result };
+  }
+  if (tag === 4) {
+    const result = JSON.parse(textDecoder.decode(buf.subarray(1))) as Reachable;
+    return { status: "reachable", result };
+  }
+  throw new Error(`Invalid binary step tag: ${tag}`);
+}
 
 function makeAbortError(signal?: AbortSignal) {
   if (signal?.reason instanceof Error) return signal.reason;
@@ -327,7 +392,10 @@ export class PagedRouter {
       throw new Error("Invalid routing budget");
   }
 
-  private progress(phase: RoutingProgress["phase"]): RoutingProgress {
+  private progress(
+    phase: RoutingProgress["phase"],
+    silent = false,
+  ): RoutingProgress {
     const used =
       this.kernel
         ?.used_keys()
@@ -347,7 +415,7 @@ export class PagedRouter {
       computeMs: this.computeMs,
       visited: this.visited,
     };
-    this.onProgress(progress);
+    if (!silent) this.onProgress(progress);
     return progress;
   }
 
@@ -430,6 +498,33 @@ export class PagedRouter {
       options?.snapLimitMeters,
       options?.signal,
     ) as Promise<IsochroneResult>;
+  }
+
+  matrix(
+    origins: Position[],
+    destinations: Position[],
+    profile: TransportMode = "walking",
+    prefix = "routing/cells",
+    options?: MatrixOptions,
+  ): Promise<MatrixResult> {
+    validateTransport(profile);
+    validateMatrix(origins, destinations, options?.maxPairs);
+    validateSnapLimit(options?.snapLimitMeters);
+    const signal = options?.signal;
+    if (signal?.aborted) return Promise.reject(makeAbortError(signal));
+    const run = this.tail.then(() => {
+      if (signal?.aborted) throw makeAbortError(signal);
+      return this.runMatrix(
+        origins,
+        destinations,
+        profile,
+        prefix,
+        options?.snapLimitMeters,
+        signal,
+      );
+    });
+    this.tail = run.catch(() => {});
+    return raceAbort(run, signal);
   }
 
   private enqueue(
@@ -628,6 +723,182 @@ export class PagedRouter {
     };
   }
 
+  private async runMatrix(
+    origins: Position[],
+    destinations: Position[],
+    profile: TransportMode,
+    prefix: string,
+    snapLimitMeters?: number,
+    signal?: AbortSignal,
+  ): Promise<MatrixResult> {
+    const rows = origins.length;
+    const cols = destinations.length;
+    const durations: (number | null)[][] = Array.from({ length: rows }, () =>
+      new Array<number | null>(cols).fill(null),
+    );
+    const distances: (number | null)[][] = Array.from({ length: rows }, () =>
+      new Array<number | null>(cols).fill(null),
+    );
+    const entries: MatrixCell[][] = Array.from({ length: rows }, () =>
+      new Array<MatrixCell>(cols),
+    );
+    const snappedOrigins: (Snap | null)[] = new Array<Snap | null>(rows).fill(
+      null,
+    );
+    const snappedDestinations: (Snap | null)[] = new Array<Snap | null>(
+      cols,
+    ).fill(null);
+
+    const combinedCells = new Map<
+      string,
+      RoutingProgress["cells"][number]["state"]
+    >();
+    const missingKeys = new Set<string>();
+    let firstReason = "";
+    let hasMissing = false;
+    let hasBudgetExceeded = false;
+    let visited = 0;
+    let computeMs = 0;
+    let fetchedBytes = 0;
+    let reusedCells = 0;
+    let graphCached = true;
+    let lastYield = performance.now();
+
+    for (let i = 0; i < rows; i++) {
+      const origin = origins[i]!;
+      for (let j = 0; j < cols; j++) {
+        if (signal?.aborted) throw makeAbortError(signal);
+        const dest = destinations[j]!;
+        const pair = (await this.run(
+          origin,
+          dest,
+          profile,
+          prefix,
+          undefined,
+          "seconds",
+          snapLimitMeters,
+          signal,
+          true,
+          false,
+        )) as RouteResult;
+        computeMs += pair.computeMs;
+        fetchedBytes += pair.graphBytes;
+        graphCached &&= pair.graphCached;
+        if (pair.cells) {
+          reusedCells += pair.cells.reusedCells;
+          for (const c of pair.cells.cells) {
+            const prev = combinedCells.get(c.key);
+            if (
+              !prev ||
+              c.state === "missing" ||
+              (prev === "cached" && c.state === "loaded")
+            ) {
+              combinedCells.set(c.key, c.state);
+            }
+          }
+        }
+        if (pair.status === "found") {
+          const secs = pair.seconds ?? pair.meters / (4.8 / 3.6);
+          durations[i]![j] = secs;
+          distances[i]![j] = pair.meters;
+          entries[i]![j] = {
+            status: "found",
+            seconds: secs,
+            meters: pair.meters,
+            visited: pair.visited,
+          };
+          visited += pair.visited;
+          if (!snappedOrigins[i]) snappedOrigins[i] = pair.start;
+          if (!snappedDestinations[j]) snappedDestinations[j] = pair.end;
+        } else if (pair.status === "no-route") {
+          entries[i]![j] = {
+            status: "no-route",
+            visited: pair.visited,
+          };
+          visited += pair.visited;
+          if (!snappedOrigins[i]) snappedOrigins[i] = pair.start;
+          if (!snappedDestinations[j]) snappedDestinations[j] = pair.end;
+        } else if (pair.status === "unsnappable") {
+          entries[i]![j] = {
+            status: "unsnappable",
+            endpoint: pair.endpoint,
+            limitMeters: pair.limitMeters,
+          };
+        } else if (pair.status === "missing-data") {
+          hasMissing = true;
+          for (const k of pair.missing) missingKeys.add(k);
+          if (!firstReason && pair.reason) firstReason = pair.reason;
+          entries[i]![j] = {
+            status: "missing-data",
+            missing: pair.missing,
+            reason: pair.reason,
+          };
+          visited += pair.cells?.visited ?? 0;
+          // Reset pending search state so subsequent pairs do not resume this pair.
+          this.pending = undefined;
+          this.kernel?.cancel();
+        } else {
+          hasBudgetExceeded = true;
+          entries[i]![j] = { status: "budget-exceeded" };
+          visited += pair.cells?.visited ?? 0;
+        }
+
+        if (performance.now() - lastYield >= YIELD_SLICE_MS) {
+          this.onProgress({
+            phase: "searching",
+            cells: [...combinedCells].map(([key, state]) => ({ key, state })),
+            fetchedBytes,
+            reusedCells,
+            loadedCells: combinedCells.size,
+            residentCells: this.kernel?.cell_count() ?? 0,
+            memoryBytes: this.kernel?.memory_bytes() ?? 0,
+            computeMs,
+            visited,
+          });
+          await yieldTurn();
+          lastYield = performance.now();
+        }
+      }
+    }
+
+    const status: MatrixResult["status"] = hasMissing
+      ? "missing-data"
+      : hasBudgetExceeded
+        ? "budget-exceeded"
+        : "ok";
+    const progress: RoutingProgress = {
+      phase: status === "ok" ? "complete" : status,
+      cells: [...combinedCells].map(([key, state]) => ({ key, state })),
+      fetchedBytes,
+      reusedCells,
+      loadedCells: combinedCells.size,
+      residentCells: this.kernel?.cell_count() ?? 0,
+      memoryBytes: this.kernel?.memory_bytes() ?? 0,
+      computeMs,
+      visited,
+    };
+    this.onProgress(progress);
+
+    return {
+      status,
+      durations,
+      distances,
+      entries,
+      origins: snappedOrigins,
+      destinations: snappedDestinations,
+      visited,
+      ...(hasMissing
+        ? { missing: [...missingKeys].sort(), reason: firstReason }
+        : {}),
+      snapshot: this.snapshot,
+      profile,
+      computeMs,
+      graphCached,
+      graphBytes: fetchedBytes,
+      cells: progress,
+    };
+  }
+
   private async run(
     a: Position,
     b: Position,
@@ -637,6 +908,8 @@ export class PagedRouter {
     unit: IsochroneUnit = "seconds",
     snapLimitMeters = DEFAULT_SNAP_LIMIT_METERS,
     signal?: AbortSignal,
+    summaryOnly = false,
+    emitProgress = true,
   ): Promise<RouteResult | IsochroneResult> {
     if (this.dead) throw new Error("Router disposed");
     if (signal?.aborted) throw makeAbortError(signal);
@@ -657,6 +930,7 @@ export class PagedRouter {
       bands,
       unit,
       snapLimitMeters,
+      summaryOnly,
     ]);
     this.prefix = prefix;
     this.profile = profile;
@@ -675,6 +949,8 @@ export class PagedRouter {
           new Float64Array(bands),
           unit,
         );
+      } else if (summaryOnly) {
+        this.kernel.begin_summary(...a, ...b);
       } else {
         this.kernel.begin(...a, ...b);
       }
@@ -693,13 +969,13 @@ export class PagedRouter {
       while (!this.dead) {
         if (signal?.aborted) throw makeAbortError(signal);
         const before = performance.now();
-        const step = JSON.parse(this.kernel.step()) as Step;
+        const step = decodeStepBin(this.kernel.step_bin(), this.prefix);
         this.computeMs += performance.now() - before;
         if ("visited" in step) this.visited = step.visited;
         if (step.status === "complete" || step.status === "reachable") {
           this.pending = undefined;
           if ("visited" in step.result) this.visited = step.result.visited;
-          const progress = this.progress("complete");
+          const progress = this.progress("complete", !emitProgress);
           return {
             ...step.result,
             snapshot: this.snapshot,
@@ -719,30 +995,30 @@ export class PagedRouter {
             computeMs: this.computeMs,
             graphCached: this.fetchedBytes === 0,
             graphBytes: this.fetchedBytes,
-            cells: this.progress("budget-exceeded"),
+            cells: this.progress("budget-exceeded", !emitProgress),
           };
         }
         if (step.status === "need-blocks") {
-          const keys = step.keys.map((k) => this.address(k));
+          const cells = step.cells;
           const mandatoryCount = Math.min(
-            keys.length,
-            Math.max(1, step.mandatory ?? keys.length),
+            cells.length,
+            Math.max(1, step.mandatory),
           );
-          for (let i = 0; i < keys.length; i++) {
-            const key = keys[i]!;
+          for (let i = 0; i < cells.length; i++) {
+            const key = cells[i]!.key;
             if (i < mandatoryCount || !speculativeMissing.has(key)) {
               this.states.set(key, "loading");
             }
           }
-          this.progress("searching");
+          if (emitProgress) this.progress("searching");
           // Fetch all needed frontier cells concurrently (up to FETCH_CONCURRENCY in parallel).
           const reads = await raceAbort(
-            mapBounded(keys, FETCH_CONCURRENCY, signal, (key, i) => {
+            mapBounded(cells, FETCH_CONCURRENCY, signal, (cell, i) => {
               if (i >= mandatoryCount) {
-                const cachedMissing = speculativeMissing.get(key);
+                const cachedMissing = speculativeMissing.get(cell.key);
                 if (cachedMissing) return Promise.resolve(cachedMissing);
               }
-              return this.read(key);
+              return this.read(cell.key);
             }),
             signal,
           );
@@ -750,11 +1026,11 @@ export class PagedRouter {
           if (signal?.aborted) throw makeAbortError(signal);
           const missing: string[] = [];
           let reason = "";
-          for (let i = 0; i < keys.length; i++) {
-            const key = keys[i]!;
+          for (let i = 0; i < cells.length; i++) {
+            const cell = cells[i]!;
+            const key = cell.key;
             const data = reads[i]!;
             this.fetchedBytes += data.fetchedBytes;
-            const parsed = parseRoutingCellKey(key);
             if (data.missing) {
               if (i < mandatoryCount) {
                 missing.push(key);
@@ -771,9 +1047,8 @@ export class PagedRouter {
                 this.states.delete(key);
               }
             } else if (data.empty) {
-              if (!parsed) throw new Error("Invalid cell address");
-              if (data.noOverlay && (parsed.z === 11 || parsed.z === 8)) {
-                this.noOverlayZooms.add(`${this.prefix}:${parsed.z}`);
+              if (data.noOverlay && (cell.z === 11 || cell.z === 8)) {
+                this.noOverlayZooms.add(`${this.prefix}:${cell.z}`);
                 if (
                   this.noOverlayZooms.has(`${this.prefix}:11`) &&
                   this.noOverlayZooms.has(`${this.prefix}:8`)
@@ -781,7 +1056,7 @@ export class PagedRouter {
                   this.kernel.set_mld_enabled(false);
                 }
               }
-              this.kernel.empty_at(parsed.z, parsed.x, parsed.y);
+              this.kernel.empty_at(cell.z, cell.x, cell.y);
               this.states.delete(key);
             } else if (data.bytes) {
               const view = new DataView(
@@ -790,11 +1065,10 @@ export class PagedRouter {
                 data.bytes.byteLength,
               );
               if (
-                !parsed ||
                 data.bytes.length < 16 ||
-                view.getUint32(4, true) !== parsed.z ||
-                view.getUint32(8, true) !== parsed.x ||
-                view.getUint32(12, true) !== parsed.y
+                view.getUint32(4, true) !== cell.z ||
+                view.getUint32(8, true) !== cell.x ||
+                view.getUint32(12, true) !== cell.y
               )
                 throw new Error("Routing cell address mismatch");
               const t = performance.now();
@@ -814,12 +1088,12 @@ export class PagedRouter {
               computeMs: this.computeMs,
               graphCached: this.fetchedBytes === 0,
               graphBytes: this.fetchedBytes,
-              cells: this.progress("missing-data"),
+              cells: this.progress("missing-data", !emitProgress),
             };
           lastYield = performance.now();
           continue;
         }
-        this.progress("searching");
+        if (emitProgress) this.progress("searching");
         // Avoid 4ms setTimeout clamping: only yield once our slice budget (~12ms) expires.
         if (performance.now() - lastYield >= YIELD_SLICE_MS) {
           await yieldTurn();

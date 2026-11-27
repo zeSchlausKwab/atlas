@@ -98,6 +98,11 @@ impl CellWalkingRouter {
             .begin([ax, ay], [bx, by])
             .map_err(|e| JsValue::from_str(&e))
     }
+    pub fn begin_summary(&mut self, ax: f64, ay: f64, bx: f64, by: f64) -> Result<(), JsValue> {
+        self.inner
+            .begin_summary([ax, ay], [bx, by])
+            .map_err(|e| JsValue::from_str(&e))
+    }
     pub fn load(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
         self.inner.load(bytes).map_err(|e| JsValue::from_str(&e))
     }
@@ -120,6 +125,20 @@ impl CellWalkingRouter {
             .step(limit as usize)
             .map_err(|e| JsValue::from_str(&e))?;
         serde_json::to_string(&value).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+    pub fn step_bin(&mut self) -> Result<Vec<u8>, JsValue> {
+        let value = self
+            .inner
+            .step(16_384)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(value.encode_binary())
+    }
+    pub fn step_bin_limit(&mut self, limit: u32) -> Result<Vec<u8>, JsValue> {
+        let value = self
+            .inner
+            .step(limit as usize)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(value.encode_binary())
     }
     pub fn used_keys(&self) -> String {
         self.inner.used_keys().join(",")

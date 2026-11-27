@@ -152,6 +152,82 @@ pub enum Step {
     },
 }
 
+fn parse_cell_addr(key: &str) -> Result<CellAddr, String> {
+    let mut parts = key.rsplit('/');
+    let y: u32 = parts
+        .next()
+        .ok_or_else(|| format!("Invalid routing cell key: {key}"))?
+        .parse()
+        .map_err(|_| format!("Invalid routing cell y in key: {key}"))?;
+    let x: u32 = parts
+        .next()
+        .ok_or_else(|| format!("Invalid routing cell key: {key}"))?
+        .parse()
+        .map_err(|_| format!("Invalid routing cell x in key: {key}"))?;
+    let z: u8 = parts
+        .next()
+        .ok_or_else(|| format!("Invalid routing cell key: {key}"))?
+        .parse()
+        .map_err(|_| format!("Invalid routing cell z in key: {key}"))?;
+    Ok(CellAddr::new(z, x, y))
+}
+
+impl Step {
+    /// Encode a search step using the compact little-endian binary wire ABI:
+    /// - Tag `0u8` (`Running`):        `[0u8, visited: u32 LE]` (5 bytes)
+    /// - Tag `1u8` (`NeedBlocks`):     `[1u8, visited: u32 LE, mandatory: u32 LE, count: u32 LE, (z: u8, x: u32 LE, y: u32 LE) * count]`
+    /// - Tag `2u8` (`BudgetExceeded`): `[2u8, visited: u32 LE]` (5 bytes)
+    /// - Tag `3u8` (`Complete`):       `[3u8, serde_json::to_vec(result)...]`
+    /// - Tag `4u8` (`Reachable`):      `[4u8, serde_json::to_vec(result)...]`
+    pub fn encode_binary(&self) -> Vec<u8> {
+        match self {
+            Step::Running { visited } => {
+                let mut out = Vec::with_capacity(5);
+                out.push(0u8);
+                out.extend_from_slice(&((*visited).min(u32::MAX as usize) as u32).to_le_bytes());
+                out
+            }
+            Step::NeedBlocks {
+                keys,
+                mandatory,
+                visited,
+            } => {
+                let mut out = Vec::with_capacity(13 + keys.len() * 9);
+                out.push(1u8);
+                out.extend_from_slice(&((*visited).min(u32::MAX as usize) as u32).to_le_bytes());
+                out.extend_from_slice(&((*mandatory).min(u32::MAX as usize) as u32).to_le_bytes());
+                out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+                for k in keys {
+                    let addr = parse_cell_addr(k).expect("NeedBlocks key must end with z/x/y");
+                    out.push(addr.z);
+                    out.extend_from_slice(&addr.x.to_le_bytes());
+                    out.extend_from_slice(&addr.y.to_le_bytes());
+                }
+                out
+            }
+            Step::BudgetExceeded { visited } => {
+                let mut out = Vec::with_capacity(5);
+                out.push(2u8);
+                out.extend_from_slice(&((*visited).min(u32::MAX as usize) as u32).to_le_bytes());
+                out
+            }
+            Step::Complete { result } => {
+                let mut out = Vec::with_capacity(128);
+                out.push(3u8);
+                serde_json::to_writer(&mut out, result).expect("Route serialization failed");
+                out
+            }
+            Step::Reachable { result } => {
+                let mut out = Vec::with_capacity(256);
+                out.push(4u8);
+                serde_json::to_writer(&mut out, result)
+                    .expect("Reachability serialization failed");
+                out
+            }
+        }
+    }
+}
+
 pub struct PagedRouter {
     cells: CellCache,
     touched: FastSet<CellAddr>,
@@ -167,6 +243,7 @@ pub struct PagedRouter {
     unit: IsochroneUnit,
     snap_limit: f64,
     mld_enabled: bool,
+    summary_only: bool,
 }
 
 impl PagedRouter {
@@ -186,6 +263,7 @@ impl PagedRouter {
             unit: IsochroneUnit::Seconds,
             snap_limit: SNAP_LIMIT_METERS,
             mld_enabled: false,
+            summary_only: false,
         }
     }
 
@@ -233,6 +311,7 @@ impl PagedRouter {
         self.budget_exceeded = false;
         self.bands.clear();
         self.touched.clear();
+        self.summary_only = false;
     }
 
     pub fn begin(&mut self, a: [f64; 2], b: [f64; 2]) -> Result<(), String> {
@@ -247,6 +326,15 @@ impl PagedRouter {
         self.cells.clear_empty(self.profile);
         self.bands.clear();
         self.unit = IsochroneUnit::Seconds;
+        self.summary_only = false;
+        Ok(())
+    }
+
+    /// Begin a summary-only route search that computes exact travel time and distance
+    /// without unpacking MLD shortcut child cells or constructing path geometry/maneuvers.
+    pub fn begin_summary(&mut self, a: [f64; 2], b: [f64; 2]) -> Result<(), String> {
+        self.begin(a, b)?;
+        self.summary_only = true;
         Ok(())
     }
 
@@ -398,7 +486,12 @@ impl PagedRouter {
             #[cfg(not(test))]
             let bidirectional = true;
             if bidirectional && end.is_some() {
-                self.route = Some(Bidirectional::new(start, end.unwrap(), self.max_speed()));
+                self.route = Some(Bidirectional::new(
+                    start,
+                    end.unwrap(),
+                    self.max_speed(),
+                    self.summary_only,
+                ));
                 return self.route.as_mut().unwrap().step(
                     &mut self.cells,
                     self.profile,
@@ -640,6 +733,20 @@ impl PagedRouter {
                     start: s.start.snap.clone(),
                     end: end.snap.clone(),
                     visited: s.visited,
+                },
+            });
+        }
+        if self.summary_only {
+            return Ok(Step::Complete {
+                result: Route::Found {
+                    coordinates: Vec::new(),
+                    meters: s.best_meters,
+                    seconds: s.best,
+                    visited: s.visited,
+                    start: s.start.snap.clone(),
+                    end: end.snap.clone(),
+                    way_ids: Vec::new(),
+                    maneuvers: Vec::new(),
                 },
             });
         }
@@ -1921,5 +2028,263 @@ mod tests {
             !r.used_keys().contains(&far_south_key),
             "driving A* should not expand 25 km south behind A"
         );
+    }
+
+    #[test]
+    fn step_encode_binary_round_trips_every_variant() {
+        // 1. Running (tag 0, 5 bytes)
+        let running = Step::Running { visited: 123_456 }.encode_binary();
+        assert_eq!(running.len(), 5);
+        assert_eq!(running[0], 0);
+        assert_eq!(
+            u32::from_le_bytes(running[1..5].try_into().unwrap()),
+            123_456
+        );
+
+        // 2. NeedBlocks (tag 1, 13 + 9 * count bytes)
+        let need = Step::NeedBlocks {
+            keys: vec![
+                "routing/cells/14/8921/5678".into(),
+                "routing/driving/cells/11/1115/709".into(),
+                "routing/cells/8/139/88".into(),
+            ],
+            mandatory: 2,
+            visited: 42,
+        }
+        .encode_binary();
+        assert_eq!(need.len(), 13 + 3 * 9);
+        assert_eq!(need[0], 1);
+        assert_eq!(u32::from_le_bytes(need[1..5].try_into().unwrap()), 42);
+        assert_eq!(u32::from_le_bytes(need[5..9].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(need[9..13].try_into().unwrap()), 3);
+        let decoded_addrs: Vec<(u8, u32, u32)> = (0..3)
+            .map(|i| {
+                let off = 13 + i * 9;
+                (
+                    need[off],
+                    u32::from_le_bytes(need[off + 1..off + 5].try_into().unwrap()),
+                    u32::from_le_bytes(need[off + 5..off + 9].try_into().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            decoded_addrs,
+            vec![(14, 8921, 5678), (11, 1115, 709), (8, 139, 88)]
+        );
+
+        // 3. BudgetExceeded (tag 2, 5 bytes)
+        let budget = Step::BudgetExceeded { visited: 250_000 }.encode_binary();
+        assert_eq!(budget.len(), 5);
+        assert_eq!(budget[0], 2);
+        assert_eq!(
+            u32::from_le_bytes(budget[1..5].try_into().unwrap()),
+            250_000
+        );
+
+        // 4. Complete (tag 3 + Route JSON)
+        let complete_step = Step::Complete {
+            result: Route::Found {
+                coordinates: vec![[16.0, 48.0], [16.01, 48.0]],
+                meters: 742.5,
+                seconds: 55.25,
+                visited: 17,
+                start: Snap {
+                    coordinates: [16.0, 48.0],
+                    distance_meters: 1.5,
+                    way_id: "way/10".into(),
+                    segment: 0,
+                    t: 0.0,
+                },
+                end: Snap {
+                    coordinates: [16.01, 48.0],
+                    distance_meters: 2.0,
+                    way_id: "way/11".into(),
+                    segment: 1,
+                    t: 1.0,
+                },
+                way_ids: vec!["way/10".into(), "way/11".into()],
+                maneuvers: vec![],
+            },
+        };
+        let complete_bin = complete_step.encode_binary();
+        assert_eq!(complete_bin[0], 3);
+        let parsed: serde_json::Value = serde_json::from_slice(&complete_bin[1..]).unwrap();
+        assert_eq!(parsed["status"], "found");
+        assert_eq!(parsed["meters"], 742.5);
+        assert_eq!(parsed["seconds"], 55.25);
+        assert_eq!(parsed["visited"], 17);
+        assert_eq!(parsed["start"]["wayId"], "way/10");
+        assert_eq!(parsed["end"]["wayId"], "way/11");
+
+        // 5. Reachable (tag 4 + Reachability JSON)
+        let g = transport_graph(vec![]);
+        let data = payloads(&g);
+        let mut r = PagedRouter::new(1_000_000, 10_000);
+        r.set_profile(2).unwrap();
+        r.begin_isochrone([16.0, 48.0], vec![15.0, 40.0]).unwrap();
+        let reachable_bin = loop {
+            let step = r.step(100).unwrap();
+            match step {
+                Step::NeedBlocks { keys, .. } => supply(&mut r, keys, &data),
+                Step::Running { .. } => {}
+                Step::Reachable { .. } => break step.encode_binary(),
+                _ => panic!("unexpected step"),
+            }
+        };
+        assert_eq!(reachable_bin[0], 4);
+        let parsed_iso: serde_json::Value = serde_json::from_slice(&reachable_bin[1..]).unwrap();
+        assert_eq!(parsed_iso["status"], "reachable");
+        assert_eq!(parsed_iso["contours"]["features"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn begin_summary_matches_full_mld_route_and_skips_intermediate_z14_unpacking() {
+        // Corridor spanning ~3.6 degrees longitude (multiple z11 and z8 macro-cells)
+        let mut seed = 1337_9001_u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize
+        };
+        let w = 48;
+        let h = 4;
+        let nodes: Vec<_> = (0..w * h)
+            .map(|i| Node {
+                id: i as i64 + 1,
+                position: [
+                    14.0 + (i % w) as f64 * 0.08,
+                    47.8 + (i / w) as f64 * 0.02,
+                ],
+            })
+            .collect();
+        let mut segments = Vec::new();
+        for i in 0..w * h {
+            for j in [
+                if i % w + 1 < w { Some(i + 1) } else { None },
+                if i / w + 1 < h { Some(i + w) } else { None },
+            ]
+            .into_iter()
+            .flatten()
+            {
+                segments.push(Segment {
+                    a: i as u32,
+                    b: j as u32,
+                    way: (random() % 12 + 1) as i64,
+                    directions: 3,
+                });
+            }
+        }
+        let speed = crate::Graph::MAX_PROFILE_SPEEDS[2];
+        let costs = segments
+            .iter()
+            .map(|e| {
+                let base =
+                    distance(nodes[e.a as usize].position, nodes[e.b as usize].position) / speed;
+                let s0 = base * (1.0 + (random() % 20) as f64 / 10.0);
+                let s1 = base * (1.0 + (random() % 20) as f64 / 10.0);
+                [s0, s1]
+            })
+            .collect();
+        let g = Graph::new(nodes, segments)
+            .unwrap()
+            .with_costs(2, costs, vec![])
+            .unwrap();
+        let mld_data = payloads_with_mld(&g);
+        let z11_count = mld_data.keys().filter(|k| k.contains("/11/")).count();
+        let z8_count = mld_data.keys().filter(|k| k.contains("/8/")).count();
+        assert!(z11_count >= 6, "expected >= 6 z11 macro-cells, got {z11_count}");
+        assert!(z8_count >= 3, "expected >= 3 z8 macro-cells, got {z8_count}");
+
+        let a = g.nodes[0].position;
+        let b = g.nodes[(h - 1) * w + (w - 1)].position;
+
+        // 1. Full MLD route (unpacks intermediate z14 child cells for geometry/maneuvers)
+        let mut full = PagedRouter::new(64 * 1024 * 1024, 200_000);
+        full.set_profile(2).unwrap();
+        full.set_mld_enabled(true);
+        full.begin(a, b).unwrap();
+        let Route::Found {
+            seconds: full_secs,
+            meters: full_meters,
+            coordinates: full_coords,
+            maneuvers: full_maneuvers,
+            ..
+        } = solve(&mut full, &mld_data)
+        else {
+            panic!("expected full route")
+        };
+        let full_z14 = full
+            .used_keys()
+            .into_iter()
+            .filter(|k| k.contains("/14/"))
+            .count();
+
+        // 2. Summary-only MLD route (skips step_unpack completely!)
+        let mut summary = PagedRouter::new(64 * 1024 * 1024, 200_000);
+        summary.set_profile(2).unwrap();
+        summary.set_mld_enabled(true);
+        summary.begin_summary(a, b).unwrap();
+        let Route::Found {
+            seconds: sum_secs,
+            meters: sum_meters,
+            coordinates: sum_coords,
+            way_ids: sum_ways,
+            maneuvers: sum_maneuvers,
+            ..
+        } = solve(&mut summary, &mld_data)
+        else {
+            panic!("expected summary route")
+        };
+        let summary_z14 = summary
+            .used_keys()
+            .into_iter()
+            .filter(|k| k.contains("/14/"))
+            .count();
+        let summary_macro = summary
+            .used_keys()
+            .into_iter()
+            .filter(|k| k.contains("/11/") || k.contains("/8/"))
+            .count();
+
+        assert!((full_secs - sum_secs).abs() < 1e-6, "{full_secs} != {sum_secs}");
+        assert!(
+            (full_meters - sum_meters).abs() < 1e-3,
+            "{full_meters} != {sum_meters}"
+        );
+        assert!(!full_coords.is_empty());
+        assert!(!full_maneuvers.is_empty());
+        assert!(sum_coords.is_empty());
+        assert!(sum_ways.is_empty());
+        assert!(sum_maneuvers.is_empty());
+        assert!(summary_macro > 0, "expected summary mode to traverse z11/z8 macro-cells");
+        assert!(
+            summary_z14 < full_z14,
+            "expected summary mode to touch strictly fewer z14 child cells ({summary_z14} < {full_z14})"
+        );
+
+        // 3. Same-point fast path in summary mode completes in 0 pops with 0 seconds/meters
+        summary.begin_summary(a, a).unwrap();
+        let Route::Found {
+            seconds: self_secs,
+            meters: self_meters,
+            visited: self_visited,
+            ..
+        } = solve(&mut summary, &mld_data)
+        else {
+            panic!("expected self route")
+        };
+        assert_eq!(self_secs, 0.0);
+        assert_eq!(self_meters, 0.0);
+        assert_eq!(self_visited, 0);
+
+        // 4. Subsequent normal `begin()` resets summary_only back to false
+        summary.begin(a, b).unwrap();
+        let Route::Found {
+            coordinates: after_coords,
+            ..
+        } = solve(&mut summary, &mld_data)
+        else {
+            panic!("expected full route after summary")
+        };
+        assert!(!after_coords.is_empty());
     }
 }

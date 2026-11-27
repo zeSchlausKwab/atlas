@@ -47,6 +47,9 @@ export interface CapabilityDescription {
     profiles?: TransportMode[];
     maxBands?: number;
     maxSeconds?: number;
+    maxOrigins?: number;
+    maxDestinations?: number;
+    maxPairs?: number;
     maxResults?: number;
     maxSpanDegrees?: number;
   };
@@ -76,6 +79,16 @@ export function operationCatalog(m: Manifest) {
       available: routeProfiles.length > 0,
       dependencies: routing(routeProfiles),
       parameters: { profiles: routeProfiles, maxBands: 4, maxSeconds: 1800 },
+    },
+    matrix: {
+      available: routeProfiles.length > 0,
+      dependencies: routing(routeProfiles),
+      parameters: {
+        profiles: routeProfiles,
+        maxOrigins: 50,
+        maxDestinations: 50,
+        maxPairs: 1000,
+      },
     },
     search: {
       available: has("location-search"),

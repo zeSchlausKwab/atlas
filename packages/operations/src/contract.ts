@@ -3,6 +3,7 @@ import type {
   TransportMode,
   RouteResult,
   IsochroneResult,
+  MatrixResult,
 } from "../../routing/src/index";
 import type { SearchResult, ReverseResult } from "../../geocoding/src/index";
 import type { FeatureQuery, FeatureResult } from "../../features/src/index";
@@ -11,6 +12,12 @@ import type { AtlasReader } from "../../format/src/reader";
 export interface OperationInputs {
   route: { start: Position; end: Position; profile?: TransportMode };
   isochrone: { start: Position; bands: number[]; profile?: TransportMode };
+  matrix: {
+    origins: Position[];
+    destinations: Position[];
+    profile?: TransportMode;
+    snapLimitMeters?: number;
+  };
   search: { query: string; limit?: number };
   reverse: { point: Position };
   peak: Record<string, never>;
@@ -20,6 +27,7 @@ export interface OperationInputs {
 export interface OperationResults {
   route: RouteResult;
   isochrone: IsochroneResult;
+  matrix: MatrixResult;
   search: SearchResult;
   reverse: ReverseResult;
   peak: Awaited<ReturnType<AtlasReader["highestPeak"]>>;

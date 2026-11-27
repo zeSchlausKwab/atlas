@@ -85,6 +85,60 @@ export interface IsochroneOptions {
   signal?: AbortSignal;
 }
 
+export interface MatrixOptions {
+  /** Maximum snapping distance in meters (default 150, allowed 1–2000). */
+  snapLimitMeters?: number;
+  /** Cooperative cancellation signal that preserves the decoded WASM cell cache. */
+  signal?: AbortSignal;
+  /** Upper bound on origins.length * destinations.length (default 2500). */
+  maxPairs?: number;
+}
+
+export type MatrixCell =
+  | {
+      status: "found";
+      seconds: number;
+      meters: number;
+      visited: number;
+    }
+  | {
+      status: "no-route";
+      visited: number;
+    }
+  | {
+      status: "unsnappable";
+      endpoint: "start" | "end";
+      limitMeters: number;
+    }
+  | {
+      status: "missing-data";
+      missing: string[];
+      reason: string;
+    }
+  | {
+      status: "budget-exceeded";
+    };
+
+export interface MatrixResult extends ResultMetrics {
+  status: "ok" | "missing-data" | "budget-exceeded";
+  /** Row-major travel durations in seconds (`durations[originIndex][destIndex]`). */
+  durations: (number | null)[][];
+  /** Row-major travel distances in meters (`distances[originIndex][destIndex]`). */
+  distances: (number | null)[][];
+  /** Row-major per-pair routing outcome (`entries[originIndex][destIndex]`). */
+  entries: MatrixCell[][];
+  /** Snapped origin coordinates (`null` if unsnappable or missing data). */
+  origins: (Snap | null)[];
+  /** Snapped destination coordinates (`null` if unsnappable or missing data). */
+  destinations: (Snap | null)[];
+  /** Aggregate search states expanded across all origin-destination pairs. */
+  visited: number;
+  /** Deduplicated sorted missing cell keys when `status === "missing-data"`. */
+  missing?: string[];
+  /** Human-readable reason when `status === "missing-data"`. */
+  reason?: string;
+}
+
 export type WalkingResult =
   | {
       status: "found";
@@ -157,6 +211,58 @@ export type IsochroneResult = (
 export const DEFAULT_SNAP_LIMIT_METERS = 150;
 export const MIN_SNAP_LIMIT_METERS = 1;
 export const MAX_SNAP_LIMIT_METERS = 2000;
+export const MAX_MATRIX_POINTS = 50;
+export const DEFAULT_MAX_MATRIX_PAIRS = 2500;
+export const SERVER_MAX_MATRIX_PAIRS = 1000;
+
+function isValidPosition(p: unknown): p is Position {
+  return (
+    Array.isArray(p) &&
+    p.length === 2 &&
+    typeof p[0] === "number" &&
+    typeof p[1] === "number" &&
+    Number.isFinite(p[0]) &&
+    Number.isFinite(p[1]) &&
+    Math.abs(p[0]) <= 180 &&
+    Math.abs(p[1]) <= 85
+  );
+}
+
+export function validateMatrix(
+  origins: Position[],
+  destinations: Position[],
+  maxPairs = DEFAULT_MAX_MATRIX_PAIRS,
+) {
+  if (
+    !Array.isArray(origins) ||
+    origins.length < 1 ||
+    origins.length > MAX_MATRIX_POINTS ||
+    !origins.every(isValidPosition)
+  ) {
+    throw new Error(
+      `Origins must be 1–${MAX_MATRIX_POINTS} finite [lon, lat] positions`,
+    );
+  }
+  if (
+    !Array.isArray(destinations) ||
+    destinations.length < 1 ||
+    destinations.length > MAX_MATRIX_POINTS ||
+    !destinations.every(isValidPosition)
+  ) {
+    throw new Error(
+      `Destinations must be 1–${MAX_MATRIX_POINTS} finite [lon, lat] positions`,
+    );
+  }
+  if (
+    !Number.isInteger(maxPairs) ||
+    maxPairs < 1 ||
+    origins.length * destinations.length > maxPairs
+  ) {
+    throw new Error(
+      `Matrix exceeds maximum of ${maxPairs} origin-destination pairs (${origins.length}×${destinations.length})`,
+    );
+  }
+}
 
 export function validateSnapLimit(snapLimitMeters?: number) {
   if (snapLimitMeters === undefined) return;
@@ -324,6 +430,31 @@ export class AtlasRouter {
     return this.getPaged().isochrone(
       start,
       bands,
+      profile,
+      profilePrefix(this.reader, profile),
+      options,
+    );
+  }
+
+  async matrix(
+    origins: Position[],
+    destinations: Position[],
+    profile: TransportMode = "walking",
+    options?: MatrixOptions,
+  ): Promise<MatrixResult> {
+    validateTransport(profile);
+    validateMatrix(origins, destinations, options?.maxPairs);
+    validateSnapLimit(options?.snapLimitMeters);
+    options?.signal?.throwIfAborted();
+    if (
+      this.reader.options.purposes &&
+      !this.reader.options.purposes.includes("routing")
+    )
+      throw new Error("Routing is disabled");
+    if (this.dead) throw new Error("Router has been disposed");
+    return this.getPaged().matrix(
+      origins,
+      destinations,
       profile,
       profilePrefix(this.reader, profile),
       options,
