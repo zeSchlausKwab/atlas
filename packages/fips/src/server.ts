@@ -27,7 +27,7 @@ export const discardStore = {
 export interface FipsServerOptions {
   keyPath: string;
   seedUrls: string[];
-  getBlob: (hash: string) => Promise<Uint8Array | null>;
+  getBlob: (hash: string, peer?: string) => Promise<Uint8Array | null>;
   rpc?: FipsRpcHandler;
   /** Optional custom blob service port. Defaults to 39018. */
   servicePort?: number;
@@ -78,9 +78,13 @@ export async function startFipsServer(options: FipsServerOptions) {
     servicePort: options.servicePort ?? TCP_BLOB_SERVICE_PORT,
     verifyServedBlobs: false,
     timeoutMs: 30000,
-    serveBlob: async (hash, _peer, signal) => {
+    serveBlob: async (hash, peer, signal) => {
       signal.throwIfAborted();
-      const bytes = await options.getBlob(toHex(hash));
+      const peerId =
+        typeof peer === "string"
+          ? peer
+          : toHex(peer as unknown as Uint8Array);
+      const bytes = await options.getBlob(toHex(hash), peerId);
       signal.throwIfAborted();
       if (bytes && bytes.length > 2 * 1024 ** 2)
         throw new Error("Atlas blob exceeds 2 MiB");
