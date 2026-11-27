@@ -1,5 +1,11 @@
 import { RemoteSource } from "./remote-source";
 
+export type AuthHeadersProvider = (
+  url: string,
+  method: string,
+  hash?: string,
+) => HeadersInit | Promise<HeadersInit | undefined> | undefined;
+
 export interface HttpSourceOptions {
   /** Short batching window (ms) for coalescing nearby concurrent reads (0 = microtask only). Defaults to 2 ms. */
   coalesceWindowMs?: number;
@@ -7,6 +13,8 @@ export interface HttpSourceOptions {
   maxGapBytes?: number;
   /** Maximum total byte span for a single coalesced HTTP 206 request. Defaults to 1 MiB. */
   maxSpanBytes?: number;
+  /** Optional per-request auth headers hook (e.g. Bearer or NIP-98). Never leaked across redirects. */
+  getHeaders?: AuthHeadersProvider;
 }
 
 interface PendingRead {
@@ -40,6 +48,7 @@ export class HttpSource extends RemoteSource {
   private readonly coalesceWindowMs: number;
   private readonly maxGapBytes: number;
   private readonly maxSpanBytes: number;
+  private readonly getHeaders?: AuthHeadersProvider;
   private pending: PendingRead[] = [];
   private flushScheduled = false;
   private flushTimer?: ReturnType<typeof setTimeout>;
@@ -53,6 +62,7 @@ export class HttpSource extends RemoteSource {
     this.coalesceWindowMs = options.coalesceWindowMs ?? DEFAULT_COALESCE_WINDOW_MS;
     this.maxGapBytes = options.maxGapBytes ?? DEFAULT_MAX_GAP_BYTES;
     this.maxSpanBytes = options.maxSpanBytes ?? DEFAULT_MAX_SPAN_BYTES;
+    this.getHeaders = options.getHeaders;
   }
 
   read(start: number, end: number, signal?: AbortSignal): Promise<Uint8Array> {
@@ -209,15 +219,26 @@ export class HttpSource extends RemoteSource {
     end: number,
     signal?: AbortSignal,
   ): Promise<Uint8Array> {
-    const headers: Record<string, string> = {
-      Range: `bytes=${start}-${end - 1}`,
-    };
+    const headers = new Headers();
+    let hasAuthHeaders = false;
+    if (this.getHeaders) {
+      const extra = await this.getHeaders(this.url, "GET");
+      signal?.throwIfAborted();
+      if (extra) {
+        new Headers(extra).forEach((value, key) => {
+          hasAuthHeaders = true;
+          headers.set(key, value);
+        });
+      }
+    }
+    headers.set("Range", `bytes=${start}-${end - 1}`);
     // RFC 9110: If-Match performs strong comparison and rejects weak ETags (W/...).
     // Send If-Match for strong ETags, and always verify exact ETag consistency on every response.
-    if (this.etag && !isWeakEtag(this.etag)) headers["If-Match"] = this.etag;
+    if (this.etag && !isWeakEtag(this.etag)) headers.set("If-Match", this.etag);
     const response = await fetch(this.url, {
       headers,
       cache: "no-store",
+      ...(hasAuthHeaders ? { redirect: "error" as const } : {}),
       signal,
     });
     if (response.status === 412)

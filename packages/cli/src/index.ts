@@ -53,6 +53,11 @@ import {
   type Peak,
   type Place,
 } from "../../format/src/index";
+import { normalizeBlossomUrl } from "../../hashtree/src/blossom";
+import {
+  uploadAtlasToBlossom,
+  type BlossomUploadMode,
+} from "../../hashtree/src/blossom-upload";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const DEFAULT_URL =
@@ -68,6 +73,7 @@ function args(argv: string[]) {
     "no-source-features",
     "partitioned",
     "features",
+    "no-head",
   ]);
   const allowed = new Set([
     "url",
@@ -85,6 +91,12 @@ function args(argv: string[]) {
     "transport-from",
     "workers",
     "bounds",
+    "server",
+    "mode",
+    "index",
+    "secret",
+    "secret-file",
+    "concurrency",
     ...boolean,
   ]);
   for (let i = 0; i < argv.length; i++) {
@@ -131,7 +143,7 @@ async function main() {
     throw new Error("--format must be md or json");
   if (command === "help" || flags.help) {
     console.log(
-      `ATLAS prototype compiler\n\nUsage:\n  bun run cli fetch [--url URL] [--out FILE] [--sha256 HASH] [--dry-run]\n  bun run cli generate [--input FILE.osm.pbf] [--output FILE.atlas]\n                       [--name NAME] [--min-zoom 9] [--max-zoom 14] [--dry-run]\n                       [--max-bytes 2000000000] [--no-source-features] [--features]\n                       [--bounds W,S,E,N] [--selection recipe.json] [--partitioned] [--workers 1..8]\n  bun run cli split-layers --input FILE.atlas [--output FILE.atlas]\n  bun run cli transport --input FILE.atlas --pbf FILE.osm.pbf [--output FILE.atlas]\n  bun run cli routing-cells --input FILE.atlas [--output FILE.atlas]\n  bun run cli inspect [--input FILE.atlas]\n\nAll commands support --format md|json and --flag=value. Defaults use Liechtenstein.\n--features adds optional spatial source geometry for selection and GeoJSON export.\n--partitioned runs the disk-backed native pipeline (with or without --selection); stages resume from OUTPUT.work.\nPre-built release binaries in target/release are used directly; Cargo is only invoked if a binary is missing. Rust/WASM compilation is a separate bun run build:wasm step.`,
+      `ATLAS prototype compiler\n\nUsage:\n  bun run cli fetch [--url URL] [--out FILE] [--sha256 HASH] [--dry-run]\n  bun run cli generate [--input FILE.osm.pbf] [--output FILE.atlas]\n                       [--name NAME] [--min-zoom 9] [--max-zoom 14] [--dry-run]\n                       [--max-bytes 2000000000] [--no-source-features] [--features]\n                       [--bounds W,S,E,N] [--selection recipe.json] [--partitioned] [--workers 1..8]\n  bun run cli split-layers --input FILE.atlas [--output FILE.atlas]\n  bun run cli transport --input FILE.atlas --pbf FILE.osm.pbf [--output FILE.atlas]\n  bun run cli routing-cells --input FILE.atlas [--output FILE.atlas]\n  bun run cli inspect [--input FILE.atlas]\n  bun run cli blossom-push --input FILE.atlas --server URL [--mode whole-file|hashtree-chunks]\n                           [--index FILE.sqlite] [--secret-file FILE] [--concurrency 4] [--no-head] [--dry-run]\n\nAll commands support --format md|json and --flag=value. Defaults use Liechtenstein.\n--features adds optional spatial source geometry for selection and GeoJSON export.\n--partitioned runs the disk-backed native pipeline (with or without --selection); stages resume from OUTPUT.work.\nPre-built release binaries in target/release are used directly; Cargo is only invoked if a binary is missing. Rust/WASM compilation is a separate bun run build:wasm step.`,
     );
     return;
   }
@@ -702,6 +714,65 @@ async function main() {
       },
       format,
     );
+    return;
+  }
+  if (command === "blossom-push") {
+    const input = resolve(text(flags, "input", DEFAULT_OUTPUT));
+    const rawServer = text(flags, "server", "");
+    if (!rawServer)
+      throw new Error("Missing required --server URL for blossom-push");
+    const server = normalizeBlossomUrl(rawServer);
+    const mode = text(flags, "mode", "whole-file") as BlossomUploadMode;
+    if (mode !== "whole-file" && mode !== "hashtree-chunks")
+      throw new Error("--mode must be whole-file or hashtree-chunks");
+    const concurrency = Number(text(flags, "concurrency", "4"));
+    if (
+      !Number.isInteger(concurrency) ||
+      concurrency < 1 ||
+      concurrency > 32
+    )
+      throw new Error("--concurrency must be an integer between 1 and 32");
+    const indexPath =
+      typeof flags.index === "string" ? resolve(flags.index) : undefined;
+    let secretHex: string | undefined;
+    if (typeof flags["secret-file"] === "string") {
+      secretHex = (await Bun.file(resolve(flags["secret-file"])).text()).trim();
+    } else if (typeof flags.secret === "string") {
+      secretHex = flags.secret.trim();
+    } else if (process.env.ATLAS_BLOSSOM_SECRET?.trim()) {
+      secretHex = process.env.ATLAS_BLOSSOM_SECRET.trim();
+    }
+    let secret: Uint8Array | undefined;
+    if (secretHex !== undefined) {
+      if (!/^[a-f0-9]{64}$/i.test(secretHex))
+        throw new Error("Blossom Nostr secret key must be 64 hex characters");
+      secret = Uint8Array.from(Buffer.from(secretHex, "hex"));
+    }
+    if (flags["dry-run"]) {
+      report(
+        {
+          action: "blossom-push",
+          input,
+          server,
+          mode,
+          ...(indexPath ? { index: indexPath } : {}),
+          authenticated: !!secret,
+          concurrency,
+        },
+        format,
+      );
+      return;
+    }
+    if (!(await Bun.file(input).exists()))
+      throw new Error(`Missing Atlas archive: ${input}`);
+    const result = await uploadAtlasToBlossom(input, server, {
+      mode,
+      indexPath,
+      secret,
+      concurrency,
+      skipHeadCheck: !!flags["no-head"],
+    });
+    report({ ...result }, format);
     return;
   }
   if (command === "inspect") {

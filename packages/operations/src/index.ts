@@ -6,6 +6,8 @@ import { OperationRegistry } from "./registry";
 import { builtins } from "./builtins";
 import { operationCatalog } from "../../format/src/capabilities";
 import { AtlasReader } from "../../format/src/reader";
+import type { AuthHeadersProvider } from "../../format/src/http-source";
+export type { AuthHeadersProvider } from "../../format/src/http-source";
 import type { Peak } from "../../format/src/index";
 import { peakSummary, selectedPeaks } from "../../format/src/peaks";
 import {
@@ -984,16 +986,58 @@ export class AtlasEngine {
     this.workspace.clear();
   }
 }
+export interface RemoteOperationsOptions {
+  /** Optional per-request auth headers hook (e.g. Bearer or NIP-98). Never leaked across redirects. */
+  getHeaders?: AuthHeadersProvider;
+}
 export class RemoteOperations {
+  private adapter?: (path: string, init?: RequestInit) => Promise<Response>;
+  private getHeaders?: AuthHeadersProvider;
   constructor(
     readonly url: string,
     readonly snapshot: string,
-    private adapter?: (path: string, init?: RequestInit) => Promise<Response>,
-  ) {}
-  request(path: string, init?: RequestInit) {
+    adapterOrOptions?:
+      | ((path: string, init?: RequestInit) => Promise<Response>)
+      | RemoteOperationsOptions,
+    options?: RemoteOperationsOptions | AuthHeadersProvider,
+  ) {
+    if (typeof adapterOrOptions === "function") {
+      this.adapter = adapterOrOptions;
+      this.getHeaders =
+        typeof options === "function" ? options : options?.getHeaders;
+    } else if (adapterOrOptions) {
+      this.getHeaders = adapterOrOptions.getHeaders;
+    } else if (options) {
+      this.getHeaders =
+        typeof options === "function" ? options : options.getHeaders;
+    }
+  }
+  async request(path: string, init?: RequestInit): Promise<Response> {
+    const targetUrl = `${this.url}${path}`;
+    const method = (init?.method ?? "GET").toUpperCase();
+    let mergedInit = init;
+    if (this.getHeaders) {
+      const extra = await this.getHeaders(targetUrl, method);
+      init?.signal?.throwIfAborted();
+      if (extra) {
+        const headers = new Headers(init?.headers);
+        let hasExtra = false;
+        new Headers(extra).forEach((value, key) => {
+          hasExtra = true;
+          if (!headers.has(key)) headers.set(key, value);
+        });
+        if (hasExtra) {
+          mergedInit = {
+            ...init,
+            headers,
+            ...(this.adapter ? {} : { redirect: "error" as const }),
+          };
+        }
+      }
+    }
     return this.adapter
-      ? this.adapter(path, init)
-      : fetch(`${this.url}${path}`, init);
+      ? this.adapter(path, mergedInit)
+      : fetch(targetUrl, mergedInit);
   }
   async call<K extends Operation>(
     operation: K,

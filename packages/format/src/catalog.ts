@@ -24,6 +24,45 @@ export interface TreeOffer {
   chunkBytes: number;
   providers: string[];
   fips?: FipsProvider[];
+  /** Whole-file SHA-256 of the `.atlas` archive (64 lowercase hex), for Blossom Mode A Range reads. */
+  fileHash?: string;
+  /** Advertised Blossom BUD-01 base URLs (up to 8 normalized URLs). */
+  blossom?: string[];
+}
+
+function normalizeBlossomBaseUrl(value: unknown): string {
+  if (typeof value !== "string") throw new Error("Invalid Blossom URL");
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 2048) throw new Error("Invalid Blossom URL");
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    throw new Error("Invalid Blossom URL");
+  }
+  if (u.username || u.password || u.hash || u.search || !u.hostname)
+    throw new Error("Invalid Blossom URL");
+  if (u.protocol === "http:") {
+    const host = u.hostname.toLowerCase();
+    if (
+      host !== "127.0.0.1" &&
+      host !== "localhost" &&
+      host !== "[::1]" &&
+      host !== "::1"
+    )
+      throw new Error(
+        "Blossom HTTP URLs are only allowed on loopback (127.0.0.1, localhost, [::1])",
+      );
+  } else if (u.protocol !== "https:") {
+    throw new Error("Invalid Blossom URL");
+  }
+  return u.href.replace(/\/+$/, "");
+}
+
+function parseBlossomProviders(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > 8)
+    throw new Error("Invalid Blossom providers");
+  return [...new Set(value.map((entry) => normalizeBlossomBaseUrl(entry)))];
 }
 
 function parseFipsProviders(value: unknown): FipsProvider[] {
@@ -106,8 +145,20 @@ export function parseTreeOffer(
     v.providers.length > 8
   )
     throw new Error("Invalid Hashtree offer");
+  if (
+    v.fileHash !== undefined &&
+    (typeof v.fileHash !== "string" || !HASH.test(v.fileHash))
+  )
+    throw new Error("Invalid Hashtree fileHash");
   const fips = v.fips === undefined ? undefined : parseFipsProviders(v.fips);
-  if (!allowNoProviders && !v.providers.length && !fips?.length)
+  const blossom =
+    v.blossom === undefined ? undefined : parseBlossomProviders(v.blossom);
+  if (
+    !allowNoProviders &&
+    !v.providers.length &&
+    !fips?.length &&
+    !blossom?.length
+  )
     throw new Error("Invalid Hashtree offer");
   return {
     version: 1,
@@ -118,6 +169,8 @@ export function parseTreeOffer(
       ...new Set(v.providers.map((p) => httpUrl(p).replace(/\/$/, ""))),
     ],
     ...(fips?.length ? { fips } : {}),
+    ...(v.fileHash !== undefined ? { fileHash: v.fileHash } : {}),
+    ...(blossom?.length ? { blossom } : {}),
   };
 }
 
