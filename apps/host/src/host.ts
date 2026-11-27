@@ -14,10 +14,11 @@ import { startFips } from "./host-fips";
 import { startSources } from "./host-sources";
 import { clientLinks, onClientDeliveryChange } from "./client-link";
 import { ensureBuilderPreview, startBuilder } from "./host-builder";
+import { storageSize } from "./host-budget";
 import { patchKeyedList, setText } from "./host-dom";
 import {
-  onAdminAuthExpired,
   onAdminEvent,
+  onAdminAuthExpired,
   startAdminEvents,
   stopAdminEvents,
 } from "./host-events";
@@ -26,6 +27,362 @@ import { ensureSpatialWasm } from "../../../packages/spatial/src/wasm";
 import type { CatalogEntry } from "../../../packages/operations/src/registry";
 
 const el = (id: string) => document.getElementById(`host-${id}`)!;
+const ORIENTATION_KEY = "atlas-host-orientation-dismissed";
+
+type HostConfigPayload = {
+  clientUrl?: string;
+  discovery?: { pubkey?: string; relays?: string[] };
+  delivery?: { fips?: boolean; http?: boolean; blossomUrls?: string[] };
+  administration?: {
+    allowed?: boolean;
+    networkAllowed?: boolean;
+    authRequired?: boolean;
+    authenticated?: boolean;
+    message?: string;
+    mode?: string;
+  };
+};
+
+let latestConfig: HostConfigPayload | undefined;
+let latestPubkey = "";
+let overviewRefreshPending = false;
+
+function setPill(id: string, state: string, label: string) {
+  const pill = document.getElementById(id);
+  if (!pill) return;
+  pill.dataset.state = state;
+  setText(pill.querySelector(".pill-state"), label);
+}
+
+function summarizeCapabilities(caps: Set<string>): {
+  headline: string;
+  detail: string;
+} {
+  if (!caps.size) {
+    return {
+      headline: "Ready to build",
+      detail: "Vector · Routing · Search · AI · Imagery",
+    };
+  }
+  const tags: string[] = [];
+  if (
+    [...caps].some((c) => c.startsWith("tile:") || c === "labels")
+  ) {
+    tags.push("Tiles");
+  }
+  if ([...caps].some((c) => c.startsWith("routing:"))) tags.push("Routing");
+  if (caps.has("search") || caps.has("reverse") || caps.has("addresses"))
+    tags.push("Search");
+  if (caps.has("peak-query") || caps.has("query")) tags.push("Peaks");
+  if (caps.has("ai-scene")) tags.push("AI Scene");
+  if ([...caps].some((c) => c.startsWith("raster:") || c === "imagery"))
+    tags.push("Imagery");
+  return {
+    headline: `${caps.size} active`,
+    detail: tags.length ? tags.join(" · ") : "Single .atlas v3 archives",
+  };
+}
+
+function setupOrientationGuide() {
+  const strip = document.getElementById("host-orientation");
+  const toggle = document.getElementById(
+    "overview-guide-toggle",
+  ) as HTMLButtonElement | null;
+  const dismiss = document.getElementById(
+    "overview-guide-dismiss",
+  ) as HTMLButtonElement | null;
+  if (!strip || !toggle) return;
+
+  const apply = (hidden: boolean) => {
+    strip.hidden = hidden;
+    toggle.setAttribute("aria-expanded", String(!hidden));
+    toggle.textContent = hidden ? "How Atlas Hosting Works" : "Hide guide";
+    try {
+      if (hidden) localStorage.setItem(ORIENTATION_KEY, "1");
+      else localStorage.removeItem(ORIENTATION_KEY);
+    } catch {
+      // Ignore storage access restrictions.
+    }
+  };
+
+  let initiallyHidden = false;
+  try {
+    initiallyHidden = localStorage.getItem(ORIENTATION_KEY) === "1";
+  } catch {
+    initiallyHidden = false;
+  }
+  apply(initiallyHidden);
+
+  toggle.onclick = () => apply(!strip.hidden);
+  if (dismiss) dismiss.onclick = () => apply(true);
+}
+
+function setupContributeBudgetChips() {
+  const input = document.getElementById(
+    "contribute-budget",
+  ) as HTMLInputElement | null;
+  const chips = [
+    ...document.querySelectorAll<HTMLButtonElement>(
+      "#contribute-section .budget-chip[data-budget-gb]",
+    ),
+  ];
+  if (!input || !chips.length) return;
+
+  const sync = () => {
+    const val = input.value.trim();
+    for (const chip of chips) {
+      chip.setAttribute("aria-pressed", String(chip.dataset.budgetGb === val));
+    }
+  };
+  for (const chip of chips) {
+    chip.onclick = () => {
+      input.value = chip.dataset.budgetGb ?? "90";
+      sync();
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+  }
+  input.addEventListener("input", sync);
+  sync();
+}
+
+function setupOverviewPubkeyCopy() {
+  const copyBtn = document.getElementById(
+    "overview-copy-pubkey",
+  ) as HTMLButtonElement | null;
+  if (!copyBtn) return;
+  copyBtn.onclick = async () => {
+    if (!latestPubkey) return;
+    try {
+      await navigator.clipboard.writeText(latestPubkey);
+      copyBtn.textContent = "Copied";
+      reportHostNotice("Publisher pubkey copied to clipboard.", "Identity");
+      setTimeout(() => {
+        copyBtn.textContent = "Copy pubkey";
+      }, 2000);
+    } catch {
+      reportHostError("Clipboard unavailable in this browser context.", "Identity");
+    }
+  };
+}
+
+async function refreshOverview(authenticated = false) {
+  if (overviewRefreshPending) return;
+  overviewRefreshPending = true;
+  try {
+    setText(
+      document.getElementById("overview-host-title"),
+      location.host || "Atlas Map Host",
+    );
+
+    const [healthRes, catalogRes, fipsRes, storageRes] =
+      await Promise.allSettled([
+        fetch("/health", { cache: "no-store" }),
+        fetch("/catalog", { cache: "no-store" }),
+        fetch("/fips-status.json", { cache: "no-store" }),
+        authenticated
+          ? fetch("/admin/preparations/work-storage", { cache: "no-store" })
+          : Promise.resolve(null),
+      ]);
+
+    const health =
+      healthRes.status === "fulfilled" && healthRes.value.ok
+        ? await healthRes.value.json().catch(() => null)
+        : null;
+    const catalog =
+      catalogRes.status === "fulfilled" && catalogRes.value.ok
+        ? await catalogRes.value.json().catch(() => null)
+        : null;
+    const fipsStatus =
+      fipsRes.status === "fulfilled" && fipsRes.value.ok
+        ? await fipsRes.value.json().catch(() => null)
+        : null;
+    const workStorage =
+      storageRes.status === "fulfilled" &&
+      storageRes.value &&
+      storageRes.value.ok
+        ? await storageRes.value.json().catch(() => null)
+        : null;
+
+    // Release badge & diagnostics
+    const release = health?.release ? String(health.release) : "";
+    const releaseEl = document.getElementById("overview-release");
+    if (releaseEl) {
+      releaseEl.hidden = !release;
+      if (release) setText(releaseEl, release.slice(0, 26));
+    }
+    setText(
+      document.getElementById("diag-release"),
+      release || "Local development build",
+    );
+    setText(
+      document.getElementById("diag-client"),
+      health?.embeddedClient
+        ? "Enabled · served from this host"
+        : "External or standalone client",
+    );
+    setText(
+      document.getElementById("diag-admin-mode"),
+      latestConfig?.administration?.mode ?? "Administration",
+    );
+
+    // Publisher identity
+    const pubkey =
+      fipsStatus?.discovery?.pubkey ?? latestConfig?.discovery?.pubkey ?? "";
+    latestPubkey = pubkey;
+    const copyBtn = document.getElementById("overview-copy-pubkey");
+    if (pubkey) {
+      setText(
+        document.getElementById("overview-host-identity"),
+        `Publisher ${pubkey.slice(0, 12)}…${pubkey.slice(-8)}`,
+      );
+      if (copyBtn) copyBtn.hidden = false;
+    } else {
+      setText(
+        document.getElementById("overview-host-identity"),
+        `${location.protocol}//${location.host}`,
+      );
+      if (copyBtn) copyBtn.hidden = true;
+    }
+
+    // Delivery status pills
+    const httpEnabled = Boolean(
+      fipsStatus?.settings?.httpEnabled ??
+        health?.httpDelivery ??
+        latestConfig?.delivery?.http,
+    );
+    setPill("overview-pill-https", httpEnabled ? "ready" : "off", httpEnabled ? "Enabled" : "Off");
+
+    const fipsEnabled = Boolean(
+      fipsStatus?.settings?.enabled ?? latestConfig?.delivery?.fips,
+    );
+    const fipsState = String(fipsStatus?.state ?? health?.fips ?? "stopped");
+    const peerCount = Array.isArray(fipsStatus?.connectedPeers)
+      ? fipsStatus.connectedPeers.length
+      : 0;
+    if (!fipsEnabled || fipsState === "stopped") {
+      setPill("overview-pill-fips", "off", "Off");
+    } else if (fipsState === "connected") {
+      setPill(
+        "overview-pill-fips",
+        "ready",
+        peerCount > 0 ? `${peerCount} ${peerCount === 1 ? "peer" : "peers"}` : "Connected",
+      );
+    } else if (fipsState === "connecting") {
+      setPill("overview-pill-fips", "warn", "Connecting");
+    } else {
+      setPill("overview-pill-fips", "error", "Attention");
+    }
+
+    const relays: string[] =
+      fipsStatus?.settings?.relayUrls ??
+      fipsStatus?.discovery?.relays ??
+      latestConfig?.discovery?.relays ??
+      [];
+    if (relays.length > 0) {
+      setPill(
+        "overview-pill-nostr",
+        "ready",
+        `${relays.length} ${relays.length === 1 ? "relay" : "relays"}`,
+      );
+    } else {
+      setPill("overview-pill-nostr", "off", "Local only");
+    }
+
+    const blossomUrls: string[] =
+      fipsStatus?.settings?.blossomUrls ??
+      latestConfig?.delivery?.blossomUrls ??
+      [];
+    if (blossomUrls.length > 0) {
+      setPill(
+        "overview-pill-blossom",
+        "ready",
+        `${blossomUrls.length} ${blossomUrls.length === 1 ? "mirror" : "mirrors"}`,
+      );
+    } else {
+      setPill("overview-pill-blossom", "optional", "Optional");
+    }
+
+    const activeTransports = [
+      httpEnabled ? "HTTPS" : null,
+      fipsEnabled && fipsState === "connected" ? "FIPS" : null,
+      relays.length ? `Nostr (${relays.length})` : null,
+      blossomUrls.length ? `Blossom (${blossomUrls.length})` : null,
+    ].filter(Boolean);
+    setText(
+      document.getElementById("diag-transports"),
+      activeTransports.length ? activeTransports.join(" · ") : "Local LAN only",
+    );
+
+    // Hosted maps & capabilities summary
+    const maps: Array<{
+      bytes?: number;
+      manifest?: { capabilities?: string[] };
+    }> = Array.isArray(catalog?.maps) ? catalog.maps : [];
+    const totalBytes = maps.reduce((sum, m) => sum + (m.bytes ?? 0), 0);
+    const caps = new Set<string>();
+    for (const m of maps) {
+      for (const c of m.manifest?.capabilities ?? []) caps.add(c);
+    }
+    if (maps.length > 0) {
+      setText(
+        document.getElementById("overview-maps-count"),
+        `${maps.length} ${maps.length === 1 ? "map" : "maps"}`,
+      );
+      setText(
+        document.getElementById("overview-maps-detail"),
+        `${storageSize(totalBytes)} served · .atlas v3`,
+      );
+    } else if (health?.baseMap) {
+      setText(document.getElementById("overview-maps-count"), "1 base map");
+      setText(
+        document.getElementById("overview-maps-detail"),
+        health.bytes ? `${storageSize(health.bytes)} hosted` : "Ready to publish",
+      );
+    } else {
+      setText(document.getElementById("overview-maps-count"), "0 maps");
+      setText(
+        document.getElementById("overview-maps-detail"),
+        "Prepare, upload, or mirror a map",
+      );
+    }
+    const capSummary = summarizeCapabilities(caps);
+    setText(
+      document.getElementById("overview-caps-summary"),
+      capSummary.headline,
+    );
+    setText(
+      document.getElementById("overview-caps-detail"),
+      capSummary.detail,
+    );
+
+    // Storage free summary (when authenticated)
+    if (workStorage?.primary) {
+      setText(
+        document.getElementById("overview-storage-free"),
+        `${storageSize(workStorage.primary.availableBytes)} free`,
+      );
+      const hasExtra =
+        workStorage.settings?.policy &&
+        workStorage.settings.policy !== "map-disk" &&
+        workStorage.location?.online;
+      setText(
+        document.getElementById("overview-storage-detail"),
+        hasExtra
+          ? `+ ${storageSize(workStorage.location.availableBytes)} build workspace`
+          : `of ${storageSize(workStorage.primary.totalBytes)} map disk`,
+      );
+    } else if (!authenticated) {
+      setText(document.getElementById("overview-storage-free"), "Sign in");
+      setText(
+        document.getElementById("overview-storage-detail"),
+        "Admin session shows disk metrics",
+      );
+    }
+  } finally {
+    overviewRefreshPending = false;
+  }
+}
 
 async function loadOperations() {
   try {
@@ -135,22 +492,30 @@ function renderOperations(catalog: any) {
 el("refresh").onclick = () => void loadOperations();
 
 function updateClientLink() {
-  const link = document.getElementById("open-client") as HTMLAnchorElement;
   const launch = clientLinks()[0];
-  link.hidden = !launch;
-  if (launch) {
-    link.href = launch.url;
-    link.textContent = `${launch.label} ↗`;
-  } else link.removeAttribute("href");
+  for (const id of ["open-client", "overview-open-client"]) {
+    const link = document.getElementById(id) as HTMLAnchorElement | null;
+    if (!link) continue;
+    link.hidden = !launch;
+    if (launch) {
+      link.href = launch.url;
+      link.textContent = `${launch.label} ↗`;
+    } else {
+      link.removeAttribute("href");
+    }
+  }
 }
-onClientDeliveryChange(updateClientLink);
+onClientDeliveryChange(() => {
+  updateClientLink();
+  void refreshOverview(consoleBooted);
+});
 updateClientLink();
 
 function setWorkbenchDisabled(disabled: boolean) {
   for (const input of document.querySelectorAll<
     HTMLInputElement | HTMLButtonElement | HTMLSelectElement
   >(
-    "#prepare input, #prepare select, #prepare button, #sources button, #sources select, #host-refresh",
+    "#prepare input, #prepare select, #prepare button, #sources button, #sources select, #contribute-section input, #contribute-section select, #contribute-section button, #host-refresh",
   )) {
     if (disabled) {
       if (!input.disabled) {
@@ -196,32 +561,36 @@ function wireDetailsLazy(
   });
 }
 
+async function mountDeliveryViews() {
+  const promise = startViews();
+  const viewsSection = document.querySelector("#library > .publisher-views");
+  const viewsSlot = document.getElementById("delivery-views-slot");
+  if (viewsSection && viewsSlot) viewsSlot.append(viewsSection);
+  await promise;
+}
+
 async function activateTab(tabId: string, hashId = "") {
   if (!consoleBooted) return;
   switch (tabId) {
     case "library":
-      await runOnce("views", () => startViews());
+      void runOnce("imports", () => startImports());
       break;
     case "prepare":
       void ensureBuilderPreview();
       void runOnce("world-overview", () => startWorldOverview());
-      wireDetailsLazy("sources", "sources", () => startSources(), hashId);
-      break;
-    case "imports":
-      void runOnce("imports", () => startImports());
       wireDetailsLazy("imagery", "imagery", () => startImagery(), hashId);
+      wireDetailsLazy("sources", "sources", () => startSources(), hashId);
       break;
     case "federation":
       void runOnce("federation", () => startFederation());
-      void runOnce("discovery", () => startDiscovery());
       break;
     case "fips":
       void runOnce("fips", () => startFips());
-      break;
-    case "storage":
-      void runOnce("work-storage", () => startWorkStorage());
+      void runOnce("discovery", () => startDiscovery());
+      void runOnce("views", () => mountDeliveryViews());
       break;
     case "operations":
+      void runOnce("work-storage", () => startWorkStorage());
       await runOnce("operations", async () => {
         onAdminEvent("policy", () => void loadOperations());
         await loadOperations();
@@ -240,8 +609,16 @@ async function bootConsole() {
     onHostTabChange((tabId, hashId) => {
       void activateTab(tabId, hashId);
     });
+    document.addEventListener(
+      "atlas-jobs-changed",
+      () => void refreshOverview(true),
+    );
+    onAdminEvent("preparations", () => void refreshOverview(true));
+    onAdminEvent("discovery", () => void refreshOverview(true));
+    onAdminEvent("policy", () => void refreshOverview(true));
   }
   await activateTab(activeHostTab(), location.hash.slice(1));
+  void refreshOverview(true);
 }
 
 function setupAuthUi(modeLabel: string) {
@@ -288,7 +665,9 @@ function setupAuthUi(modeLabel: string) {
         });
         const data = await response.json().catch(() => ({}));
         if (!response.ok) {
-          throw new Error(data.error ?? `Sign-in failed (HTTP ${response.status})`);
+          throw new Error(
+            data.error ?? `Sign-in failed (HTTP ${response.status})`,
+          );
         }
         tokenInput.value = "";
         showSignedIn(true);
@@ -330,21 +709,28 @@ function setupAuthUi(modeLabel: string) {
 }
 
 async function start() {
+  setupOrientationGuide();
+  setupContributeBudgetChips();
+  setupOverviewPubkeyCopy();
   try {
     const response = await fetch("/host-config.json");
     if (!response.ok)
       throw new Error(`Host configuration: HTTP ${response.status}`);
-    const config = await response.json();
+    const config = (await response.json()) as HostConfigPayload;
+    latestConfig = config;
     const admin = config.administration ?? {};
     const modeLabel = admin.mode ?? "Administration";
     const authUi = setupAuthUi(modeLabel);
     const networkAllowed = admin.networkAllowed ?? admin.allowed;
     if (!networkAllowed) {
-      el("access").textContent = admin.message ?? "Administration is not allowed from this network.";
+      el("access").textContent =
+        admin.message ?? "Administration is not allowed from this network.";
+      void refreshOverview(false);
       throw new Error(admin.message ?? "Administration unavailable.");
     }
     if (admin.authRequired && !admin.authenticated) {
       authUi.showSignIn();
+      void refreshOverview(false);
       return;
     }
     authUi.showSignedIn(Boolean(admin.authRequired));
