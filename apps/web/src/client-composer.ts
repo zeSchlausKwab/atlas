@@ -4,9 +4,13 @@ import {
   resolveViewSources,
 } from "./composition-selection";
 import {
-  mapSource,
+  openMapSource,
   deliveryLabel,
-  FIPS_DEFAULT,
+  WEB_DEFAULT,
+  getLocalBlossomUrls,
+  setLocalBlossomUrls,
+  setPrivateAuthToken,
+  getPrivateAuthHeaders,
   type DeliveryChoice,
 } from "./transport";
 import type { DiscoveryConnection } from "./connection";
@@ -26,9 +30,13 @@ import { openMembers } from "../../../packages/format/src/composition";
 import type { ByteSource } from "../../../packages/format/src/reader";
 import type { RasterLayerViews } from "../../../packages/renderer/src/raster";
 import { HashtreeSource } from "../../../packages/hashtree/src/source";
+import { BlossomRangeSource } from "../../../packages/hashtree/src/blossom";
 import {
   watchMaps,
+  watchMapsFiltered,
   parseAnnouncement,
+  relayUrl,
+  type DiscoveryWatchHandle,
 } from "../../../packages/hashtree/src/discovery";
 import { sourceLink } from "./connection";
 import {
@@ -38,7 +46,11 @@ import {
 import { AtlasReader } from "../../../packages/format/src/reader";
 import { type BlockStore } from "../../../packages/format/src/store";
 import { MAP_LAYERS, type MapLayer } from "../../../packages/format/src/index";
-import { httpUrl, type MapOffer } from "../../../packages/format/src/catalog";
+import {
+  httpUrl,
+  parseCatalog,
+  type MapOffer,
+} from "../../../packages/format/src/catalog";
 import type { ReadEvent } from "../../../packages/format/src/reader";
 const el = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(`composition-${id}`) as T;
@@ -65,6 +77,9 @@ const colors = [
 export const STARTUP_RELAY_TIMEOUT_MS = 4_000;
 export const STARTUP_RELAY_GRACE_MS = 350;
 const SAVE_DEBOUNCE_MS = 250;
+const COMMUNITY_BOUNDS_DEBOUNCE_MS = 600;
+const COMMUNITY_MAX_EVENTS = 100;
+type SourceTrust = "trusted" | "community" | "private";
 
 /** Run relay startup tasks in parallel with a short grace window after the first
  * relay reaches EOSE so slow or unreachable relays never block startup for 15 s. */
@@ -135,6 +150,7 @@ interface CardRefs {
 
 interface Entry {
   offer: MapOffer;
+  trust?: SourceTrust;
   enabled: boolean;
   layers: MapLayer[];
   labels: boolean;
@@ -203,7 +219,18 @@ export async function createComposer(
   const pinnedWarnings: string[] = [];
   const requestedMaps = requestedMapIds(new URLSearchParams(location.search));
   let missingPinnedView = false;
-  const delivery = options.delivery ?? FIPS_DEFAULT;
+  const delivery = options.delivery ?? WEB_DEFAULT;
+  const knownRelays = new Set<string>();
+  const knownTrustedAuthors = new Set<string>();
+  if (options.discovery) {
+    knownTrustedAuthors.add(options.discovery.publisher);
+    for (const relay of options.discovery.relays) knownRelays.add(relay);
+  }
+  let communityEnabled = false;
+  let communityAbort: AbortController | undefined;
+  const communityHandles: DiscoveryWatchHandle[] = [];
+  let communityBoundsTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastCommunityBounds: [number, number, number, number] | undefined;
   const announcements = new Map<
     string,
     { offer: MapOffer; event: NostrEvent }
@@ -264,10 +291,27 @@ export async function createComposer(
   let pendingCamera = false;
   const watches: Array<{ relay: string; author: string; close: () => void }> =
     [];
+  const stopCommunityWatches = () => {
+    clearTimeout(communityBoundsTimer);
+    communityBoundsTimer = undefined;
+    lastCommunityBounds = undefined;
+    communityAbort?.abort();
+    communityAbort = undefined;
+    while (communityHandles.length) {
+      const handle = communityHandles.pop();
+      try {
+        handle?.close();
+      } catch {
+        /* Ignore socket close race during teardown. */
+      }
+    }
+  };
   const stop = () => {
     clearTimeout(saveTimer);
     saveTimer = undefined;
     pendingCamera = false;
+    communityEnabled = false;
+    stopCommunityWatches();
     document.removeEventListener("atlas-view-change", onPresentationChange);
     for (const w of watches) w.close();
     for (const e of entries)
@@ -455,6 +499,11 @@ export async function createComposer(
     if (!entry.status) return;
     entry.card!.dataset.enabled = String(entry.enabled);
     entry.card!.dataset.error = String(!!entry.error);
+    const src = entry.reader?.source;
+    const activeSrc =
+      src instanceof HashtreeSource || src instanceof BlossomRangeSource
+        ? src
+        : undefined;
     entry.status.textContent =
       entry.error ??
       (!entry.enabled
@@ -462,7 +511,7 @@ export async function createComposer(
         : entry.opening
           ? `Opening snapshot · ${entry.offer.hashtree ? deliveryLabel(entry.offer.hashtree, delivery) : "Local file"}…`
           : entry.reader
-            ? `Ready · ${entry.offer.hashtree ? deliveryLabel(entry.offer.hashtree, delivery) : "Local file"} · ${size(entry.reader.bytesRead)} logical bytes · ${entry.reader.cacheHits} cache hits${entry.reader.source instanceof HashtreeSource ? ` · ${size(entry.reader.source.networkBytes)} transferred / ${entry.reader.source.requests} blob requests` : ""}`
+            ? `Ready · ${entry.offer.hashtree ? deliveryLabel(entry.offer.hashtree, delivery, activeSrc) : "Local file"} · ${size(entry.reader.bytesRead)} logical bytes · ${entry.reader.cacheHits} cache hits${activeSrc ? ` · ${size(activeSrc.networkBytes)} transferred / ${activeSrc.requests} ${src instanceof BlossomRangeSource ? "range" : "blob"} requests` : ""}`
             : "Waiting…");
   }
   function sync() {
@@ -513,28 +562,36 @@ export async function createComposer(
     if (paused) return;
     if (entry.reader || entry.opening) return entry.opening;
     entry.error = undefined;
-    const reader = new AtlasReader(
-      entry.local ??
-        mapSource(entry.offer, delivery, { store, offline: options.offline }),
-      options.telemetry,
-      {
-        purposes: entry.offer.manifest.composition
-          ? undefined
-          : ["map", "labels"],
-        store,
-        sourceId: entry.offer.url,
-        cacheBudgets: {
-          map: 8 * 1048576,
-          labels: 2 * 1048576,
-          routing: 8 * 1048576,
-        },
-        directoryBudget: 2 * 1048576,
-      },
-    );
-    entry.reader = reader;
     let opening!: Promise<void>;
     opening = (async () => {
+      let reader: AtlasReader | undefined;
       try {
+        const source =
+          entry.local ??
+          (await openMapSource(entry.offer, delivery, {
+            store,
+            offline: options.offline,
+            signal: options.signal,
+            probeTimeoutMs: 1500,
+          }));
+        if (paused || !entry.enabled || entry.opening !== opening) {
+          if (source instanceof HashtreeSource) source.clear();
+          return;
+        }
+        reader = new AtlasReader(source, options.telemetry, {
+          purposes: entry.offer.manifest.composition
+            ? undefined
+            : ["map", "labels"],
+          store,
+          sourceId: entry.offer.url,
+          cacheBudgets: {
+            map: 8 * 1048576,
+            labels: 2 * 1048576,
+            routing: 8 * 1048576,
+          },
+          directoryBudget: 2 * 1048576,
+        });
+        entry.reader = reader;
         await reader.open();
         reader.offline = options.offline();
         if (reader.index.manifest.snapshot !== entry.offer.manifest.snapshot)
@@ -570,9 +627,9 @@ export async function createComposer(
       } catch (e) {
         entry.members?.forEach((m) => m.reader.dispose());
         entry.members = undefined;
-        reader.dispose();
-        if (entry.reader === reader) {
-          entry.reader = undefined;
+        reader?.dispose();
+        if (entry.opening === opening) {
+          if (!reader || entry.reader === reader) entry.reader = undefined;
           entry.error = String(e);
         }
       } finally {
@@ -613,6 +670,7 @@ export async function createComposer(
   function cardSignature(entry: Entry, m: ReturnType<typeof displayManifest>) {
     return [
       m.name,
+      entry.trust ?? "trusted",
       entry.offer.url,
       entry.offer.bytes,
       m.snapshot,
@@ -626,6 +684,7 @@ export async function createComposer(
   function createCard(entry: Entry, m: ReturnType<typeof displayManifest>, sig: string) {
     const wasDetailsOpen =
       entry.card?.querySelector<HTMLDetailsElement>("details")?.open ?? false;
+    const trust: SourceTrust = entry.trust ?? "trusted";
     const card = text("article", "", "composition-card"),
       heading = text("div", "", "composition-card-heading"),
       label = document.createElement("label"),
@@ -634,6 +693,7 @@ export async function createComposer(
       up = text("button", "↑") as HTMLButtonElement,
       down = text("button", "↓") as HTMLButtonElement;
     card.style.setProperty("--source-color", entry.color);
+    card.dataset.trust = trust;
     card.setAttribute("aria-label", m.name);
     check.type = "checkbox";
     check.checked = entry.enabled;
@@ -642,6 +702,30 @@ export async function createComposer(
       if (!(await enable(entry, check.checked))) check.checked = entry.enabled;
     };
     label.append(check, text("span", m.name));
+    const trustBadge = text(
+      "span",
+      trust === "private"
+        ? "Private"
+        : trust === "community"
+          ? "Community"
+          : "Trusted",
+      `composer-hook-badge ${
+        trust === "private"
+          ? "badge-violet"
+          : trust === "community"
+            ? "badge-coral"
+            : "badge-cyan"
+      }`,
+    );
+    trustBadge.dataset.trust = trust;
+    if (trust === "community") {
+      trustBadge.title =
+        "Community-announced map from nearby Nostr relays — click to enable";
+    } else if (trust === "private") {
+      trustBadge.title = "Authorized private map (in-memory session access)";
+    } else {
+      trustBadge.title = "Configured or trusted publisher source";
+    }
     up.type = "button";
     up.setAttribute("aria-label", `Raise priority of ${m.name}`);
     up.onclick = () => {
@@ -667,7 +751,7 @@ export async function createComposer(
       (down.disabled ? up : down).focus();
     };
     controls.append(up, down);
-    heading.append(label, controls);
+    heading.append(label, trustBadge, controls);
     entry.status = text("p", "", "source-status");
     card.append(
       heading,
@@ -938,14 +1022,18 @@ export async function createComposer(
       activeEl.focus();
     }
   }
-  function addOffer(offer: MapOffer, initial = false) {
-    if (!offer.hashtree) return;
+  function addOffer(
+    offer: MapOffer,
+    initial = false,
+    trust: SourceTrust = "trusted",
+  ): Entry | undefined {
+    if (!offer.hashtree) return undefined;
     const pinned = recipe?.sources.find((s) => matchesSource(s, offer));
     if (pinned?.root && pinned.root !== offer.hashtree.root) {
       const warning = `Pinned revision of ${offer.manifest.name} is unavailable. Start a new composition to use its replacement.`;
       pinnedWarnings.push(warning);
       message(warning);
-      return;
+      return undefined;
     }
     const mirror =
       offer.hashtree &&
@@ -955,6 +1043,11 @@ export async function createComposer(
           e.offer.manifest.snapshot === offer.manifest.snapshot,
       );
     if (mirror) {
+      if (trust === "private") mirror.trust = "private";
+      else if (trust === "trusted" && mirror.trust === "community")
+        mirror.trust = "trusted";
+      // Never merge untrusted community endpoints into an authorized private map.
+      if (mirror.trust === "private" && trust === "community") return mirror;
       mirror.offer.hashtree!.providers = [
         ...new Set([
           ...mirror.offer.hashtree!.providers,
@@ -969,14 +1062,32 @@ export async function createComposer(
           ].map((p) => [`${p.peerId}:${p.servicePort ?? 39018}`, p]),
         ).values(),
       ].slice(0, 8);
+      if (offer.hashtree!.blossom?.length) {
+        mirror.offer.hashtree!.blossom = [
+          ...new Set([
+            ...(mirror.offer.hashtree!.blossom ?? []),
+            ...offer.hashtree!.blossom,
+          ]),
+        ].slice(0, 8);
+      }
+      if (!mirror.offer.hashtree!.fileHash && offer.hashtree!.fileHash) {
+        mirror.offer.hashtree!.fileHash = offer.hashtree!.fileHash;
+      }
+      if (!mirror.offer.api && offer.api) mirror.offer.api = offer.api;
       if (mirror.reader?.source instanceof HashtreeSource) {
         mirror.reader.source.addProviders(offer.hashtree!.providers);
+        if (offer.hashtree!.blossom?.length) {
+          mirror.reader.source.addBlossomProviders(offer.hashtree!.blossom);
+        }
         mirror.reader.source.tree.fips = mirror.offer.hashtree!.fips;
       }
-      return;
+      return mirror;
     }
     const existing = entries.find((e) => e.offer.url === offer.url);
     if (existing) {
+      if (trust === "private") existing.trust = "private";
+      else if (trust === "trusted" && existing.trust === "community")
+        existing.trust = "trusted";
       if (
         existing.offer.manifest.snapshot === offer.manifest.snapshot &&
         offer.hashtree
@@ -986,21 +1097,25 @@ export async function createComposer(
         message(
           "A new map revision is available. Reload to select it; this session stays pinned.",
         );
-      return;
+      return existing;
     }
     const saved = recipe?.sources.find((s) => matchesSource(s, offer));
     const requested = requestedMaps;
+    // Untrusted community offers are never auto-enabled without an explicit user click.
     const enabled =
-      saved?.enabled ??
-      (!recipe &&
-        initial &&
-        (requested
-          ? requested.includes(offer.id) ||
-            requested.includes(offer.hashtree.root)
-          : offer.id !== "demo") &&
-        entries.filter((e) => e.enabled).length < 8);
-    entries.push({
+      trust === "community"
+        ? Boolean(saved?.enabled)
+        : (saved?.enabled ??
+          (!recipe &&
+            initial &&
+            (requested
+              ? requested.includes(offer.id) ||
+                requested.includes(offer.hashtree.root)
+              : offer.id !== "demo") &&
+            entries.filter((e) => e.enabled).length < 8));
+    const entry: Entry = {
       offer,
+      trust,
       enabled: enabled && entries.filter((e) => e.enabled).length < 8,
       layers: saved?.layers?.filter((l) =>
         offer.manifest.tileLayers?.includes(l),
@@ -1031,7 +1146,9 @@ export async function createComposer(
       ),
       root: offer.hashtree.root,
       color: colors[entries.length % colors.length]!,
-    });
+    };
+    entries.push(entry);
+    return entry;
   }
   async function listen(
     relay: string,
@@ -1090,11 +1207,15 @@ export async function createComposer(
                 ]),
             ).values(),
           ].slice(0, 8);
-          if (refreshed.reader?.source instanceof HashtreeSource)
+          if (refreshed.reader?.source instanceof HashtreeSource) {
             Object.assign(refreshed.reader.source.tree, {
               providers: refreshed.offer.hashtree!.providers,
               fips: refreshed.offer.hashtree!.fips,
+              ...(refreshed.offer.hashtree!.blossom?.length
+                ? { blossom: refreshed.offer.hashtree!.blossom }
+                : {}),
             });
+          }
         }
         buildCards();
         if (!starting)
@@ -1183,6 +1304,8 @@ export async function createComposer(
       },
     );
     watches.push({ relay, author, close });
+    knownRelays.add(relay);
+    knownTrustedAuthors.add(author);
     // EOSE establishes an initial catalog, not global absence. The subscription stays live.
     let deadline: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -1210,7 +1333,9 @@ export async function createComposer(
     collectRelays?: Array<{ relay: string; author: string }>,
   ) {
     url = new URL("/discovery", httpUrl(url, location.href)).href;
+    const authHeaders = getPrivateAuthHeaders(url);
     const response = await fetch(url, {
+      ...(authHeaders ? { headers: authHeaders, redirect: "error" as const } : {}),
       cache: "no-store",
       signal: options.signal,
     });
@@ -1224,14 +1349,32 @@ export async function createComposer(
       throw new Error("Invalid discovery identity");
     options.signal.throwIfAborted();
     catalogs.add(url);
+    knownTrustedAuthors.add(info.pubkey);
+    if (typeof info.relay === "string" && info.relay.trim()) {
+      try {
+        knownRelays.add(relayUrl(info.relay));
+      } catch {
+        /* Ignore invalid relay hint from discovery bootstrap. */
+      }
+    }
+    if (Array.isArray(info.relays)) {
+      for (const candidate of info.relays) {
+        if (typeof candidate !== "string") continue;
+        try {
+          knownRelays.add(relayUrl(candidate));
+        } catch {
+          /* Ignore invalid relay hint. */
+        }
+      }
+    }
     for (const event of info.publications) {
       const parsed = parseAnnouncement(event);
       if (parsed.event.pubkey !== info.pubkey)
         throw new Error("Publisher identity mismatch");
       announcements.set(`${parsed.event.pubkey}:${parsed.offer.id}`, parsed);
-      addOffer(parsed.offer, initial);
+      addOffer(parsed.offer, initial, "trusted");
     }
-    el<HTMLInputElement>("relay").value = info.relay;
+    el<HTMLInputElement>("relay").value = info.relay ?? "";
     el<HTMLInputElement>("publisher").value = info.pubkey;
     // The HTTP response already contains signed offers. Direct inspection must
     // not wait for a WebSocket relay; peer discovery remains a FIPS concern.
@@ -1663,10 +1806,558 @@ export async function createComposer(
     sync();
     save();
   };
+
+  // Wave 2 Hook 1: Local Blossom mirror persistence & live source update
+  const blossomInput = document.getElementById(
+    "composer-blossom-url",
+  ) as HTMLInputElement | null;
+  const blossomSave = document.getElementById(
+    "composer-blossom-save",
+  ) as HTMLButtonElement | null;
+  const blossomStatus = document.getElementById("composer-blossom-status");
+  if (blossomInput && blossomSave && blossomStatus) {
+    const initialBlossom = getLocalBlossomUrls();
+    blossomInput.value = initialBlossom.join(", ");
+    if (initialBlossom.length) {
+      blossomStatus.textContent = `Active · ${initialBlossom.length} local Blossom mirror${initialBlossom.length === 1 ? "" : "s"} (${initialBlossom.join(", ")}) tried before remote peers.`;
+    }
+    const saveBlossom = () => {
+      try {
+        const raw = blossomInput.value.trim();
+        const parts = raw ? raw.split(/[\s,]+/).filter(Boolean) : [];
+        const saved = setLocalBlossomUrls(parts);
+        blossomInput.value = saved.join(", ");
+        let updatedActive = 0;
+        if (saved.length) {
+          for (const entry of entries) {
+            if (entry.reader?.source instanceof HashtreeSource) {
+              entry.reader.source.addBlossomProviders(saved);
+              updatedActive++;
+            }
+          }
+          blossomStatus.textContent = `Saved ${saved.length} local Blossom mirror${saved.length === 1 ? "" : "s"} (${saved.join(", ")})${updatedActive ? ` · updated ${updatedActive} active map${updatedActive === 1 ? "" : "s"}` : ""}. Tried before remote peers.`;
+        } else {
+          blossomStatus.textContent =
+            "Cleared local Blossom mirrors · using advertised Blossom/HTTPS/FIPS peers.";
+        }
+        entries.forEach(status);
+      } catch (err) {
+        blossomStatus.textContent =
+          err instanceof Error ? err.message : String(err);
+      }
+    };
+    blossomSave.onclick = saveBlossom;
+    blossomInput.onkeydown = (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        saveBlossom();
+      }
+    };
+  }
+
+  // Wave 2 Hook 2: Opt-in nearby community map discovery (#g / z5 spatial filter)
+  function currentMapBounds(): [number, number, number, number] {
+    try {
+      const b = map.viewBounds();
+      if (
+        Array.isArray(b) &&
+        b.length === 4 &&
+        b.every(Number.isFinite) &&
+        b[1] <= b[3]
+      ) {
+        return [
+          Math.max(-180, Math.min(180, b[0])),
+          Math.max(-85, Math.min(85, b[1])),
+          Math.max(-180, Math.min(180, b[2])),
+          Math.max(-85, Math.min(85, b[3])),
+        ];
+      }
+    } catch {
+      /* Canvas not laid out yet; fall back to global bounds. */
+    }
+    return [-180, -85, 180, 85];
+  }
+  function boundsChangedEnough(
+    a: [number, number, number, number] | undefined,
+    b: [number, number, number, number],
+  ): boolean {
+    if (!a) return true;
+    return (
+      Math.abs(a[0] - b[0]) > 1e-4 ||
+      Math.abs(a[1] - b[1]) > 1e-4 ||
+      Math.abs(a[2] - b[2]) > 1e-4 ||
+      Math.abs(a[3] - b[3]) > 1e-4
+    );
+  }
+  const discoverToggle = document.getElementById(
+    "composer-discover-nearby",
+  ) as HTMLInputElement | null;
+  const discoverStatus = document.getElementById("composer-discover-status");
+  const refreshDiscoverStatus = (note?: string) => {
+    if (!discoverStatus) return;
+    if (!communityEnabled) {
+      discoverStatus.textContent =
+        note ?? "Off · showing trusted & configured sources only.";
+      return;
+    }
+    if (note) {
+      discoverStatus.textContent = note;
+      return;
+    }
+    const communityCount = entries.filter(
+      (e) => e.trust === "community",
+    ).length;
+    const relayCount = communityHandles.length;
+    discoverStatus.textContent =
+      communityCount > 0
+        ? `Active · ${communityCount} community map${communityCount === 1 ? "" : "s"} in view across ${relayCount} relay${relayCount === 1 ? "" : "s"} (click a card to enable).`
+        : `Active · listening on ${relayCount} relay${relayCount === 1 ? "" : "s"} for nearby maps; pan or zoom to refresh.`;
+  };
+  const configuredRelaysForCommunity = (): string[] => {
+    const set = new Set<string>();
+    const tryAdd = (raw?: string | null) => {
+      if (!raw?.trim()) return;
+      try {
+        set.add(relayUrl(raw));
+      } catch {
+        /* Ignore invalid relay hint. */
+      }
+    };
+    for (const relay of knownRelays) tryAdd(relay);
+    for (const w of watches) tryAdd(w.relay);
+    tryAdd(el<HTMLInputElement>("relay")?.value);
+    return [...set].slice(0, 8);
+  };
+  const trustedAuthorsForCommunity = (): string[] => {
+    const set = new Set<string>(knownTrustedAuthors);
+    const pubInput = el<HTMLInputElement>("publisher")?.value.trim();
+    if (pubInput && /^[a-f0-9]{64}$/.test(pubInput)) set.add(pubInput);
+    return [...set].slice(0, 16);
+  };
+  async function startCommunityDiscovery() {
+    stopCommunityWatches();
+    const relays = configuredRelaysForCommunity();
+    if (!relays.length) {
+      communityEnabled = false;
+      if (discoverToggle) discoverToggle.checked = false;
+      refreshDiscoverStatus(
+        "No Nostr relay configured yet. Connect to a server or enter a relay URL above.",
+      );
+      return;
+    }
+    communityEnabled = true;
+    const abort = new AbortController();
+    communityAbort = abort;
+    const combinedSignal = AbortSignal.any([options.signal, abort.signal]);
+    const bounds = currentMapBounds();
+    lastCommunityBounds = bounds;
+    const authors = trustedAuthorsForCommunity();
+    refreshDiscoverStatus(
+      `Subscribing to ${relays.length} relay${relays.length === 1 ? "" : "s"} for nearby community maps…`,
+    );
+    const results = await Promise.allSettled(
+      relays.map((relay) =>
+        watchMapsFiltered(
+          relay,
+          {
+            mode: "community",
+            ...(authors.length ? { authors } : {}),
+            bounds,
+            includeGlobal: true,
+            maxEvents: COMMUNITY_MAX_EVENTS,
+          },
+          (offer, event, meta) => {
+            if (paused || !communityEnabled || combinedSignal.aborted) return;
+            const identity = `${event.pubkey}:${offer.id}`;
+            if ((withdrawnAt.get(identity) ?? -1) >= event.created_at) return;
+            const previous = announcements.get(identity)?.event;
+            if (
+              previous &&
+              (previous.created_at > event.created_at ||
+                (previous.created_at === event.created_at &&
+                  previous.id <= event.id))
+            )
+              return;
+            announcements.set(identity, { offer, event });
+            addOffer(offer, false, meta.trust);
+            buildCards();
+            refreshDiscoverStatus();
+          },
+          combinedSignal,
+          (report) => {
+            if (!communityEnabled || combinedSignal.aborted) return;
+            if (report.includes("cap") || report.includes("disconnected")) {
+              refreshDiscoverStatus(report);
+            }
+          },
+          undefined,
+          {
+            ready: () => {
+              if (!communityEnabled || combinedSignal.aborted) return;
+              refreshDiscoverStatus();
+            },
+            withdrawn: (id, pubkey, deletion) => {
+              if (paused || combinedSignal.aborted) return;
+              const identity = `${pubkey}:${id}`;
+              const old = announcements.get(identity);
+              if ((old?.event.created_at ?? -1) > deletion.created_at) return;
+              withdrawnAt.set(
+                identity,
+                Math.max(withdrawnAt.get(identity) ?? -1, deletion.created_at),
+              );
+              announcements.delete(identity);
+              if (!old) return;
+              const remaining = [...announcements.values()].filter(
+                (a) => a.offer.hashtree?.root === old.offer.hashtree?.root,
+              );
+              const entry = entries.find(
+                (e) => e.offer.hashtree?.root === old.offer.hashtree?.root,
+              );
+              if (!entry || remaining.length) return;
+              if (entry.trust === "community" && !entry.enabled) {
+                const idx = entries.indexOf(entry);
+                if (idx >= 0) entries.splice(idx, 1);
+                buildCards();
+                refreshDiscoverStatus();
+              }
+            },
+          },
+        ),
+      ),
+    );
+    if (abort.signal.aborted || !communityEnabled || paused) {
+      for (const r of results) {
+        if (r.status === "fulfilled") r.value.close();
+      }
+      return;
+    }
+    const errors: string[] = [];
+    for (const r of results) {
+      if (r.status === "fulfilled") communityHandles.push(r.value);
+      else errors.push(String(r.reason));
+    }
+    if (!communityHandles.length) {
+      communityEnabled = false;
+      if (discoverToggle) discoverToggle.checked = false;
+      refreshDiscoverStatus(
+        `Could not reach community relays: ${errors[0] ?? "connection failed"}.`,
+      );
+      return;
+    }
+    refreshDiscoverStatus();
+  }
+  function onViewportChange() {
+    if (!communityEnabled || !communityHandles.length || paused) return;
+    const bounds = currentMapBounds();
+    if (!boundsChangedEnough(lastCommunityBounds, bounds)) return;
+    clearTimeout(communityBoundsTimer);
+    communityBoundsTimer = setTimeout(() => {
+      communityBoundsTimer = undefined;
+      if (!communityEnabled || !communityHandles.length || paused) return;
+      const nextBounds = currentMapBounds();
+      if (!boundsChangedEnough(lastCommunityBounds, nextBounds)) return;
+      lastCommunityBounds = nextBounds;
+      for (const handle of communityHandles) {
+        try {
+          handle.updateBounds(nextBounds);
+        } catch {
+          /* Ignore disconnected relay handle. */
+        }
+      }
+      refreshDiscoverStatus();
+    }, COMMUNITY_BOUNDS_DEBOUNCE_MS);
+  }
+  if (discoverToggle) {
+    discoverToggle.checked = false;
+    discoverToggle.onchange = () => {
+      if (discoverToggle.checked) {
+        void startCommunityDiscovery();
+      } else {
+        communityEnabled = false;
+        stopCommunityWatches();
+        for (let i = entries.length - 1; i >= 0; i--) {
+          if (entries[i]!.trust === "community" && !entries[i]!.enabled) {
+            entries.splice(i, 1);
+          }
+        }
+        buildCards();
+        refreshDiscoverStatus();
+      }
+    };
+  }
+
+  // Wave 2 Hook 3: Private map invite descriptor JSON or atlas_tok_... Bearer token
+  const privateInput = document.getElementById(
+    "composer-private-invite",
+  ) as HTMLInputElement | null;
+  const privateAdd = document.getElementById(
+    "composer-private-add",
+  ) as HTMLButtonElement | null;
+  const privateStatus = document.getElementById("composer-private-status");
+  if (privateInput && privateAdd && privateStatus) {
+    const resolveServerCatalogUrl = (): string | undefined => {
+      if (options.catalog) {
+        return new URL("/catalog", httpUrl(options.catalog, location.href)).href;
+      }
+      const serverInput = document.getElementById(
+        "server-address",
+      ) as HTMLInputElement | null;
+      if (serverInput?.value.trim()) {
+        try {
+          return new URL(
+            "/catalog",
+            httpUrl(serverInput.value.trim(), location.href),
+          ).href;
+        } catch {
+          /* Fall through to other catalog hints. */
+        }
+      }
+      for (const cat of catalogs) {
+        try {
+          return new URL("/catalog", httpUrl(cat, location.href)).href;
+        } catch {
+          /* Continue searching. */
+        }
+      }
+      if (location.protocol === "http:" || location.protocol === "https:") {
+        return new URL("/catalog", location.origin).href;
+      }
+      return undefined;
+    };
+
+    const inferInviteBaseUrl = (rawOffer: Record<string, unknown>): string => {
+      const hashtree = rawOffer.hashtree as
+        | { providers?: unknown[] }
+        | undefined;
+      const candidates: unknown[] = [
+        rawOffer.url,
+        rawOffer.api,
+        ...(Array.isArray(hashtree?.providers) ? hashtree.providers : []),
+        options.catalog,
+      ];
+      for (const candidate of candidates) {
+        if (
+          typeof candidate === "string" &&
+          /^https?:\/\//i.test(candidate.trim())
+        ) {
+          try {
+            return new URL(candidate.trim()).origin;
+          } catch {
+            /* Try next candidate. */
+          }
+        }
+      }
+      return location.origin;
+    };
+
+    const addPrivateAccess = async () => {
+      const raw = privateInput.value.trim();
+      if (!raw) {
+        privateStatus.textContent =
+          "Paste a Private Map Invite JSON or an atlas_tok_… access token.";
+        return;
+      }
+      privateAdd.disabled = true;
+      try {
+        if (raw.startsWith("{")) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            throw new Error("Invalid JSON in Private Map Invite descriptor.");
+          }
+          const invite = parsed as {
+            version?: unknown;
+            kind?: unknown;
+            offer?: unknown;
+            token?: unknown;
+          };
+          if (
+            !invite ||
+            typeof invite !== "object" ||
+            invite.version !== 1 ||
+            invite.kind !== "atlas-private-invite" ||
+            !invite.offer ||
+            typeof invite.offer !== "object"
+          ) {
+            throw new Error(
+              'Invalid invite descriptor: expected { version: 1, kind: "atlas-private-invite", offer, token? }.',
+            );
+          }
+          if (
+            invite.token !== undefined &&
+            (typeof invite.token !== "string" || !invite.token.trim())
+          ) {
+            throw new Error(
+              "Invite descriptor token must be a non-empty string.",
+            );
+          }
+          const baseUrl = inferInviteBaseUrl(
+            invite.offer as Record<string, unknown>,
+          );
+          const [offer] = parseCatalog({ maps: [invite.offer] }, baseUrl);
+          if (!offer || !offer.hashtree) {
+            throw new Error(
+              "Private map invite must include a verified Hashtree descriptor.",
+            );
+          }
+          const token =
+            typeof invite.token === "string" ? invite.token.trim() : undefined;
+          if (token) {
+            const originScopes = new Map<string, Set<string>>();
+            const registerUrl = (candidate?: string) => {
+              if (!candidate || !/^https?:\/\//i.test(candidate)) return;
+              try {
+                const u = new URL(candidate);
+                let prefixes = originScopes.get(u.origin);
+                if (!prefixes) {
+                  prefixes = new Set();
+                  originScopes.set(u.origin, prefixes);
+                }
+                const prefix = u.pathname.replace(/\.atlas$/, "");
+                if (prefix && prefix !== "/") prefixes.add(prefix);
+              } catch {
+                /* Ignore non-HTTP URLs (e.g. htree://). */
+              }
+            };
+            registerUrl(offer.url);
+            registerUrl(offer.api);
+            for (const provider of offer.hashtree.providers) {
+              registerUrl(provider);
+            }
+            if (!originScopes.size && /^https?:\/\//i.test(baseUrl)) {
+              originScopes.set(new URL(baseUrl).origin, new Set());
+            }
+            for (const [origin, prefixes] of originScopes) {
+              setPrivateAuthToken(origin, token, [...prefixes]);
+            }
+          }
+          // Clear secret from input immediately; token stays in memory only.
+          privateInput.value = "";
+          const entry = addOffer(offer, false, "private");
+          if (!entry) {
+            throw new Error("Could not add private map offer to composer.");
+          }
+          entry.trust = "private";
+          buildCards();
+          privateStatus.textContent = `Opening private map "${offer.manifest.name}"…`;
+          const enabledOk = await enable(entry, true);
+          if (!enabledOk) {
+            privateStatus.textContent = `Added "${offer.manifest.name}" (Private). Switch off another map to open it.`;
+            return;
+          }
+          if (entry.error) {
+            privateStatus.textContent = `Could not open private map: ${entry.error}`;
+            return;
+          }
+          map.fit(
+            active()
+              .filter(
+                (s) =>
+                  s.id === entry.offer.url ||
+                  s.id.startsWith(`${entry.offer.url}#member=`),
+              )
+              .map((s) => s.id),
+          );
+          privateStatus.textContent = `Opened private map "${offer.manifest.name}"${token ? " · token kept in memory only" : ""}.`;
+          return;
+        }
+
+        if (raw.startsWith("atlas_tok_")) {
+          const catalogUrl = resolveServerCatalogUrl();
+          if (!catalogUrl) {
+            throw new Error(
+              "Connect to a map server first, or paste a full Private Map Invite JSON.",
+            );
+          }
+          const origin = new URL(catalogUrl).origin;
+          setPrivateAuthToken(origin, raw);
+          // Clear secret from input immediately; token stays in memory only.
+          privateInput.value = "";
+          privateStatus.textContent = `Fetching authorized maps from ${new URL(catalogUrl).host}…`;
+          const authHeaders = getPrivateAuthHeaders(catalogUrl);
+          const response = await fetch(catalogUrl, {
+            headers: authHeaders,
+            cache: "no-store",
+            redirect: "error",
+            signal: options.signal,
+          });
+          if (!response.ok) {
+            throw new Error(
+              `Catalog request failed (HTTP ${response.status}). Check that the token is valid for ${new URL(catalogUrl).host}.`,
+            );
+          }
+          const offers = parseCatalog(await response.json(), catalogUrl);
+          const addedPrivate: Entry[] = [];
+          for (const offer of offers) {
+            if (!offer.hashtree) continue;
+            const alreadyPresent = entries.some(
+              (e) =>
+                e.offer.url === offer.url ||
+                (offer.hashtree &&
+                  e.offer.hashtree?.root === offer.hashtree.root),
+            );
+            const entry = addOffer(
+              offer,
+              false,
+              alreadyPresent ? "trusted" : "private",
+            );
+            if (entry && !alreadyPresent) {
+              // Scope this map's paths to its token so multiple private maps on one host coexist.
+              const prefixes = new Set<string>();
+              for (const candidate of [
+                offer.url,
+                offer.api,
+                ...offer.hashtree.providers,
+              ]) {
+                if (!candidate || !/^https?:\/\//i.test(candidate)) continue;
+                try {
+                  const u = new URL(candidate);
+                  if (u.origin !== origin) continue;
+                  const prefix = u.pathname.replace(/\.atlas$/, "");
+                  if (prefix && prefix !== "/") prefixes.add(prefix);
+                } catch {
+                  /* Ignore non-HTTP URLs. */
+                }
+              }
+              if (prefixes.size) {
+                setPrivateAuthToken(origin, raw, [...prefixes]);
+              }
+              addedPrivate.push(entry);
+            }
+          }
+          buildCards();
+          privateStatus.textContent = addedPrivate.length
+            ? `Unlocked ${addedPrivate.length} private map${addedPrivate.length === 1 ? "" : "s"} from ${new URL(catalogUrl).host} (token kept in memory only).`
+            : `Token registered for ${new URL(catalogUrl).host} · ${offers.length} map${offers.length === 1 ? "" : "s"} in catalog.`;
+          return;
+        }
+
+        throw new Error(
+          'Paste a Private Map Invite JSON ({ version: 1, kind: "atlas-private-invite", ... }) or an atlas_tok_… access token.',
+        );
+      } catch (err) {
+        privateStatus.textContent =
+          err instanceof Error ? err.message : String(err);
+      } finally {
+        privateAdd.disabled = false;
+      }
+    };
+
+    privateAdd.onclick = () => void addPrivateAccess();
+    privateInput.onkeydown = (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        void addPrivateAccess();
+      }
+    };
+  }
+
   return {
     active,
     focused,
     updateStatus: () => entries.forEach(status),
+    onViewportChange,
     save: () => save(true, true),
     destroy() {
       options.signal.removeEventListener("abort", stop);

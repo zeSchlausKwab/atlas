@@ -14,14 +14,24 @@ import {
 import { finalizeEvent, generateSecretKey } from "nostr-tools/pure";
 import { expect, spyOn, test } from "bun:test";
 import {
+  clearPrivateAuthTokens,
   deliveryChoice,
   deliveryLabel,
   fipsOperationRequest,
+  getLocalBlossomUrls,
+  getPrivateAuthHeaders,
+  LOCAL_BLOSSOM_STORAGE_KEY,
   mapSource,
+  openMapSource,
+  remoteForReader,
   remoteForSource,
+  setLocalBlossomUrls,
+  setPrivateAuthToken,
   sourceDelivery,
+  WEB_DEFAULT,
   type FipsRequest,
 } from "../apps/web/src/transport";
+import { BlossomRangeSource } from "../packages/hashtree/src/blossom";
 import {
   clientConnection,
   discoveryConnection,
@@ -50,19 +60,32 @@ const tree: TreeOffer = {
   ],
 };
 
-test("FIPS is the client default; HTTP and fallback require explicit choices", () => {
+test("Web defaults to HTTPS + local Blossom; explicit FIPS and fallback choices are honored", () => {
   expect(deliveryChoice(new URLSearchParams())).toEqual({
-    transport: "fips",
+    transport: "http",
     allowHttpFallback: false,
   });
   expect(
     deliveryChoice(new URLSearchParams("transport=http&httpFallback=1")),
   ).toEqual({ transport: "http", allowHttpFallback: false });
-  expect(deliveryChoice(new URLSearchParams("httpFallback=1"))).toEqual({
+  expect(deliveryChoice(new URLSearchParams("transport=fips"))).toEqual({
+    transport: "fips",
+    allowHttpFallback: false,
+  });
+  expect(
+    deliveryChoice(new URLSearchParams("transport=fips&httpFallback=1")),
+  ).toEqual({
+    transport: "fips",
+    allowHttpFallback: true,
+  });
+  expect(
+    deliveryChoice(new URLSearchParams("httpFallback=1"), "fips"),
+  ).toEqual({
     transport: "fips",
     allowHttpFallback: true,
   });
   expect(deliveryChoice(new URLSearchParams(), "http").transport).toBe("http");
+  expect(deliveryChoice(new URLSearchParams(), "fips").transport).toBe("fips");
   expect(
     deliveryChoice(new URLSearchParams("transport=fips"), "http").transport,
   ).toBe("fips");
@@ -70,8 +93,23 @@ test("FIPS is the client default; HTTP and fallback require explicit choices", (
     deliveryChoice(new URLSearchParams("transport=automatic")),
   ).toThrow("Choose FIPS or HTTP");
   expect(
-    deliveryLabel({ ...tree, fips: [] }, deliveryChoice(new URLSearchParams())),
+    deliveryLabel(
+      { ...tree, fips: [] },
+      deliveryChoice(new URLSearchParams("transport=fips")),
+    ),
   ).toContain("FIPS unavailable");
+  expect(
+    deliveryLabel(tree, WEB_DEFAULT, { activeTransport: "local-blossom" }),
+  ).toBe("Local Blossom");
+  expect(
+    deliveryLabel(tree, WEB_DEFAULT, { activeTransport: "blossom" }),
+  ).toBe("Blossom");
+  expect(deliveryLabel(tree, WEB_DEFAULT, { activeTransport: "http" })).toBe(
+    "HTTPS",
+  );
+  expect(deliveryLabel(tree, WEB_DEFAULT, { activeTransport: "fips" })).toBe(
+    "FIPS",
+  );
 });
 
 test("publisher and relays are a self-contained discovery address, independent of HTTP", () => {
@@ -301,9 +339,15 @@ test("a signed discovery launch never requests an HTTP bootstrap or client confi
     });
     expect(connection.catalog).toBeUndefined();
     expect(connection.server).toBeUndefined();
-    expect(connection.delivery.transport).toBe("fips");
+    expect(connection.delivery.transport).toBe("http");
     expect(nodes.get("host-console")!.hidden).toBe(true);
     expect(http).not.toHaveBeenCalled();
+    url.searchParams.set("transport", "fips");
+    Object.defineProperty(globalThis, "location", {
+      configurable: true,
+      value: { search: url.search, href: url.href },
+    });
+    expect((await clientConnection()).delivery.transport).toBe("fips");
     url.searchParams.set("source", "https://map.example/demo.atlas");
     Object.defineProperty(globalThis, "location", {
       configurable: true,
@@ -435,6 +479,216 @@ test("a partially available publisher view keeps its roots and never selects unr
       initialPublishedView([selected], selected.event.pubkey, "e".repeat(64)),
     ).toThrow("No maps were selected in its place");
   } finally {
+    fixture.reader.dispose();
+  }
+});
+
+test("FIPS-only offers auto-select FIPS under default Web HTTP policy", async () => {
+  const fixture = await workspaceFixture();
+  try {
+    const fipsOnlyTree: TreeOffer = {
+      version: 1,
+      root,
+      bytes: 100,
+      chunkBytes: 65536,
+      providers: [],
+      fips: tree.fips,
+    };
+    const offer: MapOffer = {
+      id: "fips-only",
+      url: `htree://${root}`,
+      bytes: 100,
+      manifest: fixture.reader.index.manifest,
+      hashtree: fipsOnlyTree,
+    };
+    const source = mapSource(offer, WEB_DEFAULT);
+    expect(sourceDelivery(source)).toEqual({
+      transport: "fips",
+      allowHttpFallback: false,
+    });
+    expect(deliveryLabel(fipsOnlyTree, WEB_DEFAULT)).toContain("FIPS");
+    expect(
+      remoteForSource(source, snapshot, sourceDelivery(source)),
+    ).toBeDefined();
+  } finally {
+    fixture.reader.dispose();
+  }
+});
+
+test("local Blossom URLs validate via normalizeBlossomUrl and persist in localStorage", () => {
+  const previousStorage = Object.getOwnPropertyDescriptor(
+    globalThis,
+    "localStorage",
+  );
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, val: string) => {
+        store.set(key, val);
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+    },
+  });
+  try {
+    expect(getLocalBlossomUrls()).toEqual([]);
+    const saved = setLocalBlossomUrls([
+      "http://127.0.0.1:3000/",
+      "https://blossom.example/blobs///",
+      "http://127.0.0.1:3000",
+    ]);
+    expect(saved).toEqual([
+      "http://127.0.0.1:3000",
+      "https://blossom.example/blobs",
+    ]);
+    expect(store.get(LOCAL_BLOSSOM_STORAGE_KEY)).toBe(JSON.stringify(saved));
+    expect(getLocalBlossomUrls()).toEqual(saved);
+    expect(() => setLocalBlossomUrls(["http://remote.example:3000"])).toThrow(
+      /loopback/i,
+    );
+    expect(setLocalBlossomUrls([])).toEqual([]);
+    expect(store.has(LOCAL_BLOSSOM_STORAGE_KEY)).toBe(false);
+  } finally {
+    if (previousStorage)
+      Object.defineProperty(globalThis, "localStorage", previousStorage);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  }
+});
+
+test("private auth tokens stay origin-scoped and attach automatically to RemoteOperations calls", async () => {
+  const fixture = await workspaceFixture();
+  const captured: Array<{ url: string; auth: string | null }> = [];
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+    (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const headers = new Headers(init?.headers);
+      captured.push({ url, auth: headers.get("authorization") });
+      return new Response(
+        JSON.stringify({
+          result: { snapshot, peak: null, known: 0, unknown: 0 },
+          execution: {
+            side: "server",
+            operation: "peak",
+            computeMs: 1,
+            sourceBytes: 0,
+            responseBytes: 10,
+          },
+        }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "X-Atlas-Snapshot": snapshot,
+          },
+        },
+      );
+    }) as typeof fetch,
+  );
+  try {
+    clearPrivateAuthTokens();
+    setPrivateAuthToken("https://private.example/maps/alpha.atlas", "atlas_tok_alpha", [
+      "/maps/alpha",
+    ]);
+    setPrivateAuthToken("https://private.example/maps/beta.atlas", "atlas_tok_beta", [
+      "/maps/beta",
+    ]);
+    expect(
+      getPrivateAuthHeaders("https://private.example/maps/alpha/api/peak"),
+    ).toEqual({ Authorization: "Bearer atlas_tok_alpha" });
+    expect(
+      getPrivateAuthHeaders("https://private.example/maps/beta/api/peak"),
+    ).toEqual({ Authorization: "Bearer atlas_tok_beta" });
+    expect(
+      getPrivateAuthHeaders("https://other.example/maps/alpha/api/peak"),
+    ).toBeUndefined();
+    expect(
+      getPrivateAuthHeaders("http://private.example/maps/alpha/api/peak"),
+    ).toBeUndefined();
+    expect(
+      getPrivateAuthHeaders("https://private.example:8443/maps/alpha/api/peak"),
+    ).toBeUndefined();
+
+    const offer: MapOffer = {
+      id: "alpha",
+      url: "https://private.example/maps/alpha.atlas",
+      api: "https://private.example/maps/alpha/api",
+      bytes: 100,
+      manifest: fixture.reader.index.manifest,
+      hashtree: {
+        ...tree,
+        providers: ["https://private.example/hashtree/" + root],
+      },
+    };
+    const source = mapSource(offer, WEB_DEFAULT);
+    const remote = remoteForSource(source, snapshot, sourceDelivery(source))!;
+    await remote.call("peak", {});
+    expect(captured).toHaveLength(1);
+    expect(captured[0]).toEqual({
+      url: "https://private.example/maps/alpha/api/peak",
+      auth: "Bearer atlas_tok_alpha",
+    });
+
+    const otherOffer: MapOffer = {
+      ...offer,
+      id: "public",
+      url: "https://public.example/maps/public.atlas",
+      api: "https://public.example/maps/public/api",
+    };
+    const otherSource = mapSource(otherOffer, WEB_DEFAULT);
+    const otherRemote = remoteForSource(
+      otherSource,
+      snapshot,
+      sourceDelivery(otherSource),
+    )!;
+    await otherRemote.call("peak", {});
+    expect(captured[1]).toEqual({
+      url: "https://public.example/maps/public/api/peak",
+      auth: null,
+    });
+
+    // remoteForReader also inherits private auth headers on RemoteSource
+    const fakeReader = {
+      source: otherSource,
+      index: { manifest: { snapshot } },
+    } as unknown as Parameters<typeof remoteForReader>[0];
+    expect(remoteForReader(fakeReader)).toBeDefined();
+
+    // openMapSource Mode A BlossomRangeSource works with deliveryLabel & remoteForReader
+    const fileHash = "f".repeat(64);
+    fetchSpy.mockImplementationOnce(
+      (async () =>
+        new Response(new Uint8Array(64), {
+          status: 206,
+          headers: {
+            "Content-Range": "bytes 0-63/100",
+          },
+        })) as unknown as typeof fetch,
+    );
+    const rangeSource = await openMapSource(
+      {
+        ...offer,
+        hashtree: { ...offer.hashtree!, fileHash },
+      },
+      WEB_DEFAULT,
+      { localBlossomUrls: ["http://127.0.0.1:3000"] },
+    );
+    expect(rangeSource).toBeInstanceOf(BlossomRangeSource);
+    expect(deliveryLabel(offer.hashtree!, WEB_DEFAULT, rangeSource)).toBe(
+      "Local Blossom",
+    );
+    const rangeReader = {
+      source: rangeSource,
+      index: { manifest: { snapshot } },
+    } as unknown as Parameters<typeof remoteForReader>[0];
+    const rangeRemote = remoteForReader(rangeReader);
+    expect(rangeRemote).toBeDefined();
+    expect(rangeRemote!.url).toBe("https://private.example/maps/alpha/api");
+  } finally {
+    clearPrivateAuthTokens();
+    fetchSpy.mockRestore();
     fixture.reader.dispose();
   }
 });

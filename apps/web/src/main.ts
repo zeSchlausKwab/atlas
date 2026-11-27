@@ -1,9 +1,14 @@
 import initCompositionRenderer from "../../../packages/renderer/pkg/atlas_renderer";
 import { ensureSpatialWasm } from "../../../packages/spatial/src/wasm";
-import { closeMapTransport, FIPS_DEFAULT } from "./transport";
+import {
+  closeMapTransport,
+  getPrivateAuthHeaders,
+  WEB_DEFAULT,
+} from "./transport";
 import { serverAddress } from "../../shared/urls";
 import type { RasterLayerViews } from "../../../packages/renderer/src/raster";
 import { HashtreeSource } from "../../../packages/hashtree/src/source";
+import { BlossomRangeSource } from "../../../packages/hashtree/src/blossom";
 import { setupMapWorkbench } from "./map-workbench";
 import {
   parsePresentation,
@@ -102,9 +107,9 @@ function fallbackConnection(
     "composition-http-fallback",
   ) as HTMLInputElement | null;
   if (transport && fallback) {
-    transport.value = FIPS_DEFAULT.transport;
-    fallback.checked = FIPS_DEFAULT.allowHttpFallback;
-    fallback.disabled = false;
+    transport.value = WEB_DEFAULT.transport;
+    fallback.checked = WEB_DEFAULT.allowHttpFallback;
+    fallback.disabled = WEB_DEFAULT.transport === "http";
     const changeDelivery = () => {
       const next = new URL(location.href);
       next.searchParams.set("transport", transport.value);
@@ -118,7 +123,7 @@ function fallbackConnection(
   return {
     server: undefined,
     discovery: undefined,
-    delivery: FIPS_DEFAULT,
+    delivery: WEB_DEFAULT,
     catalog: undefined,
     endpoint: () => {
       throw new Error(
@@ -239,6 +244,57 @@ let lastStatsAt = 0;
 let pendingStats: MapStats | undefined;
 let lastReadyKey = "";
 
+interface PurposeBarCategory {
+  key: "map" | "routing" | "search" | "ai" | "directory";
+  segClass: string;
+  label: string;
+  color: string;
+  bytes: number;
+}
+
+function updatePurposeMiniBar(categories: readonly PurposeBarCategory[]) {
+  const bar = document.getElementById("purpose-mini-bar");
+  if (!bar) return;
+  const total = categories.reduce((sum, item) => sum + item.bytes, 0);
+  const tooltips: string[] = [];
+  for (const item of categories) {
+    let seg = bar.querySelector<HTMLElement>(`.${item.segClass}`);
+    if (!seg) {
+      seg = document.createElement("span");
+      seg.className = `purpose-seg ${item.segClass}`;
+      bar.append(seg);
+    }
+    const pct = total > 0 ? (item.bytes / total) * 100 : 0;
+    const tip = `${item.label}: ${formatBytes(item.bytes)} (${pct.toFixed(1)}%)`;
+    seg.title = tip;
+    seg.setAttribute("aria-label", tip);
+    seg.dataset.bytes = String(item.bytes);
+    seg.style.background = item.color;
+    if (item.bytes > 0) {
+      seg.hidden = false;
+      seg.style.display = "";
+      seg.style.flexGrow = String(item.bytes);
+      seg.style.flexShrink = "1";
+      seg.style.flexBasis = "0%";
+      seg.style.minWidth = "3px";
+      tooltips.push(tip);
+    } else {
+      seg.hidden = true;
+      seg.style.display = "none";
+      seg.style.flexGrow = "0";
+      seg.style.flexShrink = "1";
+      seg.style.flexBasis = "0%";
+      seg.style.minWidth = "";
+    }
+  }
+  const summary = tooltips.length
+    ? tooltips.join(" · ")
+    : "No package bytes read yet";
+  bar.title = summary;
+  bar.setAttribute("role", "img");
+  bar.setAttribute("aria-label", summary);
+}
+
 function renderTelemetry() {
   telemetryTimer = undefined;
   lastTelemetryAt = performance.now();
@@ -257,6 +313,30 @@ function renderTelemetry() {
     sum((r) => r.requests) + aiTransfers.requests,
   );
   el("cached-count").textContent = String(sum((r) => r.cache.size));
+  const purposeTotals: Record<
+    | "directory"
+    | "map"
+    | "placeNames"
+    | "streetNames"
+    | "pois"
+    | "routing"
+    | "search"
+    | "queries"
+    | "features"
+    | "ai-scene",
+    number
+  > = {
+    directory: 0,
+    map: 0,
+    placeNames: 0,
+    streetNames: 0,
+    pois: 0,
+    routing: 0,
+    search: 0,
+    queries: 0,
+    features: 0,
+    "ai-scene": 0,
+  };
   for (const purpose of [
     "directory",
     "map",
@@ -269,17 +349,64 @@ function renderTelemetry() {
     "features",
     "ai-scene",
   ] as const) {
-    el(`bytes-${purpose}`).textContent = formatBytes(
+    const value =
       sum(
         (r) =>
           r.bytesByPurpose[purpose] +
           (purpose === "streetNames" ? r.bytesByPurpose.labels : 0),
       ) +
-        aiTransfers.forPurpose(purpose) +
-        (purpose === "streetNames" ? aiTransfers.forPurpose("labels") : 0) +
-        (purpose === "features" ? aiTransfers.forPurpose("source") : 0),
-    );
+      aiTransfers.forPurpose(purpose) +
+      (purpose === "streetNames" ? aiTransfers.forPurpose("labels") : 0) +
+      (purpose === "features" ? aiTransfers.forPurpose("source") : 0);
+    purposeTotals[purpose] = value;
+    el(`bytes-${purpose}`).textContent = formatBytes(value);
   }
+  const sourceExtraBytes = sum((r) => r.bytesByPurpose.source);
+  updatePurposeMiniBar([
+    {
+      key: "map",
+      segClass: "seg-map",
+      label: "Map geometry",
+      color: "#0d9db8",
+      bytes: purposeTotals.map,
+    },
+    {
+      key: "routing",
+      segClass: "seg-routing",
+      label: "Routing",
+      color: "#12a168",
+      bytes: purposeTotals.routing,
+    },
+    {
+      key: "search",
+      segClass: "seg-search",
+      label: "Search & labels",
+      color: "#d97706",
+      bytes:
+        purposeTotals.search +
+        purposeTotals.placeNames +
+        purposeTotals.streetNames +
+        purposeTotals.pois,
+    },
+    {
+      key: "ai",
+      segClass: "seg-ai",
+      label: "AI scene, features & queries",
+      color: "#7447e6",
+      bytes:
+        purposeTotals["ai-scene"] +
+        purposeTotals.features +
+        purposeTotals.queries +
+        sourceExtraBytes,
+    },
+    {
+      key: "directory",
+      segClass: "seg-directory",
+      label: "Directory",
+      color: "#1d6ef2",
+      bytes: purposeTotals.directory,
+    },
+  ]);
   for (const layer of [...MAP_LAYERS, "combined"] as const)
     el(`bytes-layer-${layer}`).textContent = formatBytes(
       sum((r) => r.bytesByLayer[layer]) + (aiTransfers.layers.get(layer) ?? 0),
@@ -419,6 +546,7 @@ function renderStats(s: MapStats) {
   telemetry();
 }
 function stats(s: MapStats) {
+  composer?.onViewportChange();
   if (!reader?.index) return;
   const readyKey = s.loading ? "loading" : s.missing ? "partial" : "ready";
   const now = performance.now();
@@ -1112,6 +1240,13 @@ function showCachePause(message: string) {
   el("cached-count").textContent = "0";
   el("cache-memory").replaceChildren();
   delete el("cache-memory").dataset.memory;
+  updatePurposeMiniBar([
+    { key: "map", segClass: "seg-map", label: "Map geometry", color: "#0d9db8", bytes: 0 },
+    { key: "routing", segClass: "seg-routing", label: "Routing", color: "#12a168", bytes: 0 },
+    { key: "search", segClass: "seg-search", label: "Search & labels", color: "#d97706", bytes: 0 },
+    { key: "ai", segClass: "seg-ai", label: "AI scene, features & queries", color: "#7447e6", bytes: 0 },
+    { key: "directory", segClass: "seg-directory", label: "Directory", color: "#1d6ef2", bytes: 0 },
+  ]);
   el<HTMLButtonElement>("reopen-map").disabled = true;
 }
 el("reopen-map").onclick = async () => {
@@ -1122,8 +1257,11 @@ el("reopen-map").onclick = async () => {
   else
     await open(
       saved.source instanceof RemoteSource &&
-        !(saved.source instanceof HashtreeSource)
-        ? new HttpSource(saved.source.url, saved.source.apiUrl)
+        !(saved.source instanceof HashtreeSource) &&
+        !(saved.source instanceof BlossomRangeSource)
+        ? new HttpSource(saved.source.url, saved.source.apiUrl, {
+            getHeaders: (url) => getPrivateAuthHeaders(url),
+          })
         : saved.source,
     );
   if (map && saved.center && saved.zoom !== undefined) {
@@ -1298,7 +1436,11 @@ el<HTMLInputElement>("file-input").onchange = async (event) => {
   }
 };
 if (connection.source)
-  void open(new HttpSource(connection.source, connection.api));
+  void open(
+    new HttpSource(connection.source, connection.api, {
+      getHeaders: (url) => getPrivateAuthHeaders(url),
+    }),
+  );
 else void openComposition(undefined, startupConfigFailed);
 window.addEventListener("pagehide", () => {
   closeSession();
