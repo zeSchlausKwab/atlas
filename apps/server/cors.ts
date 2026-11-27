@@ -1,4 +1,5 @@
 const allowedHeaders = [
+  "authorization",
   "content-type",
   "range",
   "if-match",

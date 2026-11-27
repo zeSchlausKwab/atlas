@@ -28,6 +28,7 @@ import { buildTreeIndex, IndexedTree } from "../packages/hashtree/src/build";
 import type { MapOffer } from "../packages/format/src/catalog";
 import type { LocalPbfInfo } from "../packages/coverage/src/contribute";
 import { adminAccess } from "../apps/server/admin-access";
+import { corsPolicy, publicCors } from "../apps/server/cors";
 import { MapAccessStore } from "../apps/server/map-access";
 import { MapDiscovery, type DiscoveryPeerData } from "../apps/server/discovery";
 import {
@@ -1463,4 +1464,68 @@ test("mapRpcHandler authorizes a peer allowed on a second private map sharing th
     fixture.reader.dispose();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("publicCors allows Authorization header in CORS preflight for private map endpoints while blocking admin routes", async () => {
+  const policy = corsPolicy("*");
+  const handle = async () => new Response("ok");
+  for (const path of [
+    "/catalog",
+    "/maps/demo.atlas",
+    "/api/capabilities",
+    `/hashtree/${"a".repeat(64)}/${"b".repeat(64)}`,
+  ]) {
+    const preflight = await publicCors(
+      new Request(`https://maps.example${path}`, {
+        method: "OPTIONS",
+        headers: {
+          Origin: "https://client.example",
+          "Access-Control-Request-Method": "GET",
+          "Access-Control-Request-Headers": "Authorization, Range",
+        },
+      }),
+      policy,
+      handle,
+    );
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    const allowHeaders = (
+      preflight.headers.get("Access-Control-Allow-Headers") ?? ""
+    )
+      .toLowerCase()
+      .split(",")
+      .map((h) => h.trim());
+    expect(allowHeaders).toContain("authorization");
+    expect(allowHeaders).toContain("range");
+  }
+
+  // Unlisted headers remain rejected on preflight.
+  const badHeader = await publicCors(
+    new Request("https://maps.example/catalog", {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://client.example",
+        "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "Authorization, X-Unknown",
+      },
+    }),
+    policy,
+    handle,
+  );
+  expect(badHeader.status).toBe(403);
+
+  // Cross-origin administration stays blocked.
+  const adminPreflight = await publicCors(
+    new Request("https://maps.example/admin/maps/access", {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://client.example",
+        "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "Authorization",
+      },
+    }),
+    policy,
+    handle,
+  );
+  expect(adminPreflight.status).toBe(403);
 });
