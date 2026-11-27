@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <meta name="theme-color" content="#f3f1e9" />
+    <meta name="theme-color" content="#f4f7fb" />
     <link rel="icon" type="image/svg+xml" href="/atlas-meridian.svg" />
     <title>Atlas — a geographic format experiment</title>
     <link rel="stylesheet" href="/tokens.css" />
@@ -22,14 +22,14 @@
         ☰ Tools
       </button>
       <a class="brand" href="/" aria-label="Atlas home"
-        ><img
-          class="brand-mark"
-          src="/atlas-meridian.svg"
-          alt=""
-          width="36"
-          height="36"
-        />
-        atlas<span class="brand-dot">.</span></a
+        ><span class="brand-emblem" aria-hidden="true"
+          ><img
+            class="brand-mark"
+            src="/atlas-meridian.svg"
+            alt=""
+            width="22"
+            height="22" /></span
+        >atlas<span class="brand-dot">.</span></a
       >
       <span class="masthead-note">CLIENT DEMO · independent map consumer</span>
       <div class="masthead-right">
@@ -325,6 +325,77 @@
                   />
                   <button type="submit">Listen for maps</button>
                 </form>
+                <div
+                  class="composition-rule composer-hook-card composer-hook-discovery"
+                >
+                  <div class="composer-hook-head">
+                    <span class="composer-hook-badge badge-violet"
+                      >Discovery</span
+                    >
+                    <strong>Nearby community maps</strong>
+                  </div>
+                  <label
+                    class="composer-toggle-row"
+                    for="composer-discover-nearby"
+                  >
+                    <input id="composer-discover-nearby" type="checkbox" />
+                    <span>Discover community maps in current view</span>
+                  </label>
+                  <p id="composer-discover-status" role="status" class="quiet">
+                    Off · showing trusted &amp; configured sources only.
+                  </p>
+                </div>
+                <div
+                  class="composition-rule composer-hook-card composer-hook-blossom"
+                >
+                  <div class="composer-hook-head">
+                    <span class="composer-hook-badge badge-cyan">Blossom</span>
+                    <label for="composer-blossom-url"
+                      >Local Blossom mirror</label
+                    >
+                  </div>
+                  <div class="composer-hook-row">
+                    <input
+                      id="composer-blossom-url"
+                      type="url"
+                      placeholder="http://127.0.0.1:3000"
+                      autocomplete="off"
+                    />
+                    <button id="composer-blossom-save" type="button">
+                      Save
+                    </button>
+                  </div>
+                  <p id="composer-blossom-status" role="status" class="quiet">
+                    Optional local or offline blob mirror tried before remote
+                    peers.
+                  </p>
+                </div>
+                <div
+                  class="composition-rule composer-hook-card composer-hook-private"
+                >
+                  <div class="composer-hook-head">
+                    <span class="composer-hook-badge badge-coral">Private</span>
+                    <label for="composer-private-invite"
+                      >Private map invite or token</label
+                    >
+                  </div>
+                  <div class="composer-hook-row">
+                    <input
+                      id="composer-private-invite"
+                      type="text"
+                      placeholder="Paste invite JSON or atlas_tok_…"
+                      autocomplete="off"
+                      spellcheck="false"
+                    />
+                    <button id="composer-private-add" type="button">
+                      Add map
+                    </button>
+                  </div>
+                  <p id="composer-private-status" role="status" class="quiet">
+                    Connect to a private map using an invite descriptor or
+                    access token.
+                  </p>
+                </div>
                 <p class="quiet">
                   Cross-map routing requires compatible OSM source revisions and
                   routing contracts. Independently compiled maps can connect. 3D
@@ -1581,6 +1652,25 @@
           <div class="transfer-value" id="bytes-read">0 <span>KB</span></div>
           <div class="meter"><span id="transfer-meter"></span></div>
           <p id="transfer-percent">Waiting for package</p>
+        </div>
+        <div class="purpose-bar-panel" aria-hidden="true">
+          <div id="purpose-mini-bar" class="purpose-mini-bar">
+            <span class="purpose-seg seg-map" title="Map geometry"></span>
+            <span class="purpose-seg seg-routing" title="Routing"></span>
+            <span
+              class="purpose-seg seg-search"
+              title="Search &amp; labels"
+            ></span>
+            <span class="purpose-seg seg-ai" title="AI scene"></span>
+            <span class="purpose-seg seg-directory" title="Directory"></span>
+          </div>
+          <div class="purpose-legend">
+            <span class="purpose-key key-map"><i></i>Map</span>
+            <span class="purpose-key key-routing"><i></i>Routing</span>
+            <span class="purpose-key key-search"><i></i>Search</span>
+            <span class="purpose-key key-ai"><i></i>AI</span>
+            <span class="purpose-key key-directory"><i></i>Dir</span>
+          </div>
         </div>
         <dl class="purpose-bytes" aria-label="Bytes read by purpose">
           <div>
