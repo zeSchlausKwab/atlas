@@ -319,7 +319,13 @@ export function mapRpcHandler(
     signal: AbortSignal,
   ): Promise<FipsRpcResponse> => {
     signal.throwIfAborted();
-    const candidates = discovery.liveMapsByRoot(rpc.root);
+    const candidates =
+      typeof discovery.liveMapsByRoot === "function"
+        ? discovery.liveMapsByRoot(rpc.root)
+        : (() => {
+            const published = discovery.publishedMap?.(rpc.root);
+            return published ? [published] : [];
+          })();
     if (!candidates.length)
       return { status: 404, body: { error: "Map is not published" } };
     const effectiveAccess = mapAccess ?? discovery.accessStore;
