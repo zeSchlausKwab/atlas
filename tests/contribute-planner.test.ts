@@ -744,4 +744,93 @@ describe("planContribution volunteer planner", () => {
     // Same-host duplicate overlap stays fragile (1 host) and gets mirrored
     expect(mirrorIds.some((id) => id === "sh-1" || id === "sh-2")).toBe(true);
   });
+
+  test("regional PBF on wider Europe scope prioritizes & clips ready builds, and non-overlapping PBF unlocks 100% mirror budget", () => {
+    const AUSTRIA_PBF: LocalPbfInfo = {
+      id: "pbf-austria",
+      kind: "regional",
+      name: "OSM Austria",
+      sha256: EPOCH_CURRENT,
+      bytes: 1.4 * GIB,
+      bounds: [9.5, 46.3, 17.2, 49.1],
+      sourceDate: "2026-11-20",
+    };
+
+    // 1. Regional Austria PBF under wide Europe scope (smaller than z6 cells, must not be starved by blocked UK/DE builds!)
+    const euPlan = planContribution(
+      {
+        budgetBytes: 40 * GIB,
+        strategy: "fill-gaps",
+        preset: "full",
+        scopeBounds: [-10, 36, 25, 58],
+      },
+      [],
+      [AUSTRIA_PBF],
+    );
+    const euBuilds = euPlan.actions.filter((a): a is BuildAction => a.kind === "build");
+    const readyEuBuilds = euBuilds.filter((b) => b.readyToBuild);
+    expect(readyEuBuilds.length).toBeGreaterThan(0);
+    expect(euPlan.summary.allocatedBytes).toBeGreaterThan(0);
+    expect(euPlan.summary.allocatedBytes).toBeLessThanOrEqual(40 * GIB);
+    // Top action is ready to build, matched to Austria PBF, strictly inside Austria PBF bounds, and z11-aligned
+    expect(euBuilds[0]!.readyToBuild).toBe(true);
+    for (const b of readyEuBuilds) {
+      expect(b.matchedPbfId).toBe(AUSTRIA_PBF.id);
+      expect(b.bounds[0]).toBeGreaterThanOrEqual(AUSTRIA_PBF.bounds![0] - 1e-6);
+      expect(b.bounds[1]).toBeGreaterThanOrEqual(AUSTRIA_PBF.bounds![1] - 1e-6);
+      expect(b.bounds[2]).toBeLessThanOrEqual(AUSTRIA_PBF.bounds![2] + 1e-6);
+      expect(b.bounds[3]).toBeLessThanOrEqual(AUSTRIA_PBF.bounds![3] + 1e-6);
+      expect(snapBoundsToZ11(b.bounds).z11Bounds).toEqual(b.z11Bounds);
+    }
+
+    // 2. Europe PBF under global scope still builds ready Europe chunks (not starved by US/Japan)
+    const globalWithEuPbf = planContribution(
+      {
+        budgetBytes: 50 * GIB,
+        strategy: "fill-gaps",
+        preset: "full",
+      },
+      [],
+      [EUROPE_PBF],
+    );
+    const readyGlobal = globalWithEuPbf.actions.filter(
+      (a): a is BuildAction => a.kind === "build" && a.readyToBuild,
+    );
+    expect(readyGlobal.length).toBeGreaterThan(0);
+    expect(globalWithEuPbf.summary.allocatedBytes).toBeGreaterThan(20 * GIB);
+    expect(readyGlobal.every((b) => b.matchedPbfId === EUROPE_PBF.id)).toBe(true);
+
+    // 3. Host with only EUROPE_PBF running balanced plan over North America allocates up to 100% to fragile NA mirrors
+    const naFragile1 = makeSource("na-1", "US Northeast", [-76, 39, -71, 43], {
+      location: "remote",
+      publisher: "pub-na-1",
+      root: "1a".repeat(32),
+      bytes: 18 * GIB,
+    });
+    const naFragile2 = makeSource("na-2", "Mid-Atlantic US", [-80, 36, -75, 40], {
+      location: "remote",
+      publisher: "pub-na-2",
+      root: "2b".repeat(32),
+      bytes: 16 * GIB,
+    });
+    const naBalanced = planContribution(
+      {
+        budgetBytes: 40 * GIB,
+        strategy: "balanced",
+        preset: "full",
+        scopeBounds: [-82, 35, -68, 45],
+        targetEpoch: EPOCH_CURRENT,
+      },
+      [naFragile1, naFragile2],
+      [EUROPE_PBF],
+    );
+    expect(naBalanced.summary.mirrorCount).toBe(2);
+    expect(naBalanced.summary.mirrorBytes).toBe(34 * GIB); // 85% > 35% cap!
+    expect(naBalanced.summary.allocatedBytes).toBe(34 * GIB);
+    const naBlockedBuilds = naBalanced.actions.filter(
+      (a): a is BuildAction => a.kind === "build",
+    );
+    expect(naBlockedBuilds.length).toBeGreaterThan(0);
+    expect(naBlockedBuilds.every((b) => !b.readyToBuild && !!b.blockingNote)).toBe(true);
+  });
 });

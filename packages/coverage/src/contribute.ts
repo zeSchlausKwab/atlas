@@ -253,6 +253,27 @@ function boundsFromZ11(z11: { x0: number; x1: number; y0: number; y1: number }):
 }
 
 /**
+ * Largest exact z11 cell range intersecting `target` that stays strictly contained inside
+ * `container`, or null if no whole z11 cell fits inside the overlap.
+ */
+function fitZ11InsideBounds(
+  target: BBox,
+  container: BBox,
+): { x0: number; x1: number; y0: number; y1: number } | null {
+  const inter = intersectBoxes(target, container);
+  if (!inter) return null;
+  let { x0, x1, y0, y1 } = z11RangeForBounds(inter);
+  const b = boundsFromZ11({ x0, x1, y0, y1 });
+  const eps = 1e-6;
+  if (b[0] < container[0] - eps) x0++;
+  if (b[2] > container[2] + eps) x1--;
+  if (b[1] < container[1] - eps) y1--;
+  if (b[3] > container[3] + eps) y0++;
+  if (x0 > x1 || y0 > y1) return null;
+  return { x0, x1, y0, y1 };
+}
+
+/**
  * Snap `[w, s, e, n]` cleanly to exact Web Mercator `z11` MLD macro-cell boundaries (`2048×2048`)
  * so volunteer chunks never split a `z11` routing macro-cell. Calculates `paddingCells` (`2` when
  * adjacent to or overlapping existing routing chunks, `1` otherwise).
@@ -928,14 +949,22 @@ export function planContribution(
     set.add(item.hostKey);
   }
 
-  const hasLocalPbfs = localPbfs.length > 0;
+  const pinnedEpoch = !!request.targetEpoch;
+  const usableScopePbfs = localPbfs.filter((p) => {
+    if (pinnedEpoch && targetEpoch && p.sha256 !== targetEpoch) return false;
+    const pb = pbfBounds(p);
+    if (!pb || !boxesIntersect(pb, scopeBounds)) return false;
+    const fitted = fitZ11InsideBounds(scopeBounds, pb);
+    return !!fitted && isLandCell(boundsFromZ11(fitted));
+  });
+  const hasLocalPbfsInScope = usableScopePbfs.length > 0;
   const allowMirrors =
     request.strategy === "balanced" || request.strategy === "mirror-fragile";
   const allowBuilds = request.strategy !== "mirror-fragile";
 
   const mirrorBudget = !allowMirrors
     ? 0
-    : request.strategy === "mirror-fragile" || !hasLocalPbfs
+    : request.strategy === "mirror-fragile" || !hasLocalPbfsInScope
       ? effectiveBudgetBytes
       : Math.floor(effectiveBudgetBytes * 0.35);
 
@@ -1071,31 +1100,79 @@ export function planContribution(
           ? ["hole"]
           : ["hole", "stale"];
 
-    // When localPbfs is empty, mirrors may consume up to 100% of effectiveBudgetBytes;
+    // When no local PBF covers this scope, mirrors may consume up to 100% of effectiveBudgetBytes;
     // still emit up to 3 top blocked Build actions (each within effectiveBudgetBytes & maxChunkBytes)
-    // explaining which PBF unlocks building.
-    const blockedPreviewMode = !hasLocalPbfs;
+    // explaining which PBF unlocks building without consuming ready build budget.
     const maxBlockedPreviews = 3;
-    let remainingBuildBudget = blockedPreviewMode
-      ? effectiveBudgetBytes
-      : Math.max(0, effectiveBudgetBytes - mirrorBytes);
+    let blockedCount = 0;
+    let remainingBuildBudget = hasLocalPbfsInScope
+      ? Math.max(0, effectiveBudgetBytes - mirrorBytes)
+      : effectiveBudgetBytes;
 
-    if (blockedPreviewMode && effectiveBudgetBytes > 0) {
+    if (!hasLocalPbfsInScope && effectiveBudgetBytes > 0) {
       notes.push(
-        "No local verified OSM PBF found: allocated up to 100% of budget to fragile mirrors and listed top blocked build gaps with PBF requirements.",
+        localPbfs.length === 0
+          ? "No local verified OSM PBF found: allocated up to 100% of budget to fragile mirrors and listed top blocked build gaps with PBF requirements."
+          : "No local OSM PBF covers this scope/epoch: allocated up to 100% of budget to fragile mirrors and listed top blocked build gaps with PBF requirements.",
       );
     }
+
+    const cellCoversUsablePbf = (cellBounds: BBox): boolean =>
+      usableScopePbfs.some((p) => {
+        const pb = pbfBounds(p);
+        if (!pb) return false;
+        const fitted = fitZ11InsideBounds(cellBounds, pb);
+        return !!fitted && isLandCell(boundsFromZ11(fitted));
+      });
+
+    const pbfCoveredKeys = new Set<string>();
+    for (const [k, cell] of cells) {
+      if (cellCoversUsablePbf(cell.bounds)) pbfCoveredKeys.add(k);
+    }
+
+    const fitRectForUsablePbf = (rect: BBox): { z11: { x0: number; x1: number; y0: number; y1: number }; bounds: BBox } => {
+      const snapped = snapBoundsToZ11(rect, routingNeighborBounds);
+      // If any usable PBF already contains the full snapped rectangle, preserve full z11 bounds.
+      if (
+        usableScopePbfs.some((p) => {
+          const pb = pbfBounds(p);
+          return !!pb && boxContains(pb, snapped.bounds);
+        })
+      ) {
+        return { z11: snapped.z11Bounds, bounds: snapped.bounds };
+      }
+      // Otherwise clip cleanly inward to the largest overlapping usable regional PBF.
+      let best: { z11: { x0: number; x1: number; y0: number; y1: number }; bounds: BBox; area: number } | undefined;
+      for (const p of usableScopePbfs) {
+        const pb = pbfBounds(p);
+        if (!pb) continue;
+        const fitted = fitZ11InsideBounds(rect, pb);
+        if (!fitted) continue;
+        const fb = boundsFromZ11(fitted);
+        if (!isLandCell(fb)) continue;
+        const area = sphericalAreaKm2(fb);
+        if (!best || area > best.area) {
+          best = { z11: fitted, bounds: fb, area };
+        }
+      }
+      return best
+        ? { z11: best.z11, bounds: best.bounds }
+        : { z11: snapped.z11Bounds, bounds: snapped.bounds };
+    };
 
     const usedCells = new Set<string>();
     const emittedZ11Keys = new Set<string>();
 
     for (const targetStatus of statusOrder) {
       if (remainingBuildBudget < 64 * MIB) break;
-      if (blockedPreviewMode && buildActions.length >= maxBlockedPreviews) break;
+      if (!hasLocalPbfsInScope && blockedCount >= maxBlockedPreviews) break;
 
       const candidateCells = [...cells.values()]
         .filter((c) => c.status === targetStatus && !usedCells.has(cellKey(c.x, c.y)))
         .sort((a, b) => {
+          const aPbf = pbfCoveredKeys.has(cellKey(a.x, a.y)) ? 1 : 0;
+          const bPbf = pbfCoveredKeys.has(cellKey(b.x, b.y)) ? 1 : 0;
+          if (bPbf !== aPbf) return bPbf - aPbf;
           const score = (c: GridCell) =>
             (c.adjacentToCoverage ? 25 : 0) + c.density * 20;
           const diff = score(b) - score(a);
@@ -1106,14 +1183,16 @@ export function planContribution(
 
       for (const seed of candidateCells) {
         if (remainingBuildBudget < 64 * MIB) break;
-        if (blockedPreviewMode && buildActions.length >= maxBlockedPreviews) break;
         const sk = cellKey(seed.x, seed.y);
         if (usedCells.has(sk)) continue;
+        const seedPbfCovered = pbfCoveredKeys.has(sk);
+        // Once all PBF-covered cells are handled, cap blocked gap previews and skip them if ready builds filled the budget.
+        if (!seedPbfCovered && blockedCount >= maxBlockedPreviews) continue;
 
         const chunkLimit = Math.min(maxChunkBytes, remainingBuildBudget);
         if (chunkLimit < 64 * MIB) break;
 
-        // Grow a contiguous rectangle of unassigned cells of the same targetStatus.
+        // Grow a contiguous rectangle of unassigned cells of the same targetStatus and PBF readiness.
         let rx0 = seed.x;
         let rx1 = seed.x;
         let ry0 = seed.y;
@@ -1143,13 +1222,20 @@ export function planContribution(
               if (usedCells.has(k)) return false;
               const cell = cells.get(k);
               if (!cell || cell.status !== targetStatus) return false;
+              if (pbfCoveredKeys.has(k) !== seedPbfCovered) return false;
             }
           }
           return true;
         };
 
+        const estimateRect = (x0: number, x1: number, y0: number, y1: number): number => {
+          const rb = rectBounds(x0, x1, y0, y1);
+          const fitted = seedPbfCovered ? fitRectForUsablePbf(rb).bounds : rb;
+          return estimateChunkBytes(fitted, capSpec);
+        };
+
         while (true) {
-          const curEst = estimateChunkBytes(rectBounds(rx0, rx1, ry0, ry1), capSpec);
+          const curEst = estimateRect(rx0, rx1, ry0, ry1);
           if (curEst >= chunkLimit) break;
 
           const expansions: Array<{
@@ -1172,7 +1258,7 @@ export function planContribution(
             const aspect = Math.max(w / h, h / w);
             if (aspect > 3) continue;
             if (!canUseRect(t.x0, t.x1, t.y0, t.y1)) continue;
-            const est = estimateChunkBytes(rectBounds(t.x0, t.x1, t.y0, t.y1), capSpec);
+            const est = estimateRect(t.x0, t.x1, t.y0, t.y1);
             if (est <= chunkLimit) {
               expansions.push({ ...t, aspect, est });
             }
@@ -1201,13 +1287,18 @@ export function planContribution(
         }
 
         const rawRect = rectBounds(rx0, rx1, ry0, ry1);
-        const initialSnap = snapBoundsToZ11(rawRect, routingNeighborBounds);
-        const initialEst = estimateChunkBytes(initialSnap.bounds, capSpec);
+        const initialFit = seedPbfCovered
+          ? fitRectForUsablePbf(rawRect)
+          : (() => {
+              const s = snapBoundsToZ11(rawRect, routingNeighborBounds);
+              return { z11: s.z11Bounds, bounds: s.bounds };
+            })();
+        const initialEst = estimateChunkBytes(initialFit.bounds, capSpec);
 
         const z11Pieces =
           initialEst <= chunkLimit
-            ? [initialSnap.z11Bounds]
-            : subdivideZ11ToFit(initialSnap.z11Bounds, chunkLimit, capSpec);
+            ? [initialFit.z11]
+            : subdivideZ11ToFit(initialFit.z11, chunkLimit, capSpec);
 
         // Sort subdivided pieces by density descending so the highest-value slice gets picked first.
         z11Pieces.sort((a, b) => {
@@ -1220,7 +1311,6 @@ export function planContribution(
 
         for (const piece of z11Pieces) {
           if (remainingBuildBudget < 64 * MIB) break;
-          if (blockedPreviewMode && buildActions.length >= maxBlockedPreviews) break;
 
           const pieceKey = `${piece.x0}-${piece.y0}-${piece.x1}-${piece.y1}`;
           if (emittedZ11Keys.has(pieceKey)) continue;
@@ -1235,9 +1325,12 @@ export function planContribution(
             snapped.bounds,
             localPbfs,
             targetEpoch,
-            !!request.targetEpoch,
+            pinnedEpoch,
           );
           const readyToBuild = !!pbfMatch.pbf;
+          if (!readyToBuild && blockedCount >= maxBlockedPreviews) {
+            continue;
+          }
           const areaKm2 = Math.round(sphericalAreaKm2(snapped.bounds));
           const cellsCovered = Math.max(
             1,
@@ -1248,7 +1341,7 @@ export function planContribution(
             (targetStatus === "hole" ? 50 : 35) +
               (rectAdjacent ? 20 : 0) +
               density * 25 +
-              (readyToBuild ? 5 : 0),
+              (readyToBuild ? 30 : 0),
           );
           const suggestedName = regionLabelForBounds(snapped.bounds);
           const reason =
@@ -1282,12 +1375,14 @@ export function planContribution(
             priority,
           });
 
-          remainingBuildBudget -= estBytes;
           if (readyToBuild) {
+            remainingBuildBudget -= estBytes;
             readyBuildBytes += estBytes;
-          }
-          if (planHasRouting) {
-            routingNeighborBounds.push(snapped.bounds);
+            if (planHasRouting) {
+              routingNeighborBounds.push(snapped.bounds);
+            }
+          } else {
+            blockedCount++;
           }
         }
       }
