@@ -1,12 +1,11 @@
 /** Replays the Danube proximity use case using cached geometry, never model-authored cells. */
 import assert from "node:assert/strict";
-import area from "@turf/area";
-import intersect from "@turf/intersect";
 import { AtlasReader, FileSource } from "../packages/format/src/reader";
 import { ChatDataRuntime } from "../packages/chat/src/data";
 import {
-  fc,
   coordinates,
+  geomArea,
+  geomIntersect,
   type Surface,
   type Bounds,
 } from "../packages/spatial/src/index";
@@ -89,13 +88,11 @@ try {
     }
   for (let i = 0; i < 3; i++)
     for (let j = i + 1; j < 3; j++) {
-      const overlap = intersect(
-        fc([
-          saved.collection.features[i] as Surface,
-          saved.collection.features[j] as Surface,
-        ]),
+      const overlap = geomIntersect(
+        saved.collection.features[i] as Surface,
+        saved.collection.features[j] as Surface,
       );
-      assert(!overlap || area(overlap) < 0.1, "Bands must not overlap");
+      assert(!overlap || geomArea(overlap) < 0.1, "Bands must not overlap");
     }
   const field = await invoke("field_create", {
     result: selected.result,

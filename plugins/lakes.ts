@@ -1,6 +1,6 @@
-import area from "@turf/area";
-import booleanIntersects from "@turf/boolean-intersects";
 import type { Polygon as GeoPolygon } from "geojson";
+import { ensureSpatialWasm } from "../packages/spatial/src/wasm";
+import { geomArea, geomIntersects } from "../packages/spatial/src/geom";
 import type { Plugin } from "../packages/operations/src/registry";
 import {
   objectSchema,
@@ -102,6 +102,7 @@ const plugin: Plugin<LakeInput, LakeResult> = {
     validateFeatureQuery({ kind: "water", bounds: bounds(i.polygon) });
   },
   async run(input, c) {
+    await ensureSpatialWasm();
     const region: GeoPolygon = {
       type: "Polygon",
       coordinates: [[...input.polygon, input.polygon[0]!]],
@@ -121,7 +122,7 @@ const plugin: Plugin<LakeInput, LakeResult> = {
         c.progress(`Examined ${scanned.toLocaleString()} water objects`);
       if (f.geometry.type !== "Polygon" && f.geometry.type !== "MultiPolygon")
         continue;
-      if (!booleanIntersects(f.geometry, region)) continue;
+      if (!geomIntersects(f.geometry, region)) continue;
       if (!f.properties.tags.water) {
         unclassifiedWater++;
         continue;
@@ -136,7 +137,7 @@ const plugin: Plugin<LakeInput, LakeResult> = {
       )
         continue;
       matched++;
-      top.push({ feature: f, area: area(f) });
+      top.push({ feature: f, area: geomArea(f) });
       top.sort(
         (a, b) => b.area - a.area || a.feature.id.localeCompare(b.feature.id),
       );

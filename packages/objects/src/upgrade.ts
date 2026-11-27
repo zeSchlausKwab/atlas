@@ -10,9 +10,8 @@ import {
   objectCatalog,
 } from "./index";
 import { LEGACY_FEATURE_KINDS } from "../../features/src/index";
-import booleanIntersects from "@turf/boolean-intersects";
-import difference from "@turf/difference";
 import type { Feature, Polygon } from "geojson";
+import { geomDifference, geomIntersects } from "../../spatial/src/geom";
 const extent = (r: AtlasReader): Feature<Polygon> => {
   const m = r.index.manifest,
     b = m.bounds,
@@ -44,12 +43,7 @@ export async function upgradeObjects(
       "Source-object archive must come from the exact same source snapshot",
     );
   const region = extent(reader);
-  if (
-    difference({
-      type: "FeatureCollection",
-      features: [region, extent(source)],
-    })
-  )
+  if (geomDifference(region, extent(source)))
     throw new Error("Source-object archive does not cover the target archive");
   if (await Bun.file(output).exists())
     throw new Error("Choose a new output path; archives are immutable");
@@ -100,7 +94,7 @@ export async function upgradeObjects(
         if (
           reader !== source &&
           geometry &&
-          !booleanIntersects(geometry, region)
+          !geomIntersects(geometry, region)
         )
           continue;
         await objects.add({

@@ -1,10 +1,9 @@
-import { booleanPointInPolygon } from "@turf/boolean-point-in-polygon";
-import { distance } from "@turf/distance";
 import type { Polygon, Position } from "geojson";
+import { geomDistance, geomPointInPolygon } from "../../spatial/src/geom";
 
 export type Point = [number, number];
 export const meters = (a: Position, b: Position) =>
-  distance(a, b, { units: "meters" });
+  geomDistance(a, b, "meters");
 const orient = (a: Position, b: Position, c: Position) =>
   (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
 const interpolate = (a: Position, b: Position, t: number): Point => [
@@ -51,7 +50,7 @@ export function insideSegment(
   allowEdge: boolean,
 ) {
   const inside = (p: Position) =>
-    booleanPointInPolygon(p, poly, { ignoreBoundary: !allowEdge });
+    geomPointInPolygon(p, poly, { ignoreBoundary: !allowEdge });
   if (!inside(a) || !inside(b)) return false;
   const breaks = [0, 1];
   for (const ring of poly.coordinates)

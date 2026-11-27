@@ -1,13 +1,13 @@
 import { test, expect } from "bun:test";
-import area from "@turf/area";
-import intersect from "@turf/intersect";
-import inside from "@turf/boolean-point-in-polygon";
-import distance from "@turf/distance";
 import type { Feature, Point, Polygon } from "geojson";
 import {
   fc,
   rect,
   boundsOf,
+  geomArea,
+  geomDistance,
+  geomIntersect,
+  geomPointInPolygon,
   type Surface,
 } from "../packages/spatial/src/index";
 import {
@@ -36,7 +36,7 @@ test("circle radius is metric; direct bands are disjoint annuli, not grid cells"
   for (const f of bands.collection.features as Surface[]) {
     const radius = f.properties!.toMeters;
     expect(
-      Math.abs(area(f) / (Math.PI * (radius ** 2 - lastRadius ** 2)) - 1),
+      Math.abs(geomArea(f) / (Math.PI * (radius ** 2 - lastRadius ** 2)) - 1),
     ).toBeLessThan(0.01);
     const g =
       f.geometry.type === "Polygon"
@@ -44,19 +44,17 @@ test("circle radius is metric; direct bands are disjoint annuli, not grid cells"
         : f.geometry.coordinates[0]!;
     for (const p of g[0]!)
       expect(
-        Math.abs(distance(origin, p, { units: "meters" }) - radius),
+        Math.abs(geomDistance(origin, p, "meters") - radius),
       ).toBeLessThan(0.2);
     lastRadius = radius;
   }
   for (let a = 0; a < 3; a++)
     for (let b = a + 1; b < 3; b++) {
-      const overlap = intersect(
-        fc([
-          bands.collection.features[a] as Surface,
-          bands.collection.features[b] as Surface,
-        ]),
+      const overlap = geomIntersect(
+        bands.collection.features[a] as Surface,
+        bands.collection.features[b] as Surface,
       );
-      expect(overlap ? area(overlap) : 0).toBeLessThan(0.01);
+      expect(overlap ? geomArea(overlap) : 0).toBeLessThan(0.01);
     }
 });
 test("area interiors excluded; courtyard holes remain meaningful and bands clip after buffering", async () => {
@@ -71,9 +69,9 @@ test("area interiors excluded; courtyard holes remain meaningful and bands clip 
     signal(),
   );
   const shapes = r.collection.features as Surface[];
-  expect(shapes.some((f) => inside([16.371, 48.22], f))).toBe(false); // water
-  expect(shapes.some((f) => inside([16.38, 48.2181], f))).toBe(true); // land near courtyard bank
-  expect(shapes.some((f) => inside([16.38, 48.22], f))).toBe(false); // farther inland
+  expect(shapes.some((f) => geomPointInPolygon([16.371, 48.22], f))).toBe(false); // water
+  expect(shapes.some((f) => geomPointInPolygon([16.38, 48.2181], f))).toBe(true); // land near courtyard bank
+  expect(shapes.some((f) => geomPointInPolygon([16.38, 48.22], f))).toBe(false); // farther inland
   for (const f of shapes) {
     const b = boundsOf(f);
     expect(b[0]).toBeGreaterThanOrEqual(16.369);
@@ -94,7 +92,7 @@ test("overlapping inputs dissolve; empty input and source inclusion have defined
     signal(),
   );
   expect(r.collection.features.length).toBe(1);
-  expect(area(r.collection)).toBeLessThan(2 * Math.PI * 100 ** 2);
+  expect(geomArea(r.collection)).toBeLessThan(2 * Math.PI * 100 ** 2);
   expect(
     (await distanceBands({ distancesMeters: [100] }, fc([]), signal()))
       .collection.features.length,
@@ -106,7 +104,7 @@ test("overlapping inputs dissolve; empty input and source inclusion have defined
     signal(),
   );
   expect(
-    inside([16.375, 48.215], included.collection.features[0] as Surface),
+    geomPointInPolygon([16.375, 48.215], included.collection.features[0] as Surface),
   ).toBe(true);
 });
 test("shape constructors close rings, validate topology and use corridor half-width", async () => {
@@ -138,7 +136,7 @@ test("shape constructors close rings, validate topology and use corridor half-wi
     signal(),
   );
   expect(
-    inside([0.003, 0.003], authored.collection.features[0] as Surface),
+    geomPointInPolygon([0.003, 0.003], authored.collection.features[0] as Surface),
   ).toBe(false);
   for (const rings of [
     [
@@ -198,10 +196,10 @@ test("shape constructors close rings, validate topology and use corridor half-wi
     signal(),
   );
   expect(
-    inside([0.005, 0.0008], corridor.collection.features[0] as Surface),
+    geomPointInPolygon([0.005, 0.0008], corridor.collection.features[0] as Surface),
   ).toBe(true);
   expect(
-    inside([0.005, 0.0012], corridor.collection.features[0] as Surface),
+    geomPointInPolygon([0.005, 0.0012], corridor.collection.features[0] as Surface),
   ).toBe(false);
   await expect(
     constructShape(

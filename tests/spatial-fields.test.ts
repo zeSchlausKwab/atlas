@@ -1,7 +1,4 @@
 import { test, expect } from "bun:test";
-import area from "@turf/area";
-import inside from "@turf/boolean-point-in-polygon";
-import intersect from "@turf/intersect";
 import type { Feature, Polygon } from "geojson";
 import {
   createField,
@@ -11,6 +8,9 @@ import {
 import {
   fc,
   rect,
+  geomArea,
+  geomIntersect,
+  geomPointInPolygon,
   type Bounds,
   type Surface,
 } from "../packages/spatial/src/index";
@@ -36,19 +36,17 @@ test("distance fields sample continuous geometry; contour rings approximate anal
   for (const feature of out.collection.features) {
     const radius = feature.properties!.upper;
     expect(
-      Math.abs(area(feature) / (Math.PI * (radius ** 2 - previous ** 2)) - 1),
+      Math.abs(geomArea(feature) / (Math.PI * (radius ** 2 - previous ** 2)) - 1),
     ).toBeLessThan(0.04);
     previous = radius;
   }
-  expect(inside([0, 0], out.collection.features[2] as Surface)).toBe(false); // hole preserved
+  expect(geomPointInPolygon([0, 0], out.collection.features[2] as Surface)).toBe(false); // hole preserved
   for (let i = 1; i < 3; i++) {
-    const overlap = intersect(
-      fc([
-        out.collection.features[i - 1] as Surface,
-        out.collection.features[i] as Surface,
-      ]),
+    const overlap = geomIntersect(
+      out.collection.features[i - 1] as Surface,
+      out.collection.features[i] as Surface,
     );
-    expect(overlap ? area(overlap) : 0).toBeLessThan(0.001);
+    expect(overlap ? geomArea(overlap) : 0).toBeLessThan(0.001);
   }
 });
 test("distance to polygon interior is zero, hole and line distances stay outside", async () => {
@@ -99,17 +97,17 @@ test("contour lines do not include artificial field border; bands cover only req
     expect(Math.abs(coords.at(-1)![1]! - coords[0]![1]!)).toBeCloseTo(0.02, 10);
   }
   const bands = await fieldContours(f, { thresholds: [25, 75] }, signal());
-  expect(area(bands.collection) / area(rect(bounds))).toBeCloseTo(0.5, 6);
+  expect(geomArea(bands.collection) / geomArea(rect(bounds))).toBeCloseTo(0.5, 6);
   f.values.fill(50);
   expect(
     (await fieldContours(f, { thresholds: [25], mode: "lines" }, signal()))
       .collection.features.length,
   ).toBe(0);
   expect(
-    area(
+    geomArea(
       (await fieldContours(f, { thresholds: [25, 75] }, signal())).collection,
     ),
-  ).toBeCloseTo(area(rect(bounds)), 2);
+  ).toBeCloseTo(geomArea(rect(bounds)), 2);
 });
 test("Gaussian density has stated units and mass; missing weights and empty inputs are unknown", async () => {
   const f = await createField(

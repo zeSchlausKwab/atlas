@@ -1,7 +1,6 @@
 import { validBudget } from "./capacity";
-import area from "@turf/area";
-import difference from "@turf/difference";
 import type { Feature, MultiPolygon, Polygon as GeoPolygon } from "geojson";
+import { geomArea, geomDifference } from "../../spatial/src/geom";
 import {
   MAP_LAYERS,
   TRANSPORT_MODES,
@@ -137,7 +136,7 @@ export function parseRegions(value: any): PbfRegion[] {
       return [];
     const url = allowedPbfUrl(f.properties.urls.pbf),
       box = geometryBounds(f.geometry),
-      size = area(f);
+      size = geomArea(f);
     // The live catalog includes regions whose coverage has not been supplied yet
     // (empty MultiPolygons). They cannot cover a selection, but must not prevent
     // usable regions elsewhere in the same catalog from being discovered.
@@ -191,12 +190,10 @@ export function coveringRegion(regions: PbfRegion[], b: Bounds) {
     .sort((a, b) => a.area - b.area)) {
     // Corner tests alone miss concave gaps and holes in extract coverage.
     if (
-      !difference({
-        type: "FeatureCollection",
-        features: [
-          box,
-          { type: "Feature", properties: {}, geometry: r.geometry },
-        ],
+      !geomDifference(box, {
+        type: "Feature",
+        properties: {},
+        geometry: r.geometry,
       })
     )
       return r;

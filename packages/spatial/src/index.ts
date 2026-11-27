@@ -10,11 +10,31 @@ import { ensureSpatialWasm } from "./wasm";
 
 export {
   ensureSpatialWasm,
+  ensureSpatialWasmSync,
   getSpatialWasmSync,
   initSpatialWasm,
+  initSpatialWasmSync,
   isSpatialWasmReady,
   type SpatialWasm,
 } from "./wasm";
+
+export {
+  geomArea,
+  geomBboxClip,
+  geomDifference,
+  geomDistance,
+  geomIntersect,
+  geomIntersects,
+  geomNearestPointOnLine,
+  geomPointInPolygon,
+  geomPointOnFeature,
+  geomUnion,
+  type GeomBounds,
+  type GeomInput,
+  type PointInput,
+  type SurfaceGeometry,
+  type SurfaceInput,
+} from "./geom";
 
 export type Bounds = [number, number, number, number];
 export type Shape = Feature<Exclude<Geometry, { type: "GeometryCollection" }>>;

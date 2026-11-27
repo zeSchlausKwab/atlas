@@ -5,15 +5,15 @@ use atlas_spatial::checks::{check_polygons, validate_authored_polygon};
 use atlas_spatial::fields::{
     compute_density_field, compute_distance_field, extract_contour_bands, extract_contour_lines,
 };
-use atlas_spatial::geo::{self, Intersects};
+use atlas_spatial::geo::{self, Contains, Intersects};
 use atlas_spatial::geojson_io::{
     multipolygon_to_geojson, polygon_to_geojson, Bounds, GeoJsonGeometry,
 };
 use atlas_spatial::grid::{build_grid, GridShape};
 use atlas_spatial::index::{SpatialIndex, SpatialPredicate};
 use atlas_spatial::measure::{
-    convex_hull_geometries, measure_geometry, representative_point, spherical_area_m2,
-    vertex_centroid,
+    closest_point_on_geometry, convex_hull_geometries, measure_geometry, representative_point,
+    spherical_area_m2, vertex_centroid,
 };
 use atlas_spatial::overlay::{
     balanced_union, clip_geometry_by_mask, covers_bounds, overlay_dissolved,
@@ -353,6 +353,28 @@ pub fn point_in_polygon_json(lon: f64, lat: f64, poly_json: &str) -> Result<bool
     let p: GeoJsonGeometry = serde_json::from_str(poly_json).map_err(js_err)?;
     let mp = p.to_multipolygon().map_err(js_err)?;
     Ok(mp.intersects(&geo::Point::new(lon, lat)))
+}
+
+#[wasm_bindgen]
+pub fn point_in_polygon_strict_json(lon: f64, lat: f64, poly_json: &str) -> Result<bool, JsValue> {
+    let p: GeoJsonGeometry = serde_json::from_str(poly_json).map_err(js_err)?;
+    let mp = p.to_multipolygon().map_err(js_err)?;
+    Ok(mp.contains(&geo::Point::new(lon, lat)))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosestPointOutput {
+    distance_m: f64,
+    point: [f64; 2],
+}
+
+#[wasm_bindgen]
+pub fn closest_point_json(lon: f64, lat: f64, geom_json: &str) -> Result<String, JsValue> {
+    let raw: GeoJsonGeometry = serde_json::from_str(geom_json).map_err(js_err)?;
+    let g = raw.to_geo().map_err(js_err)?;
+    let (distance_m, point) = closest_point_on_geometry([lon, lat], &g);
+    serde_json::to_string(&ClosestPointOutput { distance_m, point }).map_err(js_err)
 }
 
 #[wasm_bindgen]

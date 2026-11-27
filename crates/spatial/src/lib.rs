@@ -13,7 +13,10 @@ pub mod overlay;
 
 #[cfg(test)]
 mod tests {
-    use geo::{BooleanOps, Coord, Geometry, Intersects, LineString, MultiPolygon, Point, Polygon};
+    use geo::{
+        BooleanOps, BoundingRect, Contains, Coord, Geometry, Intersects, LineString, MultiPolygon,
+        Point, Polygon,
+    };
 
     use crate::buffer::{bounded_quadrant_steps, buffer_and_dissolve, buffer_geometry, MAX_QUADRANT_STEPS};
     use crate::checks::{check_polygons, validate_authored_polygon};
@@ -331,5 +334,122 @@ mod tests {
         .unwrap();
         assert!(matches!(g, GeoJsonGeometry::Polygon { .. }));
         let _ = (closest_point_on_geometry, Coord { x: 0.0, y: 0.0 });
+    }
+
+    #[test]
+    fn test_strict_point_in_polygon_and_mercator_unit_square_overlay_and_world_clip() {
+        // Strict interior vs inclusive boundary (with hole)
+        let mp = MultiPolygon::new(vec![lake_with_hole()]);
+        // Interior
+        assert!(mp.intersects(&Point::new(0.002, 0.002)));
+        assert!(mp.contains(&Point::new(0.002, 0.002)));
+        // Exterior edge & vertex
+        assert!(mp.intersects(&Point::new(0.0, 0.01)));
+        assert!(!mp.contains(&Point::new(0.0, 0.01)));
+        assert!(mp.intersects(&Point::new(0.0, 0.0)));
+        assert!(!mp.contains(&Point::new(0.0, 0.0)));
+        // Hole boundary
+        assert!(mp.intersects(&Point::new(0.005, 0.01)));
+        assert!(!mp.contains(&Point::new(0.005, 0.01)));
+        // Strict interior of hole
+        assert!(!mp.intersects(&Point::new(0.01, 0.01)));
+        assert!(!mp.contains(&Point::new(0.01, 0.01)));
+        // Outside
+        assert!(!mp.intersects(&Point::new(0.03, 0.03)));
+        assert!(!mp.contains(&Point::new(0.03, 0.03)));
+
+        // Tiny [0..1] Web Mercator unit-square polygons (Vienna chunk scale)
+        let vienna_outer = MultiPolygon::new(vec![rect_polygon([0.544, 0.346, 0.547, 0.348])]);
+        let vienna_inner = MultiPolygon::new(vec![rect_polygon([0.545, 0.3465, 0.546, 0.3475])]);
+        let diff = overlay_dissolved(
+            vec![vienna_outer.clone()],
+            vec![vienna_inner.clone()],
+            OverlayMode::Difference,
+        );
+        assert_eq!(diff.0.len(), 1);
+        assert_eq!(diff.0[0].interiors().len(), 1);
+        assert!(diff.contains(&Point::new(0.5445, 0.347)));
+        assert!(!diff.intersects(&Point::new(0.5455, 0.347)));
+        let rect = diff.bounding_rect().unwrap();
+        assert!(
+            (rect.min().x - 0.544).abs() < 1e-8,
+            "min_x={} err={}",
+            rect.min().x,
+            (rect.min().x - 0.544).abs()
+        );
+        assert!(
+            (rect.max().x - 0.547).abs() < 1e-8,
+            "max_x={} err={}",
+            rect.max().x,
+            (rect.max().x - 0.547).abs()
+        );
+        assert!(
+            (rect.min().y - 0.346).abs() < 1e-8,
+            "min_y={} err={}",
+            rect.min().y,
+            (rect.min().y - 0.346).abs()
+        );
+        assert!(
+            (rect.max().y - 0.348).abs() < 1e-8,
+            "max_y={} err={}",
+            rect.max().y,
+            (rect.max().y - 0.348).abs()
+        );
+
+        // Exact self-difference on Web Mercator unit-square polygon yields empty
+        let empty = overlay_dissolved(
+            vec![vienna_outer.clone()],
+            vec![vienna_outer],
+            OverlayMode::Difference,
+        );
+        assert!(empty.0.is_empty());
+
+        // z14 single-cell scale (~6.1e-5 span) difference
+        let n = 16384.0;
+        let cell_a = MultiPolygon::new(vec![rect_polygon([
+            8900.0 / n,
+            5700.0 / n,
+            8902.0 / n,
+            5702.0 / n,
+        ])]);
+        let cell_b = MultiPolygon::new(vec![rect_polygon([
+            8901.0 / n,
+            5700.0 / n,
+            8902.0 / n,
+            5702.0 / n,
+        ])]);
+        let half = overlay_dissolved(vec![cell_a], vec![cell_b], OverlayMode::Difference);
+        assert_eq!(half.0.len(), 1);
+        let hb = half.bounding_rect().unwrap();
+        assert!(
+            (hb.min().x - 8900.0 / n).abs() < 1e-8,
+            "hb_min_x={} err={}",
+            hb.min().x,
+            (hb.min().x - 8900.0 / n).abs()
+        );
+        assert!(
+            (hb.max().x - 8901.0 / n).abs() < 1e-8,
+            "hb_max_x={} err={}",
+            hb.max().x,
+            (hb.max().x - 8901.0 / n).abs()
+        );
+
+        // World overview bbox clip at ±85° latitude
+        let world_mask = MultiPolygon::new(vec![rect_polygon([-180.0, -85.0, 180.0, 85.0])]);
+        let antarctica = Geometry::Polygon(rect_polygon([0.0, -90.0, 20.0, -80.0]));
+        let clipped = clip_geometry_by_mask(&antarctica, &world_mask).unwrap();
+        let cb = clipped.bounding_rect().unwrap();
+        assert!((cb.min().y - (-85.0)).abs() < 1e-12);
+        assert!((cb.max().y - (-80.0)).abs() < 1e-12);
+        let deep_south = Geometry::Polygon(rect_polygon([0.0, -90.0, 20.0, -86.0]));
+        assert!(clip_geometry_by_mask(&deep_south, &world_mask).is_none());
+
+        // Strict bounding-box invariant: non-binary-exact coords (9.2, 47.2) never drift outside bounds
+        let box_a = MultiPolygon::new(vec![rect_polygon([9.0, 47.0, 9.2, 47.2])]);
+        let box_b = MultiPolygon::new(vec![rect_polygon([8.9, 46.9, 9.2, 47.2])]);
+        let inter = overlay_dissolved(vec![box_a], vec![box_b], OverlayMode::Intersection);
+        let ib = inter.bounding_rect().unwrap();
+        assert!(ib.min().x >= 9.0 && ib.max().x <= 9.2);
+        assert!(ib.min().y >= 47.0 && ib.max().y <= 47.2);
     }
 }

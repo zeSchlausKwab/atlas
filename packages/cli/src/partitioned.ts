@@ -27,7 +27,7 @@ import { mkdir, rm, statfs } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Feature, Polygon as GeoPolygon } from "geojson";
-import booleanIntersects from "@turf/boolean-intersects";
+import { geomIntersects } from "../../spatial/src/geom";
 import { StreamWriter, type BlockWriter } from "./stream-writer";
 import { BlockSpool } from "./block-spool";
 import {
@@ -703,14 +703,14 @@ export async function compilePartitioned(o: PartitionedOptions) {
                   if (
                     s.featureKinds.includes("boundaries") &&
                     feature.properties?.class === 9 &&
-                    booleanIntersects(feature, region)
+                    geomIntersects(feature, region)
                   )
                     await boundaries.add(feature);
                   if (s.search || s.reverse || s.streetNames || s.pois)
                     semantic.addFeatures(fc);
                   if (
                     legacyClasses.includes(Number(feature.properties?.class)) &&
-                    booleanIntersects(feature, region)
+                    geomIntersects(feature, region)
                   )
                     for (const [key, features] of buildFeatures(
                       fc,

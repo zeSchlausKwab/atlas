@@ -1,13 +1,10 @@
-import { area } from "@turf/area";
-import { intersect } from "@turf/intersect";
-import { difference } from "@turf/difference";
-import { union } from "@turf/union";
-import type {
-  Feature,
-  FeatureCollection,
-  Polygon as GeoPolygon,
-  MultiPolygon,
-} from "geojson";
+import type { Feature, Polygon as GeoPolygon, MultiPolygon } from "geojson";
+import {
+  geomArea,
+  geomDifference,
+  geomIntersect,
+  geomUnion,
+} from "../../spatial/src/geom";
 import { familyCatalog } from "../../format/src/families";
 import { project, unproject, type Manifest } from "../../format/src/index";
 import { graphIdentity } from "../../routing/src/composition";
@@ -36,12 +33,6 @@ export interface CoverageRequest {
   sourceIds?: string[];
 }
 type Shape = Feature<GeoPolygon | MultiPolygon>;
-const collection = (
-  features: Shape[],
-): FeatureCollection<GeoPolygon | MultiPolygon> => ({
-  type: "FeatureCollection",
-  features,
-});
 const polygon = (p: Polygon): Shape => ({
   type: "Feature",
   properties: {},
@@ -54,11 +45,9 @@ const box = ([w, s, e, n]: number[]): Shape =>
     [e, n],
     [w, n],
   ]);
-const merge = (a: Shape | null, b: Shape) =>
-  a ? union(collection([a, b]))! : b;
-const overlap = (a: Shape, b: Shape) => intersect(collection([a, b]));
+const overlap = (a: Shape, b: Shape) => geomIntersect(a, b);
 const subtract = (a: Shape, b: Shape | null) =>
-  b ? difference(collection([a, b])) : a;
+  b ? geomDifference(a, b) : a;
 export const COVERAGE_COLORS: Record<CoverageState, string> = {
   local: "#3b7d57",
   remote: "#347da7",
@@ -123,7 +112,7 @@ export function planCoverage(
   )
     throw Error("Choose a verified reference with this routing profile.");
   const identity = reference && graphIdentity(reference.manifest);
-  const shapes: Partial<Record<CoverageState, Shape>> = {},
+  const shapeLists: Partial<Record<CoverageState, Shape[]>> = {},
     providers = [];
   for (const source of candidates) {
     const m = source.manifest,
@@ -164,7 +153,7 @@ export function planCoverage(
       : routing && (!identity || graphIdentity(m) !== identity)
         ? "incompatible"
         : source.location;
-    shapes[state] = merge(shapes[state] ?? null, shape);
+    (shapeLists[state] ??= []).push(shape);
     providers.push({
       id: source.id,
       name: m.name,
@@ -195,14 +184,20 @@ export function planCoverage(
     "incompatible",
     "missing",
   ] as const) {
+    const merged =
+      state === "missing"
+        ? null
+        : shapeLists[state]?.length
+          ? geomUnion(...shapeLists[state]!)
+          : null;
     const shape: Shape | null =
       state === "missing"
         ? remaining
-        : remaining && shapes[state]
-          ? overlap(remaining, shapes[state]!)
+        : remaining && merged
+          ? overlap(remaining, merged)
           : null;
     if (!shape) continue;
-    totals[state] = area(shape);
+    totals[state] = geomArea(shape);
     regions.push({ ...shape, properties: { state, areaM2: totals[state] } });
     remaining = remaining ? subtract(remaining, shape) : null;
   }
@@ -216,7 +211,7 @@ export function planCoverage(
     reference: reference?.id,
     routingIdentity: identity,
     evidence: "verified-manifest-scope" as const,
-    areaM2: area(target),
+    areaM2: geomArea(target),
     totals,
     providers,
     fullArchiveDownloadBytes: [...unique.values()].reduce((a, b) => a + b, 0),

@@ -188,7 +188,9 @@ async function consumer(initial = status([entry('west')])) {
       if (specifier === './composition') return h.exports;
       if (specifier.endsWith('/renderer/src/composition')) return { CompositionMap: Renderer };
       if (specifier.endsWith('/atlas_renderer')) return { initSync: () => {} };
+      if (specifier.endsWith('/spatial/src/wasm')) return { initSpatialWasmSync: () => {} };
       if (specifier === 'atlas-renderer-wasm') return { default: 'AA==' };
+      if (specifier === 'atlas-spatial-wasm') return { default: 'AA==' };
       if (specifier === './bridge') return { PreviewBridge: Bridge };
       if (specifier === './styles.css' || specifier === './napplet-settings') return {};
       return h.imports(specifier);

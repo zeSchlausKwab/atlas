@@ -1,7 +1,7 @@
 import type { Geometry } from "geojson";
-import booleanIntersects from "@turf/boolean-intersects";
 import type { AtlasReader } from "../../format/src/reader";
-import { getSpatialWasmSync } from "../../spatial/src/wasm";
+import { ensureSpatialWasm } from "../../spatial/src/wasm";
+import { geomIntersects } from "../../spatial/src/geom";
 import {
   boxValid,
   geometryBounds,
@@ -447,8 +447,6 @@ export function intersectsGlobal(g: Geometry, bounds: Box) {
     }
   };
   const u = unwrap(g);
-  const wasm = u.type !== "GeometryCollection" ? getSpatialWasmSync() : null;
-  const uJson = wasm ? JSON.stringify(u) : "";
   return splitBounds(bounds).some((b) =>
     [-360, 0, 360].some((d) => {
       const boxPoly = {
@@ -463,9 +461,7 @@ export function intersectsGlobal(g: Geometry, bounds: Box) {
           ],
         ],
       };
-      return wasm
-        ? wasm.geometries_intersect(uJson, JSON.stringify(boxPoly))
-        : booleanIntersects(u, boxPoly);
+      return geomIntersects(u, boxPoly);
     }),
   );
 }
@@ -479,6 +475,7 @@ export async function* readObjects(
   progress?: (s: string) => void,
   q: ObjectQuery = {},
 ) {
+  await ensureSpatialWasm();
   const windows = splitBounds(bounds);
   type PendingItem = {
     row: ObjectRecord;

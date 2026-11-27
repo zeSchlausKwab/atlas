@@ -3,7 +3,7 @@ import type { BlockWriter } from "../../cli/src/stream-writer";
 import type { Block } from "../../format/src";
 import type { AtlasReader } from "../../format/src/reader";
 import { bounds, type Polygon } from "../../offline/src/geometry";
-import booleanIntersects from "@turf/boolean-intersects";
+import { geomIntersects } from "../../spatial/src/geom";
 import type { Polygon as PolygonGeometry } from "geojson";
 import {
   anchorPage,
@@ -37,7 +37,7 @@ export async function* selectedAnchors(
     for (const anchor of await anchorPage(reader, page)) {
       if (!overlaps(anchor.bounds, box)) continue;
       const geometry = await readShape(reader, anchor);
-      if (!booleanIntersects(geometry, outline)) continue;
+      if (!geomIntersects(geometry, outline)) continue;
       // Record pageKey and shape packs only after confirming an intersecting anchor.
       if (!pageRecorded) {
         used(pageKey(page));

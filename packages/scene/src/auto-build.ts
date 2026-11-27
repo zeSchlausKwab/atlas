@@ -5,7 +5,7 @@ import type {
   MultiPolygon,
   Position,
 } from "geojson";
-import booleanIntersects from "@turf/boolean-intersects";
+import { geomIntersects } from "../../spatial/src/geom";
 import { Database } from "bun:sqlite";
 import { createReadStream } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -95,7 +95,7 @@ export function waterRelation(
   if (role === "island") {
     if (!isArea(w)) return;
     if (g.type === "Point")
-      return booleanIntersects(g, w)
+      return geomIntersects(g, w)
         ? "island-marker-in-water-area"
         : undefined;
     if (!isArea(g)) return;
@@ -104,7 +104,7 @@ export function waterRelation(
       if (islandEdges.has(edge)) return "shares-shoreline-segment";
     return;
   }
-  if (g.type === "Point" || !booleanIntersects(g, w)) return;
+  if (g.type === "Point" || !geomIntersects(g, w)) return;
   return isArea(w) ? "intersects-water-area" : "intersects-waterway";
 }
 export function classify(f: Feature): Source | undefined {
@@ -270,7 +270,7 @@ export async function writePbfScene(
       if (!line.trim()) continue;
       const clean = line.charCodeAt(0) === 0x1e ? line.slice(1) : line;
       const a = classify(JSON.parse(clean));
-      if (!a || !booleanIntersects(a.geometry, selection)) continue;
+      if (!a || !geomIntersects(a.geometry, selection)) continue;
       put.run(
         a.id,
         a.role,

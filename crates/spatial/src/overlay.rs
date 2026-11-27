@@ -1,5 +1,8 @@
 use geo::algorithm::orient::{Direction, Orient};
-use geo::{BooleanOps, BoundingRect, Geometry, Intersects, MultiLineString, MultiPoint, MultiPolygon};
+use geo::{
+    BooleanOps, BoundingRect, Geometry, Intersects, MapCoordsInPlace, MultiLineString, MultiPoint,
+    MultiPolygon, Rect,
+};
 use rstar::{RTree, RTreeObject, AABB};
 use serde::Serialize;
 
@@ -7,6 +10,61 @@ use crate::geojson_io::{
     multipolygon_to_geojson, rect_polygon, Bounds, GeoJsonGeometry,
 };
 use crate::measure::spherical_area_m2;
+
+/// Clamps output coordinates to exact mathematical bounding-box limits so fixed-point
+/// `i_overlay` rounding (~1e-9) never pushes clipped vertices outside input bounds.
+fn clamp_multipolygon(mut mp: MultiPolygon<f64>, limit: Rect<f64>) -> MultiPolygon<f64> {
+    let min = limit.min();
+    let max = limit.max();
+    mp.map_coords_in_place(|c| geo::Coord {
+        x: c.x.clamp(min.x, max.x),
+        y: c.y.clamp(min.y, max.y),
+    });
+    mp
+}
+
+fn clamp_geometry(mut geom: Geometry<f64>, limit: Rect<f64>) -> Geometry<f64> {
+    let min = limit.min();
+    let max = limit.max();
+    geom.map_coords_in_place(|c| geo::Coord {
+        x: c.x.clamp(min.x, max.x),
+        y: c.y.clamp(min.y, max.y),
+    });
+    geom
+}
+
+fn union_rect(a: Option<Rect<f64>>, b: Option<Rect<f64>>) -> Option<Rect<f64>> {
+    match (a, b) {
+        (Some(ra), Some(rb)) => Some(Rect::new(
+            geo::Coord {
+                x: ra.min().x.min(rb.min().x),
+                y: ra.min().y.min(rb.min().y),
+            },
+            geo::Coord {
+                x: ra.max().x.max(rb.max().x),
+                y: ra.max().y.max(rb.max().y),
+            },
+        )),
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
+fn intersect_rect(a: Option<Rect<f64>>, b: Option<Rect<f64>>) -> Option<Rect<f64>> {
+    let (ra, rb) = (a?, b?);
+    let min_x = ra.min().x.max(rb.min().x);
+    let min_y = ra.min().y.max(rb.min().y);
+    let max_x = ra.max().x.min(rb.max().x);
+    let max_y = ra.max().y.min(rb.max().y);
+    if min_x <= max_x && min_y <= max_y {
+        Some(Rect::new(
+            geo::Coord { x: min_x, y: min_y },
+            geo::Coord { x: max_x, y: max_y },
+        ))
+    } else {
+        None
+    }
+}
 
 /// Spreads lower 16 bits into even bit positions for 2D Morton Z-order sorting.
 #[inline]
@@ -56,6 +114,10 @@ pub fn balanced_union(polygons: Vec<MultiPolygon<f64>>) -> MultiPolygon<f64> {
         return items.pop().unwrap().1;
     }
 
+    let overall_rect = items
+        .iter()
+        .fold(None, |acc, (_, mp)| union_rect(acc, mp.bounding_rect()));
+
     // Spatially order polygons so neighboring/overlapping shapes merge first.
     items.sort_unstable_by_key(|(k, _)| *k);
     let mut level: Vec<MultiPolygon<f64>> = items.into_iter().map(|(_, mp)| mp).collect();
@@ -74,7 +136,11 @@ pub fn balanced_union(polygons: Vec<MultiPolygon<f64>>) -> MultiPolygon<f64> {
         level = next;
     }
 
-    level.pop().unwrap_or_else(|| MultiPolygon::new(vec![]))
+    let merged = level.pop().unwrap_or_else(|| MultiPolygon::new(vec![]));
+    match overall_rect {
+        Some(limit) if !merged.0.is_empty() => clamp_multipolygon(merged, limit),
+        _ => merged,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +169,8 @@ pub fn overlay_dissolved(
 ) -> MultiPolygon<f64> {
     let a = balanced_union(source);
     let b = balanced_union(target);
+    let ra = a.bounding_rect();
+    let rb = b.bounding_rect();
     match mode {
         OverlayMode::Union => {
             if a.0.is_empty() {
@@ -110,21 +178,33 @@ pub fn overlay_dissolved(
             } else if b.0.is_empty() {
                 a
             } else {
-                a.union(&b)
+                let out = a.union(&b);
+                match union_rect(ra, rb) {
+                    Some(limit) if !out.0.is_empty() => clamp_multipolygon(out, limit),
+                    _ => out,
+                }
             }
         }
         OverlayMode::Intersection => {
             if a.0.is_empty() || b.0.is_empty() {
                 MultiPolygon::new(vec![])
             } else {
-                a.intersection(&b)
+                let out = a.intersection(&b);
+                match intersect_rect(ra, rb) {
+                    Some(limit) if !out.0.is_empty() => clamp_multipolygon(out, limit),
+                    _ => out,
+                }
             }
         }
         OverlayMode::Difference => {
             if a.0.is_empty() || b.0.is_empty() {
                 a
             } else {
-                a.difference(&b)
+                let out = a.difference(&b);
+                match ra {
+                    Some(limit) if !out.0.is_empty() => clamp_multipolygon(out, limit),
+                    _ => out,
+                }
             }
         }
     }
@@ -187,8 +267,12 @@ pub fn overlay_preserve_attributes(
                     .collect();
                 candidates.sort_unstable();
                 for ti in candidates {
-                    let inter = src.intersection(&targets[ti]);
+                    let mut inter = src.intersection(&targets[ti]);
                     if !inter.0.is_empty() {
+                        if let Some(limit) = intersect_rect(Some(rect), targets[ti].bounding_rect())
+                        {
+                            inter = clamp_multipolygon(inter, limit);
+                        }
                         let area = spherical_area_m2(&Geometry::MultiPolygon(inter.clone()));
                         if area > 0.0 {
                             if let Some(geometry) = multipolygon_to_geojson(&inter) {
@@ -215,13 +299,14 @@ pub fn overlay_preserve_attributes(
                     .locate_in_envelope_intersecting(&query)
                     .map(|e| targets[e.index].clone())
                     .collect();
-                let result = if candidates.is_empty() {
+                let mut result = if candidates.is_empty() {
                     src.clone()
                 } else {
                     let mask = balanced_union(candidates);
                     src.difference(&mask)
                 };
                 if !result.0.is_empty() {
+                    result = clamp_multipolygon(result, rect);
                     let area = spherical_area_m2(&Geometry::MultiPolygon(result.clone()));
                     if area > 0.0 {
                         if let Some(geometry) = multipolygon_to_geojson(&result) {
@@ -253,17 +338,19 @@ pub fn clip_geometry_by_mask(
         return None;
     }
     let mask_rect = mask.bounding_rect()?;
-    if let Some(g_rect) = geom.bounding_rect() {
-        if g_rect.max().x < mask_rect.min().x
-            || g_rect.min().x > mask_rect.max().x
-            || g_rect.max().y < mask_rect.min().y
-            || g_rect.min().y > mask_rect.max().y
+    let g_rect = geom.bounding_rect();
+    if let Some(r) = g_rect {
+        if r.max().x < mask_rect.min().x
+            || r.min().x > mask_rect.max().x
+            || r.max().y < mask_rect.min().y
+            || r.min().y > mask_rect.max().y
         {
             return None;
         }
     }
+    let clip_limit = intersect_rect(g_rect, Some(mask_rect)).unwrap_or(mask_rect);
 
-    match geom {
+    let out = match geom {
         Geometry::Point(pt) => {
             if mask.intersects(pt) {
                 Some(Geometry::Point(*pt))
@@ -327,7 +414,8 @@ pub fn clip_geometry_by_mask(
             }
         }
         _ => None,
-    }
+    };
+    out.map(|g| clamp_geometry(g, clip_limit))
 }
 
 /// Checks whether the union of `regions` completely covers `bounds`.

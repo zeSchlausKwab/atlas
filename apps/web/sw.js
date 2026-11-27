@@ -18,6 +18,7 @@ const SHELL = /*__ATLAS_SW_SHELL__*/ [
   "/plugin-worker.js",
   "/wasm/atlas_renderer_bg.wasm",
   "/wasm/atlas_routing_wasm_bg.wasm",
+  "/wasm/atlas_spatial_wasm_bg.wasm",
 ];
 const LAZY = /*__ATLAS_SW_LAZY__*/ [
   "/compose.html",
@@ -27,7 +28,6 @@ const LAZY = /*__ATLAS_SW_LAZY__*/ [
   "/chat-data-worker.js",
   "/chat-code-worker.js",
   "/wasm/quickjs.wasm",
-  "/wasm/atlas_spatial_wasm_bg.wasm",
 ];
 
 self.addEventListener("message", (event) => {

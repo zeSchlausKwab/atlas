@@ -21,8 +21,8 @@ import { rm } from "node:fs/promises";
 import { PagedSearchBuilder } from "../../geocoding/src/paged-build";
 import { STREET_ZOOM } from "../../geocoding/src/paging";
 import { locations, streets } from "../../geocoding/src/index";
-import booleanIntersects from "@turf/boolean-intersects";
 import type { Polygon as GeoPolygon } from "geojson";
+import { geomIntersects } from "../../spatial/src/geom";
 import { StreamWriter } from "../../cli/src/stream-writer";
 import {
   HEADER_SIZE,
@@ -232,7 +232,7 @@ export async function preparePackage(
           emit,
         )) {
           const geometry = await objectGeometry(reader, row, signal);
-          if (geometry && !booleanIntersects(geometry, region)) continue;
+          if (geometry && !geomIntersects(geometry, region)) continue;
           await ow.add({
             id: row.id,
             tags: row.tags,
@@ -257,7 +257,7 @@ export async function preparePackage(
       )) {
         if (!includesAdminLevel(row.tags, s.boundaryMaxAdminLevel)) continue;
         const f = await boundaryFeature(reader, row);
-        if (booleanIntersects(f, region))
+        if (geomIntersects(f, region))
           await boundaries.add({
             ...f,
             properties: { ...f.properties, boundaryRefs: row.relatedIds },
@@ -457,7 +457,7 @@ export async function preparePackage(
               true,
               signal,
             ))
-              if (booleanIntersects(f.geometry!, region)) yield f as MapFeature;
+              if (geomIntersects(f.geometry!, region)) yield f as MapFeature;
           }
           await featureWriter.cell(b.key, selectedFeatures(), signal);
         }

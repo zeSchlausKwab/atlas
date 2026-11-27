@@ -2,8 +2,8 @@ import {
   federationIdentity,
   sameRoutingFederation,
 } from "../../format/src/routing-contract";
-import difference from "@turf/difference";
 import type { Feature, Polygon } from "geojson";
+import { geomDifference } from "../../spatial/src/geom";
 import { link, open, rm } from "node:fs/promises";
 import { StreamWriter } from "../../cli/src/stream-writer";
 import { AtlasReader, FileSource } from "../../format/src/reader";
@@ -135,12 +135,7 @@ export function routingAmendmentSelection(
         `Source has no ${p} routing cells. A routing construction pass is required.`,
       );
   }
-  if (
-    difference({
-      type: "FeatureCollection",
-      features: [region(target), region(source)],
-    })
-  )
+  if (geomDifference(region(target), region(source)))
     throw new Error("Routing source must cover the entire target polygon.");
   return {
     snapshot: source.snapshot,

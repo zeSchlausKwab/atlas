@@ -1,6 +1,6 @@
-import intersect from "@turf/intersect";
-import difference from "@turf/difference";
 import type { Feature, Polygon as GeoPolygon, MultiPolygon } from "geojson";
+import { geomDifference, geomIntersect } from "../../spatial/src/geom";
+import { ensureSpatialWasm } from "../../spatial/src/wasm";
 import { planCoverage, type CoverageSource } from "../../coverage/src/index";
 import { familySelection } from "../../provisioning/src/families";
 import { NO_SIZE_LIMIT } from "../../provisioning/src/capacity";
@@ -47,10 +47,6 @@ const shape = (p: Polygon): Feature<GeoPolygon> => ({
   type: "Feature",
   properties: {},
   geometry: { type: "Polygon", coordinates: [[...p, p[0]!]] },
-});
-const fc = (features: Feature<GeoPolygon | MultiPolygon>[]) => ({
-  type: "FeatureCollection" as const,
-  features,
 });
 const supported = (id: string) =>
   /^(tile:(land|water|roads|railways|buildings|peaks)|routing:(walking|cycling|driving)|raster:[a-zA-Z0-9_.-]+|features:[a-z]+)$/.test(
@@ -105,6 +101,7 @@ export async function planAcquisition(
   signal: AbortSignal,
   report = (_: string) => {},
 ): Promise<AcquisitionPlan> {
+  await ensureSpatialWasm();
   validateAcquisition(request);
   const selected = sources.filter((s) => request.sourceIds.includes(s.id));
   if (selected.length !== new Set(request.sourceIds).size)
@@ -147,11 +144,11 @@ export async function planAcquisition(
       const region = one.regions.features.find(
         (f) => f.properties.state === s.location,
       );
-      if (!region || !intersect(fc([remaining, region]))) continue;
+      if (!region || !geomIntersect(remaining, region)) continue;
       const families = familiesBySource.get(s.id) ?? new Set<string>();
       families.add(c.request.family);
       familiesBySource.set(s.id, families);
-      remaining = difference(fc([remaining, region]));
+      remaining = geomDifference(remaining, region);
     }
   }
   const parts: AcquisitionPart[] = [];
@@ -184,7 +181,7 @@ export async function planAcquisition(
       s.minZoom = m.minZoom;
       s.maxZoom = m.maxZoom;
     }
-    const clip = intersect(fc([shape(request.polygon), shape(s.polygon)]));
+    const clip = geomIntersect(shape(request.polygon), shape(s.polygon));
     if (!clip) continue;
     const polygons =
       clip.geometry.type === "Polygon"
@@ -233,15 +230,13 @@ export async function planAcquisition(
       );
       // Parts already cover contributors. Inspect overlap providers too, without fetching payloads.
       const box = s.manifest.bounds;
-      const clipped = intersect(
-        fc([
-          shape(request.polygon),
-          shape([
-            [box[0], box[1]],
-            [box[2], box[1]],
-            [box[2], box[3]],
-            [box[0], box[3]],
-          ]),
+      const clipped = geomIntersect(
+        shape(request.polygon),
+        shape([
+          [box[0], box[1]],
+          [box[2], box[1]],
+          [box[2], box[3]],
+          [box[0], box[3]],
         ]),
       );
       if (!clipped) continue;

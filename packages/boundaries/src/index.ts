@@ -3,9 +3,9 @@ import {
   geometryPrecision,
   type GeometryPrecision,
 } from "../../format/src/geometry-precision";
-import booleanPointInPolygon from "@turf/boolean-point-in-polygon";
 import type { AtlasReader } from "../../format/src/reader";
-import { getSpatialWasmSync } from "../../spatial/src/wasm";
+import { ensureSpatialWasm } from "../../spatial/src/wasm";
+import { geomPointInPolygon } from "../../spatial/src/geom";
 import {
   geometryBounds,
   geometryIntersects,
@@ -403,7 +403,7 @@ export async function containingBoundaries(
     candidates.push(row);
   }
   const features: MapFeature[] = [];
-  const wasm = getSpatialWasmSync();
+  await ensureSpatialWasm();
   for (let start = 0; start < candidates.length; start += PAGE_CONCURRENCY) {
     signal?.throwIfAborted();
     const batch = candidates.slice(start, start + PAGE_CONCURRENCY);
@@ -412,10 +412,8 @@ export async function containingBoundaries(
     );
     signal?.throwIfAborted();
     for (const f of loaded) {
-      const hit = wasm
-        ? wasm.point_in_polygon_json(point[0], point[1], JSON.stringify(f.geometry))
-        : booleanPointInPolygon(point, f as Feature<Polygon | MultiPolygon>);
-      if (hit) features.push(f);
+      if (geomPointInPolygon(point, f as Feature<Polygon | MultiPolygon>))
+        features.push(f);
     }
   }
   return {

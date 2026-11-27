@@ -1,4 +1,5 @@
 import initCompositionRenderer from "../../../packages/renderer/pkg/atlas_renderer";
+import { ensureSpatialWasm } from "../../../packages/spatial/src/wasm";
 import { closeMapTransport, FIPS_DEFAULT } from "./transport";
 import { serverAddress } from "../../shared/urls";
 import type { RasterLayerViews } from "../../../packages/renderer/src/raster";
@@ -855,9 +856,12 @@ async function openComposition(local?: ByteSource, preserveError = false) {
   el<HTMLInputElement>("offline").checked = false;
   el("render-status").textContent = "Opening map composition…";
   try {
-    await initCompositionRenderer({
-      module_or_path: "/wasm/atlas_renderer_bg.wasm",
-    });
+    await Promise.all([
+      initCompositionRenderer({
+        module_or_path: "/wasm/atlas_renderer_bg.wasm",
+      }),
+      ensureSpatialWasm(),
+    ]);
     const next = await CompositionMap.create(
       el<HTMLCanvasElement>("map"),
       stats,

@@ -3,7 +3,9 @@ import './styles.css';
 import { MAP_LAYERS } from '../../packages/format/src/index';
 import { CompositionMap, type CompositionStats } from '../../packages/renderer/src/composition';
 import { initSync } from '../../packages/renderer/pkg/atlas_renderer';
+import { initSpatialWasmSync } from '../../packages/spatial/src/wasm';
 import wasmBase64 from 'atlas-renderer-wasm';
+import spatialWasmBase64 from 'atlas-spatial-wasm';
 import { PreviewBridge, type ConsumerStatus, type PreviewUpdate } from './bridge';
 import { MapComposition } from './composition';
 
@@ -119,6 +121,7 @@ async function start() {
     if (closed) return;
     // Embedded bytes initialize WASM before CompositionMap's shared loader is called.
     initSync({ module: Uint8Array.from(atob(wasmBase64), c => c.charCodeAt(0)) });
+    initSpatialWasmSync({ module: Uint8Array.from(atob(spatialWasmBase64), c => c.charCodeAt(0)) });
     if (closed || run !== generation) return;
     let created: CompositionMap | undefined;
     const current = () => !closed && run === generation && created !== undefined && map === created;

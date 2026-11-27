@@ -1,6 +1,5 @@
-import difference from "@turf/difference";
-import intersects from "@turf/boolean-intersects";
 import type { Feature, Polygon, MultiPolygon } from "geojson";
+import { geomDifference, geomIntersects } from "../../spatial/src/geom";
 import {
   MAP_LAYERS,
   project,
@@ -113,10 +112,7 @@ export function planComposition(
       if (!has) continue;
       const whole = coverageOf(source.manifest);
       const coverage = claimed.length
-        ? difference({
-            type: "FeatureCollection",
-            features: [whole, ...claimed],
-          })
+        ? geomDifference(whole, ...claimed)
         : whole;
       if (coverage) result.push({ source: source.id, channel, coverage });
       claimed.push(whole);
@@ -148,7 +144,7 @@ export class CoveredTiles {
         (b.y! + 1) / n,
       );
       return (layer ? [this.parts.get(layer)] : [...this.parts.values()]).some(
-        (p) => p && intersects(p, cell),
+        (p) => p && geomIntersects(p, cell),
       );
     });
   }
@@ -169,7 +165,7 @@ export class CoveredTiles {
           layer
             ? [this.parts.get(layer)]
             : args[5].map((l) => this.parts.get(l))
-        ).some((mask) => mask && intersects(mask, cell));
+        ).some((mask) => mask && geomIntersects(mask, cell));
       },
     };
   }

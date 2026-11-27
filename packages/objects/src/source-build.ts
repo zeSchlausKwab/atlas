@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { BlockWriter } from "../../cli/src/stream-writer";
 import type { Polygon } from "geojson";
-import booleanIntersects from "@turf/boolean-intersects";
+import { geomIntersects } from "../../spatial/src/geom";
 import { measuredProgress } from "../../provisioning/src/compiler-progress";
 import { ObjectWriter } from "./build";
 import type { ObjectStaging } from "./staging";
@@ -89,7 +89,7 @@ export async function writeSourceObjects(
           );
           const kind = v.id.split("/")[0]!;
           input.encountered[kind] = (input.encountered[kind] ?? 0) + 1;
-          if (!region || !v.geometry || booleanIntersects(v.geometry, region))
+          if (!region || !v.geometry || geomIntersects(v.geometry, region))
             await objects.add(v);
           else input.omitted++;
           input.lastCell = cell;

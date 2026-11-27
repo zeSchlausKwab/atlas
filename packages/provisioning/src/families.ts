@@ -1,5 +1,5 @@
-import difference from "@turf/difference";
 import type { Feature, Polygon } from "geojson";
+import { geomDifference } from "../../spatial/src/geom";
 import {
   MAP_LAYERS,
   TRANSPORT_MODES,
@@ -143,10 +143,7 @@ export function coversCapabilities(
       geometry: { type: "Polygon", coordinates: [[...p, p[0]!]] },
     };
   };
-  return !difference({
-    type: "FeatureCollection",
-    features: [shape(target), shape(source)],
-  });
+  return !geomDifference(shape(target), shape(source));
 }
 
 export function capabilityChoices(m: Manifest) {

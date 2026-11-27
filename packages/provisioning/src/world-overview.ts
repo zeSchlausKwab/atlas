@@ -1,6 +1,5 @@
 import { mkdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
-import bboxClip from "@turf/bbox-clip";
 import type {
   Feature,
   FeatureCollection,
@@ -8,6 +7,7 @@ import type {
   MultiPolygon,
   Point,
 } from "geojson";
+import { geomBboxClip } from "../../spatial/src/geom";
 import { BoundaryWriter } from "../../boundaries/src/build";
 import { StreamWriter } from "../../cli/src/stream-writer";
 import { oceanTiles } from "../../cli/src/ocean-tiles";
@@ -136,10 +136,8 @@ export function clipWorld(data: FeatureCollection<Polygon | MultiPolygon>) {
       !["Polygon", "MultiPolygon"].includes(feature.geometry.type)
     )
       throw Error("Expected polygon input");
-    const clipped = bboxClip(feature, BOUNDS) as Feature<
-      Polygon | MultiPolygon
-    >;
-    if (clipped.geometry.coordinates.length) features.push(clipped);
+    const clipped = geomBboxClip(feature, BOUNDS);
+    if (clipped) features.push(clipped);
   }
   return { type: "FeatureCollection" as const, features };
 }

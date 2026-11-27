@@ -9,9 +9,9 @@ import {
   RELEASE_SYNC,
   type QuickJSWASMModule,
 } from "quickjs-emscripten";
-import { area } from "@turf/area";
-import { booleanIntersects } from "@turf/boolean-intersects";
 import type { FeatureCollection } from "geojson";
+import { ensureSpatialWasm } from "../../spatial/src/wasm";
+import { geomArea, geomIntersects } from "../../spatial/src/geom";
 import { validateDrawing } from "./geometry";
 
 export const DEFAULT_SANDBOX_LIMITS = {
@@ -100,7 +100,7 @@ export async function runCode(
     Math.floor(limits.maxReturnBytes ?? DEFAULT_SANDBOX_LIMITS.maxReturnBytes),
   );
 
-  const engine = await load();
+  const [engine] = await Promise.all([load(), ensureSpatialWasm()]);
   const runtime = engine.newRuntime();
   runtime.setMemoryLimit(memoryLimitBytes);
   runtime.setMaxStackSize(maxStackSizeBytes);
@@ -170,8 +170,8 @@ export async function runCode(
       emitted = true;
     });
 
-    bind("__area", area);
-    bind("__intersects", booleanIntersects);
+    bind("__area", geomArea);
+    bind("__intersects", geomIntersects);
 
     const setup = vm.unwrapResult(
       vm.evalCode(`

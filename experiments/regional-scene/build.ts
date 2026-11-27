@@ -5,9 +5,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Feature, FeatureCollection, Geometry, Position } from "geojson";
 import geojsonvt from "geojson-vt";
-import { booleanIntersects } from "@turf/boolean-intersects";
-import { nearestPointOnLine } from "@turf/nearest-point-on-line";
-import { pointOnFeature } from "@turf/point-on-feature";
+import {
+  geomIntersects,
+  geomNearestPointOnLine,
+  geomPointOnFeature,
+} from "../../packages/spatial/src/geom";
 import { areas, bounds, osmId, selected } from "./selection";
 import { recipe } from "../river-reach/fixture";
 import {
@@ -271,7 +273,7 @@ export async function buildRegion(
       for (const [key, f] of retained) {
         const [, role] = selected[key],
           id = osmId(key);
-        const anchor = pointOnFeature(f).geometry.coordinates;
+        const anchor = geomPointOnFeature(f)!.geometry.coordinates;
         entities.set(key, {
           id,
           name: f.properties.name || role,
@@ -288,10 +290,10 @@ export async function buildRegion(
         const distance = Math.min(
           ...waterEdges.map(
             (coordinates) =>
-              nearestPointOnLine(
+              geomNearestPointOnLine(
                 { type: "LineString", coordinates },
                 subject.anchor,
-                { units: "meters" },
+                "meters",
               ).properties.dist,
           ),
         );
@@ -335,7 +337,7 @@ export async function buildRegion(
             for (const river of keys.filter(
               (k) => selected[k][1] === "river centerline",
             )) {
-              if (booleanIntersects(retained.get(b)!, retained.get(river)!))
+              if (geomIntersects(retained.get(b)!, retained.get(river)!))
                 page.facts.push({
                   from: osmId(b),
                   relation: "bridge-footprint-intersects-river-centerline",

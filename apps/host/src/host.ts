@@ -22,6 +22,7 @@ import {
   stopAdminEvents,
 } from "./host-events";
 import { reportHostError, reportHostNotice } from "./host-toast";
+import { ensureSpatialWasm } from "../../../packages/spatial/src/wasm";
 import type { CatalogEntry } from "../../../packages/operations/src/registry";
 
 const el = (id: string) => document.getElementById(`host-${id}`)!;
@@ -232,6 +233,7 @@ async function activateTab(tabId: string, hashId = "") {
 async function bootConsole() {
   setWorkbenchDisabled(false);
   startAdminEvents();
+  await ensureSpatialWasm();
   if (!consoleBooted) {
     consoleBooted = true;
     await startBuilder({ lazyPreview: activeHostTab() !== "prepare" });
