@@ -10,9 +10,13 @@ import {
   installChatSessionPool,
   type ChatQuotaOptions,
 } from "./api";
+import type { AdminAccess } from "./admin-access";
+import type { MapAccessStore } from "./map-access";
 
 export interface LibraryHandleOptions extends ServePackageOptions {
   remoteAddress?: string;
+  /** True only when invoked via an already-authenticated `/admin/maps/*` route. */
+  internalAdmin?: boolean;
 }
 
 /** A small bounded pool. Range downloads stream independently of compute engines. */
@@ -32,6 +36,8 @@ export class HostedLibrary {
     private preparations: Preparations,
     private createEngine: (reader: AtlasReader) => AtlasEngine,
     private readonly chatQuotas?: ChatQuotaOptions,
+    private readonly mapAccess?: MapAccessStore,
+    private readonly adminAccess?: AdminAccess,
   ) {
     preparations.beforeDelete = (id) => this.remove(id);
   }
@@ -82,6 +88,60 @@ export class HostedLibrary {
       this.preparations.jobs.get(id)?.served === false
     )
       return new Response("Map not found", { status: 404 });
+    const isPrivate = Boolean(this.mapAccess?.isPrivate(id));
+    const applyPrivateHeaders = (response: Response): Response => {
+      if (!isPrivate || !this.mapAccess) return response;
+      const existing: Record<string, string> = {};
+      response.headers.forEach((value, key) => {
+        existing[key] = value;
+      });
+      const merged = this.mapAccess.privateHeaders(existing);
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(merged)) {
+        headers.set(k, v);
+      }
+      const nullBody = response.status === 204 || response.status === 304;
+      return new Response(nullBody ? null : response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    };
+    const bypassPrivate =
+      options.internalAdmin === true ||
+      Boolean(options.remoteAddress?.startsWith("fips:"));
+    if (isPrivate && !bypassPrivate && this.mapAccess) {
+      const explicitAdmin = this.adminAccess?.authRequired
+        ? this.adminAccess
+        : undefined;
+      const check = this.mapAccess.canAccessRequest(
+        id,
+        request,
+        options.remoteAddress,
+        explicitAdmin,
+      );
+      if (!check.allowed) {
+        const hasAuth = Boolean(request.headers.get("Authorization")?.trim());
+        if (!hasAuth) {
+          return Response.json(
+            { error: "Authentication required for private map" },
+            {
+              status: 401,
+              headers: this.mapAccess.privateHeaders({
+                "WWW-Authenticate": "Bearer, Nostr",
+              }),
+            },
+          );
+        }
+        return Response.json(
+          { error: "Access denied for private map" },
+          {
+            status: 403,
+            headers: this.mapAccess.privateHeaders(),
+          },
+        );
+      }
+    }
     try {
       const source = await this.source(id);
       if (
@@ -91,10 +151,12 @@ export class HostedLibrary {
         return new Response("Map not found", { status: 404 });
       await source.assertUnchanged();
       if (match[2] === ".atlas")
-        return servePackage(request, source, source.etag, {
-          cors: options.cors,
-          allowOrigin: options.allowOrigin,
-        });
+        return applyPrivateHeaders(
+          servePackage(request, source, source.etag, {
+            cors: options.cors,
+            allowOrigin: options.allowOrigin,
+          }),
+        );
       const memberId = match[3],
         engineId = memberId ? `${id}:${memberId}` : id;
       let entry = this.engines.get(engineId);
@@ -102,9 +164,11 @@ export class HostedLibrary {
         if (this.engines.size >= 4) {
           const idle = [...this.engines].find(([, v]) => !v.busy);
           if (!idle)
-            return new Response("Compute pool busy; retry shortly.", {
-              status: 429,
-            });
+            return applyPrivateHeaders(
+              new Response("Compute pool busy; retry shortly.", {
+                status: 429,
+              }),
+            );
           this.engines.delete(idle[0]);
           void idle[1].value
             .then((old) => {
@@ -169,12 +233,16 @@ export class HostedLibrary {
           url.pathname = url.pathname.replace(`/members/${memberId}/`, "/");
           request = new Request(url, request);
         }
-        return await (await entry.value).api(request, options.remoteAddress);
+        return applyPrivateHeaders(
+          await (await entry.value).api(request, options.remoteAddress),
+        );
       } finally {
         entry.busy--;
       }
     } catch (e) {
-      return Response.json({ error: String(e) }, { status: 503 });
+      return applyPrivateHeaders(
+        Response.json({ error: String(e) }, { status: 503 }),
+      );
     }
   }
   async applyPolicy(disabledIds: Iterable<string>) {

@@ -6,6 +6,7 @@ import {
   parseAnnouncement,
   relayUrl,
   watchMaps,
+  watchMapsFiltered,
 } from "../../packages/hashtree/src/discovery";
 import {
   getFipsClient,
@@ -22,6 +23,13 @@ import {
   planCoverage,
   type CoverageRequest,
 } from "../../packages/coverage/src/index";
+import {
+  planContribution,
+  type ContributionPreset,
+  type ContributionSource,
+  type ContributionStrategy,
+  type LocalPbfInfo,
+} from "../../packages/coverage/src/contribute";
 import { inspectRouting } from "../../packages/coverage/src/routing-inspection";
 import {
   TRANSPORT_MODES,
@@ -36,11 +44,16 @@ import {
 } from "./admin-access";
 import { validateOutboundUrl, type SsrfValidationOptions } from "./ssrf";
 import type { ArchiveUploads, ArchiveUpload } from "./archive-uploads";
+import { readStorage } from "./storage";
 
 interface Peer {
   url: string;
   pubkey: string;
   error?: string;
+}
+interface CommunityRelayConfig {
+  enabled: boolean;
+  relays: string[];
 }
 interface Mirror {
   id: string;
@@ -52,12 +65,40 @@ interface Mirror {
   jobId?: string;
 }
 type Entry = AcquisitionPin;
+type CommunityEntry = Entry & {
+  trust: "community";
+  sourceSha256?: string;
+  sourceDate?: string;
+  canMirror: boolean;
+};
+
+const CONTRIBUTION_STRATEGIES: readonly ContributionStrategy[] = [
+  "balanced",
+  "fill-gaps",
+  "mirror-fragile",
+  "upgrade-stale",
+];
+const CONTRIBUTION_PRESETS: readonly ContributionPreset[] = [
+  "display",
+  "routing",
+  "navigation",
+  "full",
+];
+const EUROPE_SCOPE_BOUNDS: [number, number, number, number] = [-25, 34, 45, 72];
+const WORLD_SCOPE_BOUNDS: [number, number, number, number] = [-180, -85, 180, 85];
+const GIB = 1024 ** 3;
 
 export interface FederationOptions {
   /** Allow loopback/RFC1918/link-local peers (for local testing only). */
   allowPrivatePeers?: boolean;
   /** Optional custom DNS resolver for SSRF validation in tests. */
   resolveHost?: SsrfValidationOptions["resolveHost"];
+  /** Verified local OSM PBFs available to build new volunteer chunks. */
+  localPbfs?: () => LocalPbfInfo[] | Promise<LocalPbfInfo[]>;
+  /** Directory whose filesystem free space is checked for contribution planning. */
+  storageDir?: string;
+  /** Default Nostr discovery relays used when community relays are enabled without custom URLs. */
+  defaultRelays?: () => string[];
 }
 
 const json = (data: unknown, status = 200) =>
@@ -68,6 +109,9 @@ const json = (data: unknown, status = 200) =>
 export class Federation {
   onChange?: (reason: string, immediate?: boolean) => void;
   private peers: Peer[] = [];
+  private community: CommunityRelayConfig = { enabled: false, relays: [] };
+  private communityEntries = new Map<string, CommunityEntry>();
+  private freeDiskBytes?: number;
   private acquisitions!: Acquisitions;
   private entries = new Map<string, Entry>();
   private readers = new Map<string, AtlasReader>();
@@ -101,6 +145,26 @@ export class Federation {
     const f = new Federation(directory, access, local, uploads, options);
     if (await Bun.file(join(directory, "peers.json")).exists())
       f.peers = await Bun.file(join(directory, "peers.json")).json();
+    if (await Bun.file(join(directory, "community-relays.json")).exists()) {
+      try {
+        const saved = (await Bun.file(
+          join(directory, "community-relays.json"),
+        ).json()) as Partial<CommunityRelayConfig>;
+        f.community = {
+          enabled: saved?.enabled === true,
+          relays: Array.isArray(saved?.relays)
+            ? saved.relays
+                .filter((r): r is string => typeof r === "string")
+                .slice(0, 4)
+            : [],
+        };
+      } catch {
+        f.community = { enabled: false, relays: [] };
+      }
+    }
+    f.freeDiskBytes = (
+      await readStorage(options.storageDir ?? directory).catch(() => undefined)
+    )?.availableBytes;
     for (const name of await readdir(directory))
       if (/^mirror-[a-f0-9-]{36}\.json$/.test(name)) {
         const m: Mirror = await Bun.file(join(directory, name)).json();
@@ -112,6 +176,10 @@ export class Federation {
       (id, path, name, force) => uploads.importPrepared(id, path, name, force),
     );
     return f;
+  }
+  private effectiveCommunityRelays(): string[] {
+    if (this.community.relays.length > 0) return [...this.community.relays];
+    return [...new Set(this.options.defaultRelays?.() ?? [])].slice(0, 4);
   }
   private ssrfOptions(protocols: readonly string[]): SsrfValidationOptions {
     return {
@@ -448,6 +516,90 @@ export class Federation {
         }
       }
 
+      const nextCommunity = new Map<string, CommunityEntry>();
+      if (this.community.enabled) {
+        for (const relay of this.effectiveCommunityRelays()) {
+          if (this.closing) {
+            disposeStaged();
+            return;
+          }
+          try {
+            await validateOutboundUrl(relay, this.ssrfOptions(["ws:", "wss:"]));
+            const scanSignal = AbortSignal.any([
+              this.lifetime.signal,
+              AbortSignal.timeout(10_000),
+            ]);
+            const runScan = async (
+              filter: Parameters<typeof watchMapsFiltered>[1],
+            ) => {
+              const ready = Promise.withResolvers<void>();
+              void ready.promise.catch(() => {});
+              const onAbort = () => ready.reject(scanSignal.reason);
+              scanSignal.addEventListener("abort", onAbort, { once: true });
+              let handle: { close: () => void } | undefined;
+              try {
+                scanSignal.throwIfAborted();
+                handle = await watchMapsFiltered(
+                  relay,
+                  filter,
+                  (offer, event, meta) => {
+                    const id = `community:${event.pubkey}:${offer.id}`;
+                    if (nextCommunity.size >= 100 && !nextCommunity.has(id))
+                      return;
+                    nextCommunity.set(id, {
+                      id,
+                      offer,
+                      manifest: offer.manifest,
+                      location: "remote",
+                      verified: true,
+                      bytes: offer.bytes,
+                      root: offer.hashtree?.root,
+                      publisher: event.pubkey,
+                      trust: "community",
+                      sourceSha256: meta.epoch ?? offer.manifest.source?.sha256,
+                      sourceDate:
+                        meta.sourceDate ??
+                        offer.manifest.source?.extraction?.sourceDate,
+                      canMirror: Boolean(offer.hashtree),
+                    });
+                  },
+                  scanSignal,
+                  undefined,
+                  undefined,
+                  {
+                    ready: () => ready.resolve(),
+                    withdrawn: (offerId, pubkey) => {
+                      nextCommunity.delete(`community:${pubkey}:${offerId}`);
+                    },
+                  },
+                );
+                await ready.promise;
+              } finally {
+                scanSignal.removeEventListener("abort", onAbort);
+                handle?.close();
+              }
+            };
+            // Query both regional (`#t: atlas-map`) and global (`atlas-global`) community maps concurrently.
+            await Promise.allSettled([
+              runScan({
+                mode: "community",
+                limit: 100,
+                maxEvents: 100,
+              }),
+              runScan({
+                mode: "community",
+                bounds: WORLD_SCOPE_BOUNDS,
+                includeGlobal: true,
+                limit: 100,
+                maxEvents: 100,
+              }),
+            ]);
+          } catch {
+            /* Gracefully tolerate unreachable/slow community relays. */
+          }
+        }
+      }
+
       if (this.closing) {
         disposeStaged();
         return;
@@ -456,6 +608,12 @@ export class Federation {
       // Atomically swap live entries & readers, then dispose superseded readers.
       this.entries = nextEntries;
       this.readers = nextReaders;
+      this.communityEntries = this.community.enabled ? nextCommunity : new Map();
+      this.freeDiskBytes = (
+        await readStorage(this.options.storageDir ?? this.directory).catch(
+          () => undefined,
+        )
+      )?.availableBytes;
       const retained = new Set(nextReaders.values());
       for (const oldReader of previousReaders.values()) {
         if (!retained.has(oldReader)) oldReader.dispose();
@@ -492,6 +650,12 @@ export class Federation {
         root: offer.hashtree!.root,
       })),
       acquisitions: this.acquisitions.view(),
+      community: {
+        enabled: this.community.enabled,
+        relays: this.effectiveCommunityRelays(),
+        count: this.communityEntries.size,
+      },
+      freeDiskBytes: this.freeDiskBytes,
       refreshing: !!this.work,
       status: this.status,
     };
@@ -561,10 +725,42 @@ export class Federation {
   ): Promise<Response> {
     if (this.download)
       throw Error("A mirror download is already running. Pause it first.");
-    const entry = this.entries.get(id);
+    const trusted = this.entries.get(id);
+    const community = trusted ? undefined : this.communityEntries.get(id);
+    const entry = trusted ?? community;
     if (!entry?.verified || !entry.offer || !entry.publisher)
       throw Error("Refresh and choose a verified remote map.");
     await this.validateOfferProviders(entry.offer);
+    if (community && entry.offer.hashtree) {
+      // Verify unpinned community offer manifest via Hashtree on demand before mirroring.
+      const reader = new AtlasReader(
+        new HashtreeSource(entry.offer.url, entry.offer.hashtree, entry.offer.api, {
+          memoryBytes: 512 * 1024,
+          requestTimeoutMs: entry.offer.hashtree.fips?.length
+            ? FIPS_REQUEST_TIMEOUT_MS
+            : undefined,
+          fetchFipsBlob: (hash, providers, signal) =>
+            getFipsClient().fetchBlob(hash, providers, signal),
+        }),
+        undefined,
+        { directoryBudget: 1024 ** 2 },
+      );
+      const dispose = () => reader.dispose();
+      this.lifetime.signal.addEventListener("abort", dispose, { once: true });
+      const timer = setTimeout(
+        dispose,
+        entry.offer.hashtree.fips?.length ? FIPS_REQUEST_TIMEOUT_MS : 30000,
+      );
+      try {
+        this.lifetime.signal.throwIfAborted();
+        await reader.open();
+        verifyPublishedMap(entry.offer, reader);
+      } finally {
+        clearTimeout(timer);
+        this.lifetime.signal.removeEventListener("abort", dispose);
+        reader.dispose();
+      }
+    }
     const existing = [...this.mirrors.values()].find(
       (m) => m.offer.hashtree!.root === entry.root,
     );
@@ -679,7 +875,14 @@ export class Federation {
       const action = new URL(request.url).pathname.slice(
         "/admin/federation".length,
       );
-      if (request.method === "GET" && action === "") return json(this.view());
+      if (request.method === "GET" && action === "") {
+        this.freeDiskBytes = (
+          await readStorage(this.options.storageDir ?? this.directory).catch(
+            () => undefined,
+          )
+        )?.availableBytes;
+        return json(this.view());
+      }
       const file = /^\/area-file\/([a-f0-9-]{36})$/.exec(action);
       if (request.method === "GET" && file)
         return new Response(this.acquisitions.file(file[1]!), {
@@ -693,6 +896,156 @@ export class Federation {
       const body = JSON.parse(
         new TextDecoder().decode(await limitedBody(request, 16384)),
       );
+      if (action === "/community-relays") {
+        if (typeof body?.enabled !== "boolean")
+          throw Error("Choose whether community relays are enabled.");
+        let relays = this.community.relays;
+        if (body.relays !== undefined) {
+          if (
+            !Array.isArray(body.relays) ||
+            body.relays.length > 4 ||
+            body.relays.some((r: unknown) => typeof r !== "string")
+          )
+            throw Error("Choose at most 4 community relay URLs.");
+          const normalized: string[] = [];
+          for (const raw of body.relays as string[]) {
+            const validated = await this.validatePeerUrl(raw);
+            if (!validated.isRelay)
+              throw Error("Community relays must be ws:// or wss:// URLs.");
+            if (!normalized.includes(validated.url))
+              normalized.push(validated.url);
+          }
+          relays = normalized;
+        }
+        this.community = { enabled: body.enabled, relays };
+        await this.save("community-relays.json", this.community);
+        if (!this.community.enabled) {
+          this.communityEntries.clear();
+        }
+        this.onChange?.("community-relays", true);
+        if (this.community.enabled && !this.work && !this.inspecting) {
+          this.refresh();
+        }
+        return json(this.view());
+      }
+      if (action === "/contribute") {
+        let budgetBytes: number;
+        if (body?.budgetBytes !== undefined) {
+          if (
+            typeof body.budgetBytes !== "number" ||
+            !Number.isFinite(body.budgetBytes) ||
+            body.budgetBytes < 0
+          )
+            throw Error("budgetBytes must be a non-negative finite number.");
+          budgetBytes = Math.round(body.budgetBytes);
+        } else if (body?.budgetGb !== undefined) {
+          if (
+            typeof body.budgetGb !== "number" ||
+            !Number.isFinite(body.budgetGb) ||
+            body.budgetGb < 0
+          )
+            throw Error("budgetGb must be a non-negative finite number.");
+          budgetBytes = Math.round(body.budgetGb * GIB);
+        } else {
+          throw Error("Provide budgetGb or budgetBytes.");
+        }
+        const strategy: ContributionStrategy = body?.strategy ?? "balanced";
+        if (!CONTRIBUTION_STRATEGIES.includes(strategy))
+          throw Error("Invalid contribution strategy.");
+        const preset: ContributionPreset = body?.preset ?? "navigation";
+        if (!CONTRIBUTION_PRESETS.includes(preset))
+          throw Error("Invalid contribution preset.");
+        let families: string[] | undefined;
+        if (body?.families !== undefined) {
+          if (
+            !Array.isArray(body.families) ||
+            body.families.length > 64 ||
+            body.families.some(
+              (f: unknown) => typeof f !== "string" || !f.trim(),
+            )
+          )
+            throw Error("Invalid families filter.");
+          families = body.families as string[];
+        }
+        const scope = body?.scope as
+          | "viewport"
+          | "polygon"
+          | "europe"
+          | "world"
+          | undefined;
+        if (
+          scope !== undefined &&
+          !["viewport", "polygon", "europe", "world"].includes(scope)
+        )
+          throw Error("Invalid contribution scope.");
+        let scopeBounds = body?.scopeBounds as
+          | [number, number, number, number]
+          | undefined;
+        let scopePolygon = body?.scopePolygon as
+          | [number, number][]
+          | undefined;
+        if (scope === "europe") {
+          scopeBounds = EUROPE_SCOPE_BOUNDS;
+          scopePolygon = undefined;
+        } else if (scope === "world") {
+          scopeBounds = WORLD_SCOPE_BOUNDS;
+          scopePolygon = undefined;
+        } else if (scope === "viewport") {
+          scopePolygon = undefined;
+        }
+        const targetEpoch =
+          typeof body?.targetEpoch === "string" && body.targetEpoch.trim()
+            ? body.targetEpoch.trim()
+            : undefined;
+        const maxChunkBytes =
+          body?.maxChunkBytes !== undefined
+            ? Number(body.maxChunkBytes)
+            : undefined;
+        const freeDiskBytes = (
+          await readStorage(this.options.storageDir ?? this.directory).catch(
+            () => undefined,
+          )
+        )?.availableBytes;
+        this.freeDiskBytes = freeDiskBytes;
+        const localPbfs = (await this.options.localPbfs?.()) ?? [];
+        const sources: ContributionSource[] = [];
+        for (const e of this.entries.values()) {
+          sources.push({
+            ...e,
+            trust: e.location === "local" ? "local" : "trusted",
+            sourceSha256: e.manifest.source?.sha256,
+            sourceDate: e.manifest.source?.extraction?.sourceDate,
+            canMirror: Boolean(e.offer && e.verified),
+          });
+        }
+        if (body?.includeCommunity !== false && this.community.enabled) {
+          for (const c of this.communityEntries.values()) {
+            sources.push(c);
+          }
+        }
+        const plan = planContribution(
+          {
+            budgetBytes,
+            freeDiskBytes,
+            strategy,
+            preset,
+            ...(families?.length ? { families } : {}),
+            ...(scopeBounds ? { scopeBounds } : {}),
+            ...(scopePolygon ? { scopePolygon } : {}),
+            ...(targetEpoch ? { targetEpoch } : {}),
+            ...(maxChunkBytes !== undefined ? { maxChunkBytes } : {}),
+          },
+          sources,
+          localPbfs,
+        );
+        return json({
+          plan,
+          freeDiskBytes,
+          localPbfs,
+          communityEnabled: this.community.enabled,
+          communityRelays: this.effectiveCommunityRelays(),
+        });
+      }
       if (action === "/area-plan") {
         if (this.work) throw Error("Wait for source verification to finish.");
         const id = await this.acquisitions.create(body, [

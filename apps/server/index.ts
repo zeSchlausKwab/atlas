@@ -6,6 +6,12 @@ import { limitedBody } from "./request-body";
 import { MapDiscovery, type DiscoveryPeerData } from "./discovery";
 import type { MapOffer } from "../../packages/format/src/catalog";
 import { SourceCache } from "./source-cache";
+import { verifiedSources } from "./verified-sources";
+import { cachedSourceDate } from "../../packages/provisioning/src/cached-build";
+import {
+  MapAccessStore,
+  type SanitizedMapAccessPolicy,
+} from "./map-access";
 import {
   adminAccess,
   ADMIN_DENIED,
@@ -144,13 +150,33 @@ sourceCache.onChange = (reason, immediate) => {
 sourceCache.beforeDelete = (id) => preparations.assertSourceUnused(id);
 sourceCache.startQueue();
 
-const library = new HostedLibrary(preparations, (reader) => {
-  const child = new AtlasEngine(reader, routingWasmLoader);
-  for (const p of plugins) child.registry.register(p.plugin, p.implementation);
-  for (const id of policy.disabledIds())
-    if (child.registry.describe(id)) child.registry.setEnabled(id, false);
-  return child;
-});
+const mapAccess = await MapAccessStore.open(
+  resolve(dataDir, "map-access.json"),
+  resolve(dataDir, "map-access.secret"),
+  {
+    onChange: (mapId) => {
+      eventBus.emit("discovery", {
+        reason: "access",
+        id: mapId,
+        immediate: true,
+      });
+    },
+  },
+);
+
+const library = new HostedLibrary(
+  preparations,
+  (reader) => {
+    const child = new AtlasEngine(reader, routingWasmLoader);
+    for (const p of plugins) child.registry.register(p.plugin, p.implementation);
+    for (const id of policy.disabledIds())
+      if (child.registry.describe(id)) child.registry.setEnabled(id, false);
+    return child;
+  },
+  undefined,
+  mapAccess,
+  access,
+);
 onPolicyChange = () => {
   void library.applyPolicy(policy.disabledIds()).catch(console.error);
 };
@@ -186,6 +212,7 @@ const discovery = await MapDiscovery.open(
   resolve(dataDir, "hashtree"),
   access,
   allServedMaps,
+  { mapAccess },
 );
 discovery.onChange = (reason, immediate) => {
   eventBus.emit("discovery", { reason, immediate });
@@ -196,6 +223,19 @@ const federation = await Federation.open(
   access,
   allServedMaps,
   archiveUploads,
+  {
+    localPbfs: async () =>
+      (await verifiedSources(sourceCache.directory)).map((s) => ({
+        id: s.id,
+        kind: s.kind,
+        name: s.name,
+        sha256: s.sha256,
+        bytes: s.bytes,
+        sourceDate: cachedSourceDate(s),
+      })),
+    storageDir: dataDir,
+    defaultRelays: () => discovery.relayUrls,
+  },
 );
 federation.onChange = (reason, immediate) => {
   eventBus.emit("federation", { reason, immediate });
@@ -204,6 +244,7 @@ federation.onChange = (reason, immediate) => {
 const releaseLibrary = preparations.beforeDelete;
 preparations.beforeDelete = async (id) => {
   await discovery.remove(id);
+  await mapAccess.removeMap(id);
   await releaseLibrary?.(id);
 };
 
@@ -215,12 +256,16 @@ const fips = await FipsHosting.open({
   origin: publicOrigin,
   discovery,
   access,
+  mapAccess,
   keyPath: process.env.ATLAS_FIPS_KEY_PATH,
-  rpc: mapRpcHandler(discovery, async (request, remoteAddress) =>
-    new URL(request.url).pathname.startsWith("/maps/demo/api/")
-      ? (api?.(request, remoteAddress) ??
-        Response.json({ error: "No base map loaded" }, { status: 404 }))
-      : library.handle(request, { remoteAddress }),
+  rpc: mapRpcHandler(
+    discovery,
+    async (request, remoteAddress) =>
+      new URL(request.url).pathname.startsWith("/maps/demo/api/")
+        ? (api?.(request, remoteAddress) ??
+          Response.json({ error: "No base map loaded" }, { status: 404 }))
+        : library.handle(request, { remoteAddress }),
+    mapAccess,
   ),
 });
 
@@ -271,9 +316,13 @@ const server = Bun.serve<DiscoveryPeerData>({
       const limit =
         pathname === "/admin/views"
           ? 160 * 1024
-          : /(?:^|\/)api\/(?:members\/m[0-9]{1,3}\/)?chat_tools$/.test(pathname)
-            ? 2 * 1024 * 1024
-            : 16384;
+          : /^\/admin\/maps\/[^/]+\/access(?:\/|$)/.test(pathname)
+            ? 64 * 1024
+            : /(?:^|\/)api\/(?:members\/m[0-9]{1,3}\/)?chat_tools$/.test(
+                  pathname,
+                )
+              ? 2 * 1024 * 1024
+              : 16384;
       try {
         request = new Request(request, {
           body: await limitedBody(request, limit),
@@ -327,6 +376,33 @@ const server = Bun.serve<DiscoveryPeerData>({
         return sourceCache.handle(request, remoteAddress);
       if (path.startsWith("/admin/preparations"))
         return preparations.handle(request, remoteAddress);
+      if (path === "/admin/maps/access" && request.method === "GET") {
+        if (!access(request, remoteAddress))
+          return unauthorizedResponse(
+            access,
+            request,
+            remoteAddress,
+            ADMIN_DENIED,
+            true,
+          );
+        const policies: Record<string, SanitizedMapAccessPolicy> = {};
+        for (const m of allServedMaps()) {
+          policies[m.id] = mapAccess.getSanitizedPolicy(m.id);
+        }
+        return Response.json(
+          { policies },
+          { headers: { "Cache-Control": "no-store" } },
+        );
+      }
+      const mapAccessResponse = await mapAccess.handleAdmin(
+        request,
+        remoteAddress,
+        access,
+        (id) =>
+          discovery.offerForAdmin(id) ??
+          allServedMaps().find((m) => m.id === id)?.offer,
+      );
+      if (mapAccessResponse) return mapAccessResponse;
       if (clientChat && (path === "/api/chat" || path.startsWith("/api/chat/"))) {
         const chatResponse = await clientChat(request, bunServer);
         if (chatResponse) return chatResponse;
@@ -358,17 +434,13 @@ const server = Bun.serve<DiscoveryPeerData>({
           },
         );
       }
-      if (path === "/catalog" && request.method === "GET")
+      if (path === "/catalog" && request.method === "GET") {
+        const catalog = discovery.authorizedOffers(request, remoteAddress);
         return Response.json(
-          {
-            maps: discovery.publishedOffers(),
-          },
-          {
-            headers: {
-              "Cache-Control": "no-store",
-            },
-          },
+          { maps: catalog.maps },
+          { headers: catalog.headers },
         );
+      }
       if (
         !fips.httpEnabled &&
         (/^\/maps\/[^/]+\.atlas$/.test(path) ||
@@ -411,19 +483,64 @@ const server = Bun.serve<DiscoveryPeerData>({
           (await library.handle(localRequest, {
             cors: false,
             remoteAddress,
+            internalAdmin: true,
           })) ?? new Response("Map not found", { status: 404 })
         );
       }
       const hosted = await library.handle(request, { remoteAddress });
       if (hosted) return hosted;
       if (path === "/admin/operations") return policy(request, remoteAddress);
+      const gateDemoPrivate = async (
+        serve: () => Promise<Response> | Response,
+      ): Promise<Response> => {
+        if (!mapAccess.isPrivate("demo")) return serve();
+        const explicitAdmin = access.authRequired ? access : undefined;
+        const check = mapAccess.canAccessRequest(
+          "demo",
+          request,
+          remoteAddress,
+          explicitAdmin,
+        );
+        if (!check.allowed) {
+          const hasAuth = Boolean(request.headers.get("Authorization")?.trim());
+          if (!hasAuth) {
+            return Response.json(
+              { error: "Authentication required for private map" },
+              {
+                status: 401,
+                headers: mapAccess.privateHeaders({
+                  "WWW-Authenticate": "Bearer, Nostr",
+                }),
+              },
+            );
+          }
+          return Response.json(
+            { error: "Access denied for private map" },
+            { status: 403, headers: mapAccess.privateHeaders() },
+          );
+        }
+        const response = await serve();
+        const existing: Record<string, string> = {};
+        response.headers.forEach((value, key) => {
+          existing[key] = value;
+        });
+        const merged = mapAccess.privateHeaders(existing);
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(merged)) headers.set(k, v);
+        const nullBody = response.status === 204 || response.status === 304;
+        return new Response(nullBody ? null : response.body, {
+          status: response.status,
+          statusText: response.statusText,
+          headers,
+        });
+      };
       if (path.startsWith("/api/") || path.startsWith("/maps/demo/api/")) {
         if (!api)
           return Response.json(
             { error: "No base map loaded" },
             { status: 404, headers: { "Cache-Control": "no-store" } },
           );
-        return api(request, remoteAddress);
+        return gateDemoPrivate(() => api(request, remoteAddress));
       }
       if (path === "/maps/demo.atlas") {
         if (!snapshot || !etag)
@@ -431,12 +548,14 @@ const server = Bun.serve<DiscoveryPeerData>({
             { error: "No base map loaded" },
             { status: 404, headers: { "Cache-Control": "no-store" } },
           );
-        try {
-          await snapshot.assertUnchanged();
-          return servePackage(request, snapshot, etag);
-        } catch (error) {
-          return new Response(String(error), { status: 503 });
-        }
+        return gateDemoPrivate(async () => {
+          try {
+            await snapshot.assertUnchanged();
+            return servePackage(request, snapshot, etag);
+          } catch (error) {
+            return new Response(String(error), { status: 503 });
+          }
+        });
       }
       if (path === "/health")
         return Response.json({
@@ -485,7 +604,11 @@ const server = Bun.serve<DiscoveryPeerData>({
               pubkey: discovery.pubkey,
               relays: discovery.relayUrls,
             },
-            delivery: { fips: fips.settings.enabled, http: fips.httpEnabled },
+            delivery: {
+              fips: fips.settings.enabled,
+              http: fips.httpEnabled,
+              blossom: fips.settings.blossomUrls ?? [],
+            },
             administration: {
               allowed,
               networkAllowed: netAllowed,
@@ -542,6 +665,7 @@ function gracefulShutdown(signal: "SIGINT" | "SIGTERM") {
     await fips.close();
     await federation.close();
     await discovery.close();
+    await mapAccess.close();
     await sourceCache.close();
     await preparations.close();
     await library.close();

@@ -37,13 +37,18 @@ import {
   unauthorizedResponse,
   type AdminAccess,
 } from "./admin-access";
-import type { FipsProvider } from "../../packages/hashtree/src/source";
+import {
+  parseBlossomUrls,
+  type FipsProvider,
+} from "../../packages/hashtree/src/offer";
+import type { MapAccessStore } from "./map-access";
 
 export interface DiscoveryDelivery {
   origin: string;
   httpEnabled: boolean;
   fips: FipsProvider[];
   relays: string[];
+  blossomUrls?: string[];
 }
 export interface DiscoveryPeerData {
   subscriptions: Map<string, Record<string, unknown>[]>;
@@ -178,6 +183,7 @@ export class MapDiscovery {
   private automatic?: ReturnType<typeof setInterval>;
   private automaticBusy = false;
   private delivery?: DiscoveryDelivery;
+  private lastOrigin = "http://localhost";
   private withdrawals = new Map<string, Event>();
   private lastRelayAttempt = 0;
   private announcementWrites: Promise<unknown> = Promise.resolve();
@@ -190,6 +196,12 @@ export class MapDiscovery {
     this.announcementWrites = next.catch(() => {});
     return next;
   }
+  get accessStore(): MapAccessStore | undefined {
+    return this.mapAccess;
+  }
+  private isPrivate(id: string): boolean {
+    return this.mapAccess?.isPrivate(id) ?? false;
+  }
   private isLive(job: Publication) {
     const live = this.maps().find((m) => m.id === job.id);
     return (
@@ -198,12 +210,22 @@ export class MapDiscovery {
       live.offer.manifest.snapshot === job.offer?.manifest.snapshot
     );
   }
+  private liveJobsByRoot(root: string): Publication[] {
+    return [...this.jobs.values()].filter(
+      (j) => this.isLive(j) && j.offer?.hashtree?.root === root,
+    );
+  }
   /** Every data transport uses the same current served-map allow-list. */
-  async getBlob(hash: string): Promise<Uint8Array | null> {
+  async getBlob(hash: string, peerId?: string): Promise<Uint8Array | null> {
     if (!/^[a-f0-9]{64}$/.test(hash)) return null;
     const roots = new Set(
       [...this.jobs.values()]
-        .filter((j) => this.isLive(j) && j.event)
+        .filter((j) => {
+          if (!this.isLive(j)) return false;
+          if (!this.isPrivate(j.id)) return !!j.event;
+          if (!peerId || !this.mapAccess) return false;
+          return this.mapAccess.canAccess(j.id, { fipsPeerId: peerId });
+        })
         .map((j) => j.offer?.hashtree?.root)
         .filter((r): r is string => !!r),
     );
@@ -217,11 +239,77 @@ export class MapDiscovery {
   }
   publishedOffers(): MapOffer[] {
     return [...this.jobs.values()]
-      .filter((j) => this.isLive(j) && j.event && j.offer)
+      .filter((j) => this.isLive(j) && !this.isPrivate(j.id) && j.event && j.offer)
       .map((j) => j.offer!);
   }
   publishedMap(root: string) {
     return this.publishedOffers().find((m) => m.hashtree?.root === root);
+  }
+  /** Live offer for a served root, including private maps for authenticated FIPS/HTTP callers. */
+  liveMapByRoot(root: string): MapOffer | undefined {
+    const jobs = this.liveJobsByRoot(root);
+    const pub = jobs.find((j) => !this.isPrivate(j.id) && j.event && j.offer);
+    if (pub?.offer) return pub.offer;
+    for (const job of jobs) {
+      if (!this.isPrivate(job.id)) continue;
+      const offer = this.offerFor(
+        job,
+        this.delivery?.origin ?? this.lastOrigin,
+      );
+      if (offer) return offer;
+    }
+    return undefined;
+  }
+  /** Live Hashtree offer for an admin route (e.g. Private Invite Descriptors), even for private maps. */
+  offerForAdmin(id: string): MapOffer | undefined {
+    const job = this.jobs.get(id);
+    if (!job || !this.isLive(job)) return undefined;
+    return this.offerFor(job, this.delivery?.origin ?? this.lastOrigin);
+  }
+  /** Catalog offers visible to an HTTP caller: public offers plus authorized private offers. */
+  authorizedOffers(
+    request: Request,
+    remoteAddress?: string,
+  ): {
+    maps: MapOffer[];
+    hasPrivate: boolean;
+    headers: Record<string, string>;
+  } {
+    const maps: MapOffer[] = [];
+    let hasPrivate = false;
+    for (const job of this.jobs.values()) {
+      if (!this.isLive(job)) continue;
+      if (!this.isPrivate(job.id)) {
+        if (job.event && job.offer) maps.push(job.offer);
+        continue;
+      }
+      if (!this.mapAccess) continue;
+      if (
+        !this.mapAccess.canAccessRequest(job.id, request, remoteAddress).allowed
+      )
+        continue;
+      const offer = this.offerFor(
+        job,
+        this.delivery?.origin ?? this.lastOrigin,
+      );
+      if (offer) {
+        maps.push(offer);
+        hasPrivate = true;
+      }
+    }
+    const hasAuthHeader = Boolean(
+      request.headers.get("Authorization")?.trim(),
+    );
+    const headers =
+      hasPrivate || hasAuthHeader
+        ? this.mapAccess
+          ? this.mapAccess.privateHeaders()
+          : {
+              "Cache-Control": "private, no-store",
+              Vary: "Authorization",
+            }
+        : { "Cache-Control": "no-store" };
+    return { maps, hasPrivate, headers };
   }
   get relayUrls() {
     return (
@@ -235,7 +323,41 @@ export class MapDiscovery {
   async setDelivery(value: DiscoveryDelivery) {
     await this.updateAnnouncements(async () => {
       this.delivery = value;
+      this.lastOrigin = value.origin;
       await this.refreshAnnouncementsNow(true);
+    });
+  }
+  /** Immediately withdraw (public -> private) or publish (private -> public) on access policy change. */
+  async handleAccessChange(mapId: string) {
+    if (this.abort.signal.aborted) return;
+    await this.updateAnnouncements(async () => {
+      const job = this.jobs.get(mapId);
+      if (!job || !this.isLive(job)) return;
+      const origin = this.delivery?.origin ?? this.lastOrigin;
+      if (this.isPrivate(mapId)) {
+        const offer = this.offerFor(job, origin);
+        if (offer) job.offer = offer;
+        if (job.event) {
+          await this.withdraw(job);
+          job.message = "Private map; withdrawn from public discovery relays.";
+          await this.save(job);
+          this.onChange?.("access-private", true);
+        }
+      } else if (!job.event) {
+        const offer = this.offerFor(job, origin);
+        if (offer) {
+          job.offer = offer;
+          job.event = mapAnnouncement(offer, this.key, this.timestamp(job));
+          job.lastEventAt = job.event.created_at;
+          this.withdrawals.delete(job.id);
+          this.pendingWithdrawals.delete(job.id);
+          await this.saveWithdrawals();
+          this.broadcast(job.event);
+          this.announceMap(job);
+          await this.save(job);
+          this.onChange?.("access-public", true);
+        }
+      }
     });
   }
   private timestamp(job?: Publication) {
@@ -355,22 +477,33 @@ export class MapDiscovery {
     const live = this.maps().find((m) => m.id === job.id);
     const tree = job.offer?.hashtree;
     if (!live || !tree) return;
+    const index = this.indexes.get(tree.root);
+    const fileHash = tree.fileHash ?? index?.info.fileHash;
     const delivery = this.delivery ?? {
       origin,
       httpEnabled: true,
       fips: [],
       relays: this.relayUrls,
+      blossomUrls: [],
     };
-    if (!delivery.httpEnabled && !delivery.fips.length) return;
+    const blossomUrls = delivery.blossomUrls?.length
+      ? parseBlossomUrls(delivery.blossomUrls)
+      : [];
+    if (!delivery.httpEnabled && !delivery.fips.length && !blossomUrls.length)
+      return;
     return parseCatalog(
       {
         maps: [
           {
             ...live.offer,
-            url: delivery.fips.length ? `htree://${tree.root}` : live.offer.url,
+            url:
+              delivery.fips.length || !delivery.httpEnabled
+                ? `htree://${tree.root}`
+                : live.offer.url,
             api: delivery.httpEnabled ? live.offer.api : undefined,
             hashtree: {
               ...tree,
+              ...(fileHash ? { fileHash } : {}),
               providers: delivery.httpEnabled
                 ? [
                     `${delivery.origin.replace(/\/$/, "")}/hashtree/${tree.root}`,
@@ -379,6 +512,9 @@ export class MapDiscovery {
               ...(delivery.fips.length
                 ? { fips: delivery.fips }
                 : { fips: undefined }),
+              ...(blossomUrls.length
+                ? { blossom: blossomUrls }
+                : { blossom: undefined }),
             },
           },
         ],
@@ -432,7 +568,21 @@ export class MapDiscovery {
         }
         continue;
       }
-      const offer = this.offerFor(job, this.delivery?.origin ?? job.offer!.url);
+      const offer = this.offerFor(
+        job,
+        this.delivery?.origin ?? this.lastOrigin,
+      );
+      if (this.isPrivate(job.id)) {
+        if (offer) job.offer = offer;
+        if (job.event) {
+          await this.withdraw(job);
+          job.message = "Private map; withdrawn from public discovery relays.";
+          await this.save(job);
+        } else if (force && offer) {
+          await this.save(job);
+        }
+        continue;
+      }
       if (!offer) {
         await this.withdraw(job);
         await this.save(job);
@@ -504,6 +654,7 @@ export class MapDiscovery {
     private maps: () => Array<{ id: string; path: string; offer: MapOffer }>,
     private publishRelay: typeof publishAnnouncement,
     rateLimits: DiscoveryRateLimitOptions = {},
+    private readonly mapAccess?: MapAccessStore,
   ) {
     this.maxGlobalConnections =
       rateLimits.maxGlobalConnections ??
@@ -526,6 +677,7 @@ export class MapDiscovery {
     options: {
       publishRelay?: typeof publishAnnouncement;
       rateLimits?: DiscoveryRateLimitOptions;
+      mapAccess?: MapAccessStore;
     } = {},
   ) {
     await mkdir(directory, { recursive: true });
@@ -545,7 +697,15 @@ export class MapDiscovery {
       maps,
       options.publishRelay ?? publishAnnouncement,
       options.rateLimits,
+      options.mapAccess,
     );
+    if (d.mapAccess) {
+      const previousOnChange = d.mapAccess.onChange;
+      d.mapAccess.onChange = async (mapId, policy) => {
+        await previousOnChange?.(mapId, policy);
+        await d.handleAccessChange(mapId);
+      };
+    }
     for (const name of await readdir(directory)) {
       if (!/^(demo|[a-f0-9-]{36})\.json$/.test(name)) continue;
       try {
@@ -564,16 +724,36 @@ export class MapDiscovery {
             throw e;
           }
           d.indexes.set(index.info.root, index);
+          if (
+            job.offer.hashtree &&
+            !job.offer.hashtree.fileHash &&
+            index.info.fileHash
+          ) {
+            job.offer = {
+              ...job.offer,
+              hashtree: {
+                ...job.offer.hashtree,
+                fileHash: index.info.fileHash,
+              },
+            };
+          }
           if (job.event) {
-            job.event = mapAnnouncement(
-              job.offer,
-              key,
-              Math.max(
-                Math.floor(Date.now() / 1000),
-                (job.lastEventAt ?? job.event.created_at) + 1,
-              ),
-            );
-            job.lastEventAt = job.event.created_at;
+            if (d.isPrivate(job.id)) {
+              await d.withdraw(job);
+              job.message =
+                "Private map; withdrawn from public discovery relays.";
+              await d.save(job);
+            } else {
+              job.event = mapAnnouncement(
+                job.offer,
+                key,
+                Math.max(
+                  Math.floor(Date.now() / 1000),
+                  (job.lastEventAt ?? job.event.created_at) + 1,
+                ),
+              );
+              job.lastEventAt = job.event.created_at;
+            }
           }
         } else {
           job.state = "failed";
@@ -643,7 +823,11 @@ export class MapDiscovery {
     const recipe = parseViewRecipe(value);
     for (const source of recipe.sources) {
       const offer = [...this.jobs.values()].find(
-        (j) => this.isLive(j) && j.offer?.hashtree?.root === source.root,
+        (j) =>
+          this.isLive(j) &&
+          !this.isPrivate(j.id) &&
+          j.event &&
+          j.offer?.hashtree?.root === source.root,
       )?.offer;
       if (!offer)
         throw new Error(
@@ -725,7 +909,7 @@ export class MapDiscovery {
   }
   offer(id: string) {
     const job = this.jobs.get(id);
-    return job && this.isLive(job) && job.event
+    return job && this.isLive(job) && !this.isPrivate(job.id) && job.event
       ? job.offer?.hashtree
       : undefined;
   }
@@ -739,6 +923,7 @@ export class MapDiscovery {
       throw new Error("Another Hashtree publication is running");
     const m = this.maps().find((m) => m.id === id);
     if (!m) throw new Error("Map not found");
+    this.lastOrigin = origin;
     const job: Publication = {
       id,
       state: "indexing",
@@ -770,13 +955,22 @@ export class MapDiscovery {
               root: info.root,
               bytes: info.bytes,
               chunkBytes: info.chunkBytes,
+              fileHash: info.fileHash,
               providers: [],
             },
           };
           job.completed = info.bytes;
           job.state = "ready";
           const offer = this.offerFor(job, origin);
-          if (offer) {
+          if (this.isPrivate(job.id)) {
+            if (offer) job.offer = offer;
+            job.event = undefined;
+            job.relayPending = false;
+            job.relayErrors = [];
+            job.message = offer
+              ? "Indexed privately; not announced on public discovery relays."
+              : "Indexed; enable a delivery transport to publish.";
+          } else if (offer) {
             job.offer = offer;
             job.event = mapAnnouncement(offer, this.key, this.timestamp(job));
             job.lastEventAt = job.event.created_at;
@@ -870,7 +1064,7 @@ export class MapDiscovery {
         relays: this.relayUrls,
         ...this.viewCatalog(),
         publications: [...this.jobs.values()]
-          .filter((j) => this.isLive(j) && j.event)
+          .filter((j) => this.isLive(j) && !this.isPrivate(j.id) && j.event)
           .map((j) => j.event),
       });
     if (u.pathname === "/views" && request.method === "GET")
@@ -891,7 +1085,7 @@ export class MapDiscovery {
         return Response.json({
           ...this.viewCatalog(),
           maps: [...this.jobs.values()]
-            .filter((j) => this.isLive(j) && j.event)
+            .filter((j) => this.isLive(j) && !this.isPrivate(j.id) && j.event)
             .map((j) => j.offer),
         });
       if (
@@ -928,27 +1122,84 @@ export class MapDiscovery {
           "HTTP map delivery is disabled; use the advertised FIPS providers",
           { status: 403 },
         );
-      const tree = this.publishedMap(blob[1]!)
-        ? this.indexes.get(blob[1]!)
-        : undefined;
-      if (!tree) return new Response(null, { status: 404 });
+      const matchingJobs = this.liveJobsByRoot(blob[1]!);
+      if (!matchingJobs.length) return new Response(null, { status: 404 });
+      const publicJob = matchingJobs.find(
+        (j) => !this.isPrivate(j.id) && j.event,
+      );
+      let isPrivateResponse = false;
+      if (!publicJob) {
+        const privateJobs = matchingJobs.filter((j) => this.isPrivate(j.id));
+        if (!privateJobs.length || !this.mapAccess)
+          return new Response(null, { status: 404 });
+        const explicitAdmin = this.access.authRequired
+          ? this.access
+          : undefined;
+        const allowed = privateJobs.some(
+          (j) =>
+            this.mapAccess!.canAccessRequest(j.id, request, peer, explicitAdmin)
+              .allowed,
+        );
+        if (!allowed) {
+          const hasAuth = Boolean(request.headers.get("Authorization")?.trim());
+          if (!hasAuth) {
+            return new Response("Authentication required", {
+              status: 401,
+              headers: this.mapAccess.privateHeaders({
+                "WWW-Authenticate": "Bearer, Nostr",
+              }),
+            });
+          }
+          return new Response(null, {
+            status: 404,
+            headers: this.mapAccess.privateHeaders(),
+          });
+        }
+        isPrivateResponse = true;
+      }
+      const tree = this.indexes.get(blob[1]!);
+      if (!tree)
+        return new Response(null, {
+          status: 404,
+          headers:
+            isPrivateResponse && this.mapAccess
+              ? this.mapAccess.privateHeaders()
+              : undefined,
+        });
       try {
         const bytes = await tree.get(blob[2]!);
-        if (!bytes) return new Response(null, { status: 404 });
+        if (!bytes)
+          return new Response(null, {
+            status: 404,
+            headers:
+              isPrivateResponse && this.mapAccess
+                ? this.mapAccess.privateHeaders()
+                : undefined,
+          });
+        const headers =
+          isPrivateResponse && this.mapAccess
+            ? this.mapAccess.privateHeaders({
+                "Content-Type": "application/octet-stream",
+                "Content-Length": String(bytes.length),
+                ETag: `"${blob[2]}"`,
+              })
+            : {
+                "Content-Type": "application/octet-stream",
+                "Content-Length": String(bytes.length),
+                "Cache-Control": "public, max-age=31536000, immutable",
+                ETag: `"${blob[2]}"`,
+              };
         return new Response(
           request.method === "HEAD" ? null : new Uint8Array(bytes),
-          {
-            headers: {
-              "Content-Type": "application/octet-stream",
-              "Content-Length": String(bytes.length),
-              "Cache-Control": "public, max-age=31536000, immutable",
-              ETag: `"${blob[2]}"`,
-            },
-          },
+          { headers },
         );
       } catch {
         return new Response("Indexed map unavailable; republish it", {
           status: 503,
+          headers:
+            isPrivateResponse && this.mapAccess
+              ? this.mapAccess.privateHeaders()
+              : undefined,
         });
       }
     }
@@ -1098,7 +1349,7 @@ export class MapDiscovery {
           throw new Error();
         ws.data.subscriptions.set(sub, filters);
         for (const job of this.jobs.values())
-          if (this.isLive(job) && job.event)
+          if (this.isLive(job) && !this.isPrivate(job.id) && job.event)
             this.send(ws, sub, filters, job.event);
         for (const event of this.views.values())
           this.send(ws, sub, filters, event);

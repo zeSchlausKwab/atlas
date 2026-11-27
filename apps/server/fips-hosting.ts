@@ -1,7 +1,10 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { relayUrl } from "../../packages/hashtree/src/discovery";
-import type { FipsProvider } from "../../packages/hashtree/src/source";
+import {
+  parseBlossomUrls,
+  type FipsProvider,
+} from "../../packages/hashtree/src/offer";
 import { startFipsServer } from "../../packages/fips/src/server";
 import type {
   FipsRpcRequest,
@@ -14,12 +17,14 @@ import {
   type AdminAccess,
 } from "./admin-access";
 import type { MapDiscovery } from "./discovery";
+import type { MapAccessStore } from "./map-access";
 
 export interface FipsHostingSettings {
   enabled: boolean;
   httpEnabled: boolean;
   seedUrls: string[];
   relayUrls: string[];
+  blossomUrls?: string[];
 }
 export function parseHostingSettings(value: unknown): FipsHostingSettings {
   const v = value as FipsHostingSettings;
@@ -40,6 +45,8 @@ export function parseHostingSettings(value: unknown): FipsHostingSettings {
   };
   const seedUrls = urls(v.seedUrls, "FIPS seeds"),
     relayUrls = urls(v.relayUrls, "discovery relays");
+  const blossomUrls =
+    v.blossomUrls === undefined ? [] : parseBlossomUrls(v.blossomUrls);
   if (v.enabled && !seedUrls.length)
     throw new Error("FIPS needs at least one bootstrap seed");
   return {
@@ -47,6 +54,7 @@ export function parseHostingSettings(value: unknown): FipsHostingSettings {
     httpEnabled: v.httpEnabled,
     seedUrls,
     relayUrls,
+    blossomUrls,
   };
 }
 
@@ -66,7 +74,7 @@ interface Runtime {
 type StartRuntime = (options: {
   keyPath: string;
   seedUrls: string[];
-  getBlob(hash: string): Promise<Uint8Array | null>;
+  getBlob(hash: string, peer?: string): Promise<Uint8Array | null>;
   rpc(
     request: FipsRpcRequest,
     peerId: string,
@@ -94,6 +102,7 @@ export class FipsHosting {
     ) => Promise<FipsRpcResponse>,
     private start: StartRuntime,
     public settings: FipsHostingSettings,
+    private readonly mapAccess?: MapAccessStore,
   ) {}
   static async open(options: {
     directory: string;
@@ -101,6 +110,7 @@ export class FipsHosting {
     keyPath?: string;
     discovery: MapDiscovery;
     access: AdminAccess;
+    mapAccess?: MapAccessStore;
     rpc: (
       request: FipsRpcRequest,
       peerId: string,
@@ -116,20 +126,27 @@ export class FipsHosting {
         : process.env[name]!.split(",")
             .map((s) => s.trim())
             .filter(Boolean);
-    let settings =
-      options.defaults ??
-      parseHostingSettings({
-        enabled: process.env.ATLAS_FIPS_ENABLED !== "0",
-        httpEnabled: process.env.ATLAS_HTTP_DELIVERY === "1",
-        seedUrls: fromEnv("ATLAS_FIPS_SEEDS", [
-          "wss://fips1.iris.to/fips",
-          "wss://fips2.iris.to/fips",
-        ]),
-        relayUrls: fromEnv("ATLAS_DISCOVERY_RELAYS", [
-          "wss://relay.damus.io",
-          "wss://nos.lol",
-        ]),
-      });
+    let settings = options.defaults
+      ? {
+          ...options.defaults,
+          blossomUrls:
+            options.defaults.blossomUrls === undefined
+              ? []
+              : parseBlossomUrls(options.defaults.blossomUrls),
+        }
+      : parseHostingSettings({
+          enabled: process.env.ATLAS_FIPS_ENABLED !== "0",
+          httpEnabled: process.env.ATLAS_HTTP_DELIVERY === "1",
+          seedUrls: fromEnv("ATLAS_FIPS_SEEDS", [
+            "wss://fips1.iris.to/fips",
+            "wss://fips2.iris.to/fips",
+          ]),
+          relayUrls: fromEnv("ATLAS_DISCOVERY_RELAYS", [
+            "wss://relay.damus.io",
+            "wss://nos.lol",
+          ]),
+          blossomUrls: fromEnv("ATLAS_BLOSSOM_URLS", []),
+        });
     try {
       settings = parseHostingSettings(
         JSON.parse(
@@ -148,6 +165,7 @@ export class FipsHosting {
       options.rpc,
       options.start ?? startFipsServer,
       settings,
+      options.mapAccess,
     );
     await hosting.apply(settings);
     return hosting;
@@ -178,7 +196,7 @@ export class FipsHosting {
         this.runtime = await this.start({
           keyPath: this.keyPath,
           seedUrls: settings.seedUrls,
-          getBlob: (hash) => this.discovery.getBlob(hash),
+          getBlob: (hash, peer) => this.discovery.getBlob(hash, peer),
           rpc: this.rpc,
         });
         this.startedAt = new Date().toISOString();
@@ -201,6 +219,7 @@ export class FipsHosting {
       httpEnabled: settings.httpEnabled,
       fips: provider,
       relays: settings.relayUrls,
+      blossomUrls: settings.blossomUrls ?? [],
     });
   }
   status() {
@@ -255,7 +274,8 @@ export class FipsHosting {
     if (
       request.method !== "POST" ||
       !isSameOriginMutation(this.access, request) ||
-      request.headers.get("Content-Type") !== "application/json"
+      request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !==
+        "application/json"
     )
       return Response.json(
         { error: "Same-origin JSON request required" },
@@ -291,6 +311,7 @@ export class FipsHosting {
 export function mapRpcHandler(
   discovery: MapDiscovery,
   route: (request: Request, remoteAddress?: string) => Promise<Response | undefined>,
+  mapAccess?: MapAccessStore,
 ) {
   return async (
     rpc: FipsRpcRequest,
@@ -298,8 +319,11 @@ export function mapRpcHandler(
     signal: AbortSignal,
   ): Promise<FipsRpcResponse> => {
     signal.throwIfAborted();
-    const map = discovery.publishedMap(rpc.root);
+    const map = discovery.liveMapByRoot(rpc.root);
     if (!map) return { status: 404, body: { error: "Map is not published" } };
+    const effectiveAccess = mapAccess ?? discovery.accessStore;
+    if (effectiveAccess && !effectiveAccess.canAccess(map.id, { fipsPeerId: peer }))
+      return { status: 404, body: { error: "Map is not published" } };
     const path = rpc.path.replace(/^\//, "");
     if (
       !/^(?:members\/m[0-9]{1,3}\/)?[a-z][a-z0-9_.-]{0,100}$/.test(path) ||
