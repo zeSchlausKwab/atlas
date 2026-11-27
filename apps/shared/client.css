@@ -585,25 +585,25 @@ body.resizing-sidebar {
 /* Colorful Workspace Tab Pills */
 .tool-tabs {
   display: flex;
-  gap: 6px;
-  padding: 10px 14px;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 9px 14px;
   border-bottom: 1px solid var(--vc-border);
   background: var(--vc-surface-solid);
   flex-shrink: 0;
-  overflow-x: auto;
-  scrollbar-width: thin;
+  overflow-x: visible;
 }
 
 .tool-tabs button {
-  flex: 1 0 auto;
+  flex: 1 1 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 5px;
   border: 1px solid transparent;
   border-radius: var(--vc-radius-pill);
   background: var(--vc-well);
-  padding: 7px 11px;
+  padding: 6px 10px;
   font-size: 12px;
   font-weight: 600;
   color: var(--ink-secondary);
@@ -1074,7 +1074,7 @@ body[data-sidebar="closed"] .map-reopen-sidebar {
 
 #scene-badge {
   position: absolute;
-  bottom: 62px;
+  bottom: 68px;
   right: 16px;
   z-index: 9;
   background: var(--violet-tint);
@@ -1091,7 +1091,7 @@ body[data-sidebar="closed"] .map-reopen-sidebar {
 
 .transport-card {
   position: absolute;
-  bottom: 66px;
+  bottom: 86px;
   left: 16px;
   z-index: 10;
   background: var(--vc-surface);
@@ -1305,6 +1305,10 @@ body[data-sidebar="closed"] .map-reopen-sidebar {
   z-index: 22;
 }
 
+.inspector > * {
+  flex-shrink: 0;
+}
+
 body[data-inspector="closed"] .inspector {
   display: none;
 }
@@ -1357,7 +1361,7 @@ body[data-inspector="closed"] .inspector {
 }
 
 .transfer {
-  margin-top: 16px;
+  margin: 16px 0 12px;
   padding: 14px;
   border: 1px solid var(--cyan-border);
   border-radius: var(--vc-radius);
@@ -1377,28 +1381,6 @@ body[data-inspector="closed"] .inspector {
   color: var(--cyan-ink);
 }
 
-.meter {
-  height: 7px;
-  background: rgba(29, 110, 242, 0.14);
-  border-radius: var(--vc-radius-pill);
-  overflow: hidden;
-}
-
-.meter span {
-  display: block;
-  height: 100%;
-  width: 0;
-  border-radius: var(--vc-radius-pill);
-  background: linear-gradient(
-    90deg,
-    var(--cyan) 0%,
-    var(--cobalt) 45%,
-    var(--emerald) 78%,
-    var(--violet) 100%
-  );
-  transition: width 0.3s ease;
-}
-
 .transfer > p {
   font: 500 11px var(--mono);
   color: var(--ink-secondary);
@@ -1406,61 +1388,51 @@ body[data-inspector="closed"] .inspector {
 }
 
 /* Colorful Purpose Breakdown Mini-Bar & Color-Coded Rows */
-.purpose-bar-panel {
-  margin: 14px 0 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--vc-border);
-  border-radius: var(--vc-radius-md);
-  background: var(--vc-well);
-}
-
 .purpose-mini-bar {
   display: flex;
-  gap: 3px;
-  height: 8px;
+  align-items: stretch;
+  gap: 2px;
+  width: 100%;
+  height: 10px;
   border-radius: var(--vc-radius-pill);
   overflow: hidden;
-  background: #e5edf8;
+  background: rgba(29, 110, 242, 0.14);
 }
 
 .purpose-seg {
+  display: block;
   height: 100%;
   border-radius: 3px;
-  transition: flex-grow 0.3s ease;
+  transition: flex-grow 0.25s ease;
 }
 
 .purpose-seg.seg-map {
-  flex: 3.4;
   background: var(--cyan);
 }
 
 .purpose-seg.seg-routing {
-  flex: 2.2;
   background: var(--emerald);
 }
 
 .purpose-seg.seg-search {
-  flex: 1.8;
   background: var(--amber);
 }
 
 .purpose-seg.seg-ai {
-  flex: 1.4;
   background: var(--violet);
 }
 
 .purpose-seg.seg-directory {
-  flex: 1.2;
   background: var(--cobalt);
 }
 
 .purpose-legend {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 10px;
+  gap: 5px 10px;
   margin-top: 8px;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--ink-secondary);
 }
 
@@ -1468,6 +1440,11 @@ body[data-inspector="closed"] .inspector {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+}
+
+.purpose-key[data-active="true"] {
+  color: var(--ink);
+  font-weight: 700;
 }
 
 .purpose-key i {
@@ -4985,10 +4962,11 @@ body[data-tab="chat"] .chat-read-note {
   }
   .tool-tabs {
     padding: 8px 10px;
+    gap: 4px;
   }
   .tool-tabs button {
-    min-height: 36px;
-    padding: 7px 10px;
+    min-height: 34px;
+    padding: 6px 9px;
   }
   .map-top-left {
     top: 10px;
@@ -5009,7 +4987,7 @@ body[data-tab="chat"] .chat-read-note {
   }
   .transport-card {
     left: 10px;
-    bottom: 44px;
+    bottom: 72px;
     width: min(270px, calc(100% - 20px));
     padding: 10px 12px;
   }

@@ -255,6 +255,7 @@ interface PurposeBarCategory {
 function updatePurposeMiniBar(categories: readonly PurposeBarCategory[]) {
   const bar = document.getElementById("purpose-mini-bar");
   if (!bar) return;
+  const legend = bar.parentElement?.querySelector(".purpose-legend");
   const total = categories.reduce((sum, item) => sum + item.bytes, 0);
   const tooltips: string[] = [];
   for (const item of categories) {
@@ -272,24 +273,30 @@ function updatePurposeMiniBar(categories: readonly PurposeBarCategory[]) {
     seg.style.background = item.color;
     if (item.bytes > 0) {
       seg.hidden = false;
-      seg.style.display = "";
-      seg.style.flexGrow = String(item.bytes);
+      seg.style.display = "block";
+      seg.style.flexGrow = pct.toFixed(4);
       seg.style.flexShrink = "1";
       seg.style.flexBasis = "0%";
-      seg.style.minWidth = "3px";
+      seg.style.minWidth = "4px";
       tooltips.push(tip);
     } else {
       seg.hidden = true;
       seg.style.display = "none";
       seg.style.flexGrow = "0";
-      seg.style.flexShrink = "1";
+      seg.style.flexShrink = "0";
       seg.style.flexBasis = "0%";
       seg.style.minWidth = "";
+    }
+    const keyEl = legend?.querySelector<HTMLElement>(`.key-${item.key}`);
+    if (keyEl) {
+      keyEl.title = tip;
+      keyEl.dataset.active = item.bytes > 0 ? "true" : "false";
     }
   }
   const summary = tooltips.length
     ? tooltips.join(" · ")
     : "No package bytes read yet";
+  bar.dataset.totalBytes = String(total);
   bar.title = summary;
   bar.setAttribute("role", "img");
   bar.setAttribute("aria-label", summary);
@@ -417,7 +424,8 @@ function renderTelemetry() {
           sum((r) => r.index.header.fileLength)) *
         100
       : 0;
-    el("transfer-meter").style.width = `${Math.min(percent, 100)}%`;
+    const meter = document.getElementById("transfer-meter");
+    if (meter) meter.style.width = `${Math.min(percent, 100)}%`;
     el("transfer-percent").textContent =
       `${percent.toFixed(1)}% of ${compositionSources ? "selected packages" : "the package"} read`;
   }

@@ -1650,27 +1650,40 @@
         <div class="transfer">
           <span class="tiny-note">PACKAGE BYTES THIS SESSION</span>
           <div class="transfer-value" id="bytes-read">0 <span>KB</span></div>
-          <div class="meter"><span id="transfer-meter"></span></div>
-          <p id="transfer-percent">Waiting for package</p>
-        </div>
-        <div class="purpose-bar-panel" aria-hidden="true">
-          <div id="purpose-mini-bar" class="purpose-mini-bar">
-            <span class="purpose-seg seg-map" title="Map geometry"></span>
-            <span class="purpose-seg seg-routing" title="Routing"></span>
+          <div
+            id="purpose-mini-bar"
+            class="purpose-mini-bar"
+            role="img"
+            aria-label="No package bytes read yet"
+          >
+            <span class="purpose-seg seg-map" title="Map geometry" hidden></span>
+            <span class="purpose-seg seg-routing" title="Routing" hidden></span>
             <span
               class="purpose-seg seg-search"
               title="Search &amp; labels"
+              hidden
             ></span>
-            <span class="purpose-seg seg-ai" title="AI scene"></span>
-            <span class="purpose-seg seg-directory" title="Directory"></span>
+            <span class="purpose-seg seg-ai" title="AI scene" hidden></span>
+            <span
+              class="purpose-seg seg-directory"
+              title="Directory"
+              hidden
+            ></span>
           </div>
           <div class="purpose-legend">
-            <span class="purpose-key key-map"><i></i>Map</span>
-            <span class="purpose-key key-routing"><i></i>Routing</span>
-            <span class="purpose-key key-search"><i></i>Search</span>
-            <span class="purpose-key key-ai"><i></i>AI</span>
-            <span class="purpose-key key-directory"><i></i>Dir</span>
+            <span class="purpose-key key-map"><i aria-hidden="true"></i>Map</span>
+            <span class="purpose-key key-routing"
+              ><i aria-hidden="true"></i>Routing</span
+            >
+            <span class="purpose-key key-search"
+              ><i aria-hidden="true"></i>Search</span
+            >
+            <span class="purpose-key key-ai"><i aria-hidden="true"></i>AI</span>
+            <span class="purpose-key key-directory"
+              ><i aria-hidden="true"></i>Dir</span
+            >
           </div>
+          <p id="transfer-percent">Waiting for package</p>
         </div>
         <dl class="purpose-bytes" aria-label="Bytes read by purpose">
           <div>
