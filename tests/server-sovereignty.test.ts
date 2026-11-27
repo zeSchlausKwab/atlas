@@ -1242,6 +1242,17 @@ test("live apps/server/index.ts wires /host-config.json blossom, /admin/maps/acc
       expect(res.headers.get("Vary")).toContain("Authorization");
     }
 
+    // Admin preview routes /admin/maps/demo.atlas and /admin/maps/demo/api/capabilities also enforce private headers.
+    for (const url of [
+      `${origin}/admin/maps/demo.atlas`,
+      `${origin}/admin/maps/demo/api/capabilities`,
+    ]) {
+      const res = await fetch(url);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+      expect(res.headers.get("Vary")).toContain("Authorization");
+    }
+
     // 6. POST /admin/federation/contribute returns a valid 90 GB plan with freeDiskBytes.
     const contribRes = await fetch(`${origin}/admin/federation/contribute`, {
       method: "POST",
@@ -1265,3 +1276,191 @@ test("live apps/server/index.ts wires /host-config.json blossom, /admin/maps/acc
     await rm(dir, { recursive: true, force: true });
   }
 }, 30000);
+
+test("Federation SSRF guard rejects remote offers advertising loopback Blossom URLs when allowPrivatePeers is false", async () => {
+  const dir = await mkdtemp("/tmp/atlas-blossom-ssrf-");
+  const fixture = await pluginFixture();
+  const path = join(dir, "source.atlas");
+  await Bun.write(path, fixture.bytes);
+  const indexPath = join(dir, "idx.sqlite");
+  await buildTreeIndex(path, indexPath);
+  const index = IndexedTree.open(indexPath);
+
+  let loopbackHits = 0;
+  const victimBlossom = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => {
+      loopbackHits++;
+      return new Response("secret internal metadata", { status: 200 });
+    },
+  });
+
+  const publisherKey = generateSecretKey();
+  const publisherPubkey = getPublicKey(publisherKey);
+  const maliciousOffer: MapOffer = {
+    id: "ssrf-blossom-map",
+    url: `htree://${index.info.root}`,
+    bytes: index.info.bytes,
+    manifest: fixture.reader.index.manifest,
+    hashtree: {
+      version: 1,
+      root: index.info.root,
+      bytes: index.info.bytes,
+      chunkBytes: index.info.chunkBytes,
+      fileHash: index.info.fileHash,
+      providers: [],
+      blossom: [victimBlossom.url.origin],
+    },
+  };
+  const signedEvent = mapAnnouncement(maliciousOffer, publisherKey);
+
+  // Mock fetch for the public discovery endpoint so Federation (allowPrivatePeers: false) ingests the malicious offer.
+  const origFetch = globalThis.fetch;
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(((
+    input: RequestInfo | URL,
+    init?: RequestInit,
+  ) => {
+    const urlStr = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (urlStr === "https://remote-peer.example/discovery") {
+      return Promise.resolve(
+        Response.json({
+          pubkey: publisherPubkey,
+          publications: [signedEvent],
+        }),
+      );
+    }
+    return origFetch(input, init);
+  }) as typeof fetch);
+
+  const manager = await Preparations.open(
+    join(dir, "hosted"),
+    path,
+    fixture.reader.index.manifest,
+  );
+  const uploads = await ArchiveUploads.open(join(dir, "uploads"), manager);
+  const federation = await Federation.open(
+    join(dir, "federation"),
+    adminAccess(),
+    () => [],
+    uploads,
+    {
+      allowPrivatePeers: false,
+      resolveHost: async (hostname) => {
+        if (hostname === "remote-peer.example") return ["93.184.216.34"];
+        return ["127.0.0.1"];
+      },
+    },
+  );
+
+  try {
+    const addRes = await federation.handle(
+      new Request("http://localhost/admin/federation/peer", {
+        method: "POST",
+        headers: { Origin: "http://localhost" },
+        body: JSON.stringify({ url: "https://remote-peer.example" }),
+      }),
+      "127.0.0.1",
+    );
+    expect(addRes.status).toBe(200);
+    await federation.settled();
+
+    // Refresh MUST fail SSRF validation on offer.hashtree.blossom without ever touching loopback!
+    const view = federation.view();
+    expect(view.peers[0]?.error).toMatch(/Blocked private, loopback, or link-local/i);
+    expect(view.sources).toHaveLength(0);
+    expect(loopbackHits).toBe(0);
+  } finally {
+    fetchSpy.mockRestore();
+    await federation.close();
+    await manager.close();
+    index.close();
+    victimBlossom.stop(true);
+    fixture.engine.destroy();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("mapRpcHandler authorizes a peer allowed on a second private map sharing the same Hashtree root", async () => {
+  const dir = await mkdtemp("/tmp/atlas-dup-root-rpc-");
+  const fixture = await workspaceFixture();
+  const pathA = join(dir, `${MAP_A}.atlas`);
+  const pathB = join(dir, `${MAP_B}.atlas`);
+  // Both maps hold identical archive bytes -> identical Hashtree root.
+  await Bun.write(pathA, fixture.bytes);
+  await Bun.write(pathB, fixture.bytes);
+  const maps = [MAP_A, MAP_B].map((id, i) => ({
+    id,
+    path: i === 0 ? pathA : pathB,
+    offer: {
+      id,
+      url: `/maps/${id}.atlas`,
+      api: `/maps/${id}/api`,
+      bytes: fixture.bytes.length,
+      manifest: fixture.reader.index.manifest,
+    } as MapOffer,
+  }));
+  const mapAccess = await MapAccessStore.open(
+    join(dir, "map-access.json"),
+    join(dir, "map-access.secret"),
+  );
+  const discovery = await MapDiscovery.open(
+    join(dir, "hashtree"),
+    adminAccess(),
+    () => maps,
+    { mapAccess },
+  );
+  try {
+    await discovery.setDelivery({
+      origin: "http://127.0.0.1:3100",
+      httpEnabled: false,
+      fips: [PEER_PROVIDER],
+      relays: [],
+    });
+    await discovery.publish(MAP_A, "http://127.0.0.1:3100");
+    await discovery.settled();
+    await discovery.publish(MAP_B, "http://127.0.0.1:3100");
+    await discovery.settled();
+    const sharedRoot = discovery.jobs.get(MAP_A)!.offer!.hashtree!.root;
+    expect(discovery.jobs.get(MAP_B)!.offer!.hashtree!.root).toBe(sharedRoot);
+
+    const peerForB = "02" + "9".repeat(64);
+    const otherPeer = "03" + "8".repeat(64);
+    await mapAccess.setVisibility(MAP_A, "private");
+    await mapAccess.setVisibility(MAP_B, "private");
+    await mapAccess.setAllowedPubkeys(MAP_B, [peerForB]);
+
+    const seenPaths: string[] = [];
+    const rpc = mapRpcHandler(
+      discovery,
+      async (req) => {
+        seenPaths.push(new URL(req.url).pathname);
+        return Response.json({ ok: true });
+      },
+      mapAccess,
+    );
+    const signal = new AbortController().signal;
+
+    // Peer authorized ONLY on the second live map sharing the root succeeds and routes to MAP_B!
+    const okRes = await rpc(
+      { root: sharedRoot, path: "capabilities", method: "GET" },
+      peerForB,
+      signal,
+    );
+    expect(okRes.status).toBe(200);
+    expect(seenPaths).toEqual([`/maps/${MAP_B}/api/capabilities`]);
+
+    // Peer authorized on neither map stays denied with 404.
+    const deniedRes = await rpc(
+      { root: sharedRoot, path: "capabilities", method: "GET" },
+      otherPeer,
+      signal,
+    );
+    expect(deniedRes.status).toBe(404);
+  } finally {
+    await discovery.close();
+    await mapAccess.close();
+    fixture.reader.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

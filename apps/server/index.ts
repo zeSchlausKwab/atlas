@@ -454,6 +454,21 @@ const server = Bun.serve<DiscoveryPeerData>({
           },
           { status: 403 },
         );
+      const withPrivateHeaders = (response: Response): Response => {
+        const existing: Record<string, string> = {};
+        response.headers.forEach((value, key) => {
+          existing[key] = value;
+        });
+        const merged = mapAccess.privateHeaders(existing);
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(merged)) headers.set(k, v);
+        const nullBody = response.status === 204 || response.status === 304;
+        return new Response(nullBody ? null : response.body, {
+          status: response.status,
+          statusText: response.statusText,
+          headers,
+        });
+      };
       const localMap = path.match(
         /^\/admin\/maps\/(demo|[a-f0-9-]{36})(\.atlas|\/api\/capabilities)$/,
       );
@@ -475,9 +490,13 @@ const server = Bun.serve<DiscoveryPeerData>({
               { error: "No base map loaded" },
               { status: 404, headers: { "Cache-Control": "no-store" } },
             );
-          return localMap[2] === ".atlas"
-            ? servePackage(localRequest, snapshot, etag, { cors: false })
-            : api(localRequest, remoteAddress);
+          const demoRes =
+            localMap[2] === ".atlas"
+              ? servePackage(localRequest, snapshot, etag, { cors: false })
+              : await api(localRequest, remoteAddress);
+          return mapAccess.isPrivate("demo")
+            ? withPrivateHeaders(demoRes)
+            : demoRes;
         }
         return (
           (await library.handle(localRequest, {
@@ -519,20 +538,7 @@ const server = Bun.serve<DiscoveryPeerData>({
             { status: 403, headers: mapAccess.privateHeaders() },
           );
         }
-        const response = await serve();
-        const existing: Record<string, string> = {};
-        response.headers.forEach((value, key) => {
-          existing[key] = value;
-        });
-        const merged = mapAccess.privateHeaders(existing);
-        const headers = new Headers();
-        for (const [k, v] of Object.entries(merged)) headers.set(k, v);
-        const nullBody = response.status === 204 || response.status === 304;
-        return new Response(nullBody ? null : response.body, {
-          status: response.status,
-          statusText: response.statusText,
-          headers,
-        });
+        return withPrivateHeaders(await serve());
       };
       if (path.startsWith("/api/") || path.startsWith("/maps/demo/api/")) {
         if (!api)

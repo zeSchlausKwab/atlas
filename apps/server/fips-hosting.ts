@@ -319,11 +319,16 @@ export function mapRpcHandler(
     signal: AbortSignal,
   ): Promise<FipsRpcResponse> => {
     signal.throwIfAborted();
-    const map = discovery.liveMapByRoot(rpc.root);
-    if (!map) return { status: 404, body: { error: "Map is not published" } };
-    const effectiveAccess = mapAccess ?? discovery.accessStore;
-    if (effectiveAccess && !effectiveAccess.canAccess(map.id, { fipsPeerId: peer }))
+    const candidates = discovery.liveMapsByRoot(rpc.root);
+    if (!candidates.length)
       return { status: 404, body: { error: "Map is not published" } };
+    const effectiveAccess = mapAccess ?? discovery.accessStore;
+    const map = effectiveAccess
+      ? candidates.find((candidate) =>
+          effectiveAccess.canAccess(candidate.id, { fipsPeerId: peer }),
+        )
+      : candidates[0];
+    if (!map) return { status: 404, body: { error: "Map is not published" } };
     const path = rpc.path.replace(/^\//, "");
     if (
       !/^(?:members\/m[0-9]{1,3}\/)?[a-z][a-z0-9_.-]{0,100}$/.test(path) ||

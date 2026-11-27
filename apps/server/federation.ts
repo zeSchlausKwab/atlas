@@ -217,6 +217,14 @@ export class Federation {
         );
       }
     }
+    if (offer.hashtree?.blossom?.length) {
+      for (const blossom of offer.hashtree.blossom) {
+        await validateOutboundUrl(
+          blossom,
+          this.ssrfOptions(["http:", "https:"]),
+        );
+      }
+    }
     if (offer.url && !offer.url.startsWith("htree://")) {
       await validateOutboundUrl(
         offer.url,

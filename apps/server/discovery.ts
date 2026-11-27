@@ -245,20 +245,28 @@ export class MapDiscovery {
   publishedMap(root: string) {
     return this.publishedOffers().find((m) => m.hashtree?.root === root);
   }
-  /** Live offer for a served root, including private maps for authenticated FIPS/HTTP callers. */
-  liveMapByRoot(root: string): MapOffer | undefined {
+  /** All live offers matching a served root, preferring public published offers first. */
+  liveMapsByRoot(root: string): MapOffer[] {
     const jobs = this.liveJobsByRoot(root);
-    const pub = jobs.find((j) => !this.isPrivate(j.id) && j.event && j.offer);
-    if (pub?.offer) return pub.offer;
+    const offers: MapOffer[] = [];
+    for (const job of jobs) {
+      if (!this.isPrivate(job.id) && job.event && job.offer) {
+        offers.push(job.offer);
+      }
+    }
     for (const job of jobs) {
       if (!this.isPrivate(job.id)) continue;
       const offer = this.offerFor(
         job,
         this.delivery?.origin ?? this.lastOrigin,
       );
-      if (offer) return offer;
+      if (offer) offers.push(offer);
     }
-    return undefined;
+    return offers;
+  }
+  /** Live offer for a served root, including private maps for authenticated FIPS/HTTP callers. */
+  liveMapByRoot(root: string): MapOffer | undefined {
+    return this.liveMapsByRoot(root)[0];
   }
   /** Live Hashtree offer for an admin route (e.g. Private Invite Descriptors), even for private maps. */
   offerForAdmin(id: string): MapOffer | undefined {
