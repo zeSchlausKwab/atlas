@@ -1,6 +1,15 @@
 import { finalizeEvent, verifyEvent, type Event } from 'nostr-tools/pure';
 import { parseCatalog, type MapOffer } from '../../format/src/catalog';
+import { HASH } from './offer';
+import {
+  GEOHASH_PATTERN,
+  GLOBAL_TAG,
+  Z5_TILE_PATTERN,
+  offerSpatialTags,
+  type SpatialTagMetadata,
+} from './spatial-tags';
 export const MAP_KIND = 30064;
+export type AnnouncementMeta = SpatialTagMetadata;
 export function relayUrl(value: string) {
   const u = new URL(value);
   if (!['ws:', 'wss:'].includes(u.protocol) || u.username || u.password || u.hash)
@@ -23,6 +32,7 @@ export function mapAnnouncement(
         ['t', 'atlas-map'],
         ['hash', offer.hashtree.root],
         ['expiration', String(time + 7 * 86400)],
+        ...offerSpatialTags(offer),
       ],
       content: JSON.stringify({
         version: 1,
@@ -37,7 +47,7 @@ export function mapAnnouncement(
 export function parseAnnouncement(
   event: unknown,
   now = Math.floor(Date.now() / 1000),
-): { event: Event; offer: MapOffer } {
+): { event: Event; offer: MapOffer; meta: AnnouncementMeta } {
   if (JSON.stringify(event).length > 256 * 1024) throw new Error('Oversized map announcement');
   // Caller-owned nostr-tools objects may carry a cached verification symbol.
   const e = JSON.parse(JSON.stringify(event)) as Event;
@@ -69,5 +79,96 @@ export function parseAnnouncement(
   const offer = parseCatalog({ maps: [content.map] }, content.map.url)[0]!;
   if (!offer.hashtree || offer.hashtree.root !== tag('hash') || tag('d') !== `atlas/${offer.id}`)
     throw new Error('Map root or identity mismatch');
-  return { event: e, offer };
+
+  const epochTags = e.tags.filter((t) => t[0] === 'epoch');
+  if (epochTags.length > 1) throw new Error('Invalid epoch tag');
+  let epoch: string | undefined;
+  if (epochTags.length === 1) {
+    const value = epochTags[0]![1];
+    if (typeof value !== 'string' || !HASH.test(value))
+      throw new Error('Invalid epoch tag');
+    if (offer.manifest.source?.sha256 && offer.manifest.source.sha256 !== value)
+      throw new Error('Map epoch mismatch');
+    epoch = value;
+  }
+
+  const sourceDateTags = e.tags.filter((t) => t[0] === 'source-date');
+  if (sourceDateTags.length > 1) throw new Error('Invalid source-date tag');
+  let sourceDate: string | undefined;
+  if (sourceDateTags.length === 1) {
+    const value = sourceDateTags[0]![1];
+    if (typeof value !== 'string' || !value.trim() || value.length > 64)
+      throw new Error('Invalid source-date tag');
+    const manifestDate = offer.manifest.source?.extraction?.sourceDate?.trim();
+    if (manifestDate && manifestDate !== value)
+      throw new Error('Map source-date mismatch');
+    sourceDate = value;
+  }
+
+  const bytesTags = e.tags.filter((t) => t[0] === 'bytes');
+  if (
+    bytesTags.length > 1 ||
+    (bytesTags.length === 1 && bytesTags[0]![1] !== String(offer.bytes))
+  )
+    throw new Error('Map bytes tag mismatch');
+
+  const bboxTags = e.tags.filter((t) => t[0] === 'bbox');
+  if (bboxTags.length > 1) throw new Error('Invalid bbox tag');
+  if (bboxTags.length === 1) {
+    const parts = (bboxTags[0]![1] ?? '').split(',');
+    if (
+      parts.length !== 4 ||
+      !parts.every((p) => p.length > 0 && Number.isFinite(Number(p)))
+    )
+      throw new Error('Invalid bbox tag');
+  }
+
+  const geohashes = [
+    ...new Set(
+      e.tags
+        .filter(
+          (t) =>
+            t[0] === 'g' &&
+            typeof t[1] === 'string' &&
+            GEOHASH_PATTERN.test(t[1]),
+        )
+        .map((t) => t[1]!),
+    ),
+  ];
+  const z5Tiles = [
+    ...new Set(
+      e.tags
+        .filter(
+          (t) =>
+            t[0] === 't' &&
+            typeof t[1] === 'string' &&
+            Z5_TILE_PATTERN.test(t[1]),
+        )
+        .map((t) => t[1]!),
+    ),
+  ];
+  const global = e.tags.some((t) => t[0] === 't' && t[1] === GLOBAL_TAG);
+  const capabilities = [
+    ...new Set(
+      e.tags
+        .filter(
+          (t) =>
+            t[0] === 'cap' &&
+            typeof t[1] === 'string' &&
+            t[1].length > 0 &&
+            t[1].length <= 64,
+        )
+        .map((t) => t[1]!),
+    ),
+  ];
+
+  const meta: AnnouncementMeta = {
+    geohashes,
+    z5Tiles,
+    global,
+    ...(epoch !== undefined ? { epoch } : {}),
+    ...(sourceDate !== undefined ? { sourceDate } : {}),
+    capabilities,
+  };
+  return { event: e, offer, meta };
 }
