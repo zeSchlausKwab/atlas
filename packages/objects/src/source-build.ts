@@ -71,22 +71,27 @@ export async function writeSourceObjects(
       // Native source_object_cells is ordered by (cell,rowid). Keep nearby payloads
       // together without a dataset-sized sort, and resume at the exact cell/row.
       const rows = db.prepare<
-        { cell: number; rowid: number; data: Uint8Array },
+        { cell: number; rowid: number; id: string | null; data: Uint8Array },
         [number, number]
       >(
-        "SELECT rowid,cell,data FROM source_objects WHERE (cell,rowid)>(?,?) ORDER BY cell,rowid",
+        "SELECT rowid,id,cell,data FROM source_objects WHERE (cell,rowid)>(?,?) ORDER BY cell,rowid",
       );
       try {
-        for (const { cell, rowid, data } of rows.iterate(
+        for (const { cell, rowid, id, data } of rows.iterate(
           input.lastCell,
           input.lastRow,
         )) {
           signal?.throwIfAborted();
-          const v: SourceObject = JSON.parse(
-            new TextDecoder().decode(
-              Bun.gunzipSync(data as Uint8Array<ArrayBuffer>),
-            ),
-          );
+          let raw: Uint8Array;
+          try {
+            raw = Bun.gunzipSync(data as Uint8Array<ArrayBuffer>);
+          } catch (error) {
+            throw new Error(
+              `Failed to decompress source object ${id ?? "<unknown>"} (rowid ${rowid}, cell ${cell}): ${error instanceof Error ? error.message : String(error)}`,
+              { cause: error },
+            );
+          }
+          const v: SourceObject = JSON.parse(new TextDecoder().decode(raw));
           const kind = v.id.split("/")[0]!;
           input.encountered[kind] = (input.encountered[kind] ?? 0) + 1;
           if (!region || !v.geometry || geomIntersects(v.geometry, region))

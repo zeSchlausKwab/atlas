@@ -681,14 +681,26 @@ export async function compilePartitioned(o: PartitionedOptions) {
                   "Building search, labels and selectable features",
                   featureTotal,
                 );
-                for (const { data } of source!
+                for (const { rowid, id, data } of source!
                   .query<
-                    { data: Uint8Array },
+                    { rowid: number; id: string | null; data: Uint8Array },
                     []
-                  >("SELECT data FROM features" + featureWhere + " ORDER BY rowid")
+                  >(
+                    "SELECT rowid, id, data FROM features" +
+                      featureWhere +
+                      " ORDER BY rowid",
+                  )
                   .iterate()) {
                   signal.throwIfAborted();
-                  const bytes = Bun.gunzipSync(data as Uint8Array<ArrayBuffer>);
+                  let bytes: Uint8Array;
+                  try {
+                    bytes = Bun.gunzipSync(data as Uint8Array<ArrayBuffer>);
+                  } catch (error) {
+                    throw new Error(
+                      `Failed to decompress source feature ${id ?? "<unknown>"} (rowid ${rowid}): ${error instanceof Error ? error.message : String(error)}`,
+                      { cause: error },
+                    );
+                  }
                   if (bytes.length > 64 * 1024 * 1024)
                     throw new Error(
                       "Source object exceeds semantic working-set budget",

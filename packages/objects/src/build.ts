@@ -351,9 +351,16 @@ export class ObjectWriter {
             this.state.last?.id ?? "",
           )) {
           this.signal?.throwIfAborted();
-          const json = new TextDecoder().decode(
-            Bun.gunzipSync(row.data as Uint8Array<ArrayBuffer>),
-          );
+          let inflated: Uint8Array;
+          try {
+            inflated = Bun.gunzipSync(row.data as Uint8Array<ArrayBuffer>);
+          } catch (error) {
+            throw new Error(
+              `Failed to decompress staged object ${row.id}: ${error instanceof Error ? error.message : String(error)}`,
+              { cause: error },
+            );
+          }
+          const json = new TextDecoder().decode(inflated);
           const v: ObjectRecord = JSON.parse(json);
           if (encode(v).length > 256 * 1024)
             throw new Error(`Object ${v.id} metadata exceeds 256 KiB`);

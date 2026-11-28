@@ -7,20 +7,73 @@ use crate::{
     source_checkpoint::{discard_legacy, Progress, State},
     world::WorldProfile,
 };
-use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use flate2::{read::GzDecoder, write::GzEncoder, Compression, Crc};
 use osmpbfreader::{blocks, NodeId, OsmId, OsmObj, Relation, RelationId, WayId};
 use rayon::prelude::*;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+    path::Path,
+};
 
 type Error = Box<dyn std::error::Error>;
 
+fn verify_gzip_blob(gzipped: &[u8], expected_crc: u32, expected_len: usize) -> bool {
+    if gzipped.len() < 18 {
+        return false;
+    }
+    let trailer_crc =
+        u32::from_le_bytes(gzipped[gzipped.len() - 8..gzipped.len() - 4].try_into().unwrap());
+    let trailer_len = u32::from_le_bytes(gzipped[gzipped.len() - 4..].try_into().unwrap());
+    if trailer_crc != expected_crc || trailer_len != expected_len as u32 {
+        return false;
+    }
+    // Verify the compressed deflate stream also round-trips cleanly to the exact CRC & length,
+    // catching transient non-ECC RAM bit-flips in either deflate or crc32 passes before commit.
+    let mut decoder = GzDecoder::new(gzipped);
+    let mut check_crc = Crc::new();
+    let mut total = 0usize;
+    let mut buf = [0u8; 8192];
+    loop {
+        match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                check_crc.update(&buf[..n]);
+                total += n;
+                if total > expected_len {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    total == expected_len && check_crc.sum() == expected_crc
+}
+
 fn pack(value: &impl Serialize) -> Result<Vec<u8>, Error> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-    serde_json::to_writer(&mut encoder, value)?;
-    Ok(encoder.finish()?)
+    let raw = serde_json::to_vec(value)?;
+    let mut crc = Crc::new();
+    crc.update(&raw);
+    let expected_crc = crc.sum();
+    for attempt in 0..3 {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&raw)?;
+        let out = encoder.finish()?;
+        if verify_gzip_blob(&out, expected_crc, raw.len()) {
+            return Ok(out);
+        }
+        if attempt == 2 {
+            return Err(format!(
+                "Gzip integrity verification failed after 3 attempts (expected crc {expected_crc:#010x}, len {}); possible hardware memory error",
+                raw.len()
+            )
+            .into());
+        }
+    }
+    unreachable!()
 }
 
 fn unpack<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
@@ -1014,5 +1067,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1000, "uncommitted geometry must be rolled back");
+    }
+
+    #[test]
+    fn pack_verifies_gzip_crc_and_detects_bit_flip() {
+        let payload = json!({
+            "id": "way/472281608",
+            "coords": [[15.0690731, 48.5247527], [15.069266, 48.5248]],
+            "tags": { "landuse": "meadow" }
+        });
+        let raw = serde_json::to_vec(&payload).unwrap();
+        let mut crc = Crc::new();
+        crc.update(&raw);
+        let packed = pack(&payload).unwrap();
+        assert!(verify_gzip_blob(&packed, crc.sum(), raw.len()));
+        let decoded: Value = unpack(&packed).unwrap();
+        assert_eq!(decoded, payload);
+        let mut corrupted = packed.clone();
+        let crc_idx = corrupted.len() - 8;
+        corrupted[crc_idx] ^= 0x01;
+        assert!(!verify_gzip_blob(&corrupted, crc.sum(), raw.len()));
     }
 }
