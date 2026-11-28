@@ -153,7 +153,7 @@ impl Link {
             FipsTcpEndpoint::bind(
                 endpoint.clone(),
                 SERVICE_PORT,
-                fips_tcp::Config::default(),
+                crate::mux::fips_tcp_config(),
                 0x41544c43,
             )
             .await

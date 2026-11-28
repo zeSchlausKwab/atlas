@@ -149,6 +149,8 @@ struct BlobConnection {
     active_v2: HashMap<u32, Arc<AtomicBool>>,
     v1_dispatched: bool,
     v1_closing: bool,
+    v2_blobs_served: u64,
+    v2_bytes_served: u64,
     opened: Instant,
     last_activity: Instant,
 }
@@ -164,6 +166,8 @@ impl BlobConnection {
             active_v2: HashMap::new(),
             v1_dispatched: false,
             v1_closing: false,
+            v2_blobs_served: 0,
+            v2_bytes_served: 0,
             opened: now,
             last_activity: now,
         }
@@ -174,6 +178,119 @@ impl BlobConnection {
             flag.store(true, Ordering::SeqCst);
         }
         self.active_v2.clear();
+    }
+
+    fn record_v2_blob_served(&mut self, bytes: usize) {
+        self.v2_blobs_served += 1;
+        self.v2_bytes_served += bytes as u64;
+    }
+
+    fn v2_closed_summary(&self) -> Option<Value> {
+        if self.protocol == Some(StreamProtocol::V2Mux) {
+            Some(json!({
+                "stage": "v2-closed",
+                "blobs": self.v2_blobs_served,
+                "bytes": self.v2_bytes_served
+            }))
+        } else {
+            None
+        }
+    }
+
+    fn log_v2_closed(&self) {
+        if let Some(summary) = self.v2_closed_summary() {
+            eprintln!("{summary}");
+        }
+    }
+}
+
+async fn apply_blob_work_outcome(
+    outcome: BlobWorkOutcome,
+    active: &mut HashMap<ConnectionId, BlobConnection>,
+    tcp: &mut FipsTcpEndpoint,
+    cfg: &BlobServerConfig,
+) {
+    let Some(conn) = active.get_mut(&outcome.conn_id) else {
+        return;
+    };
+    conn.last_activity = Instant::now();
+    match outcome.req_id {
+        None => {
+            // Legacy v1 single-shot reply: [0x48, 0x01, found(0|1), u32be len, bytes]
+            match outcome.result {
+                Ok(opt) => {
+                    let data = opt.unwrap_or_default();
+                    let found = !data.is_empty();
+                    let mut resp = Vec::with_capacity(7 + data.len());
+                    resp.extend_from_slice(&[0x48, 0x01, if found { 1 } else { 0 }]);
+                    resp.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                    resp.extend_from_slice(&data);
+                    conn.write_queue.push(None, resp);
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "stage": "served",
+                            "protocol": "v1",
+                            "listenerTransport": cfg.transport_label,
+                            "hash": outcome.hash_label,
+                            "bytes": data.len(),
+                            "found": found
+                        })
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "{}",
+                        json!({"stage": "client-error", "protocol": "v1", "message": err.to_string()})
+                    );
+                    let _ = tcp.abort(outcome.conn_id).await;
+                    conn.cancel_all();
+                    active.remove(&outcome.conn_id);
+                }
+            }
+        }
+        Some(req_id) => {
+            let Some(flag) = conn.active_v2.remove(&req_id) else {
+                // Already cancelled by peer; drop bytes without sending.
+                return;
+            };
+            if flag.load(Ordering::Relaxed) {
+                return;
+            }
+            let frame = match outcome.result {
+                Ok(Some(bytes)) => {
+                    if outcome.is_catalog {
+                        eprintln!(
+                            "{}",
+                            json!({
+                                "stage": "served-catalog",
+                                "protocol": "v2",
+                                "bytes": bytes.len()
+                            })
+                        );
+                    }
+                    if bytes.len() > MAX_BLOB {
+                        encode_mux_frame(
+                            req_id,
+                            BLOB_KIND_ERROR,
+                            b"Atlas blob exceeds 2 MiB limit",
+                        )
+                    } else {
+                        if !outcome.is_catalog {
+                            conn.record_v2_blob_served(bytes.len());
+                        }
+                        encode_mux_frame(req_id, BLOB_KIND_FOUND, &bytes)
+                    }
+                }
+                Ok(None) => encode_mux_frame(req_id, BLOB_KIND_MISSING, &[]),
+                Err(err) => {
+                    let msg = err.to_string();
+                    let truncated = &msg.as_bytes()[..msg.len().min(MAX_ERROR_BYTES)];
+                    encode_mux_frame(req_id, BLOB_KIND_ERROR, truncated)
+                }
+            };
+            conn.write_queue.push(Some(req_id), frame);
+        }
     }
 }
 
@@ -265,85 +382,7 @@ pub async fn run_blob_server(
 
         // 2. Drain any completed background disk/catalog lookups immediately.
         while let Ok(outcome) = done_rx.try_recv() {
-            let Some(conn) = active.get_mut(&outcome.conn_id) else {
-                continue;
-            };
-            conn.last_activity = Instant::now();
-            match outcome.req_id {
-                None => {
-                    // Legacy v1 single-shot reply: [0x48, 0x01, found(0|1), u32be len, bytes]
-                    match outcome.result {
-                        Ok(opt) => {
-                            let data = opt.unwrap_or_default();
-                            let found = !data.is_empty();
-                            let mut resp = Vec::with_capacity(7 + data.len());
-                            resp.extend_from_slice(&[0x48, 0x01, if found { 1 } else { 0 }]);
-                            resp.extend_from_slice(&(data.len() as u32).to_be_bytes());
-                            resp.extend_from_slice(&data);
-                            conn.write_queue.push(None, resp);
-                            eprintln!(
-                                "{}",
-                                json!({
-                                    "stage": "served",
-                                    "protocol": "v1",
-                                    "listenerTransport": cfg.transport_label,
-                                    "hash": outcome.hash_label,
-                                    "bytes": data.len(),
-                                    "found": found
-                                })
-                            );
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "{}",
-                                json!({"stage": "client-error", "protocol": "v1", "message": err.to_string()})
-                            );
-                            let _ = tcp.abort(outcome.conn_id).await;
-                            conn.cancel_all();
-                            active.remove(&outcome.conn_id);
-                        }
-                    }
-                }
-                Some(req_id) => {
-                    let Some(flag) = conn.active_v2.remove(&req_id) else {
-                        // Already cancelled by peer; drop bytes without sending.
-                        continue;
-                    };
-                    if flag.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    let frame = match outcome.result {
-                        Ok(Some(bytes)) => {
-                            if outcome.is_catalog {
-                                eprintln!(
-                                    "{}",
-                                    json!({
-                                        "stage": "served-catalog",
-                                        "protocol": "v2",
-                                        "bytes": bytes.len()
-                                    })
-                                );
-                            }
-                            if bytes.len() > MAX_BLOB {
-                                encode_mux_frame(
-                                    req_id,
-                                    BLOB_KIND_ERROR,
-                                    b"Atlas blob exceeds 2 MiB limit",
-                                )
-                            } else {
-                                encode_mux_frame(req_id, BLOB_KIND_FOUND, &bytes)
-                            }
-                        }
-                        Ok(None) => encode_mux_frame(req_id, BLOB_KIND_MISSING, &[]),
-                        Err(err) => {
-                            let msg = err.to_string();
-                            let truncated = &msg.as_bytes()[..msg.len().min(MAX_ERROR_BYTES)];
-                            encode_mux_frame(req_id, BLOB_KIND_ERROR, truncated)
-                        }
-                    };
-                    conn.write_queue.push(Some(req_id), frame);
-                }
-            }
+            apply_blob_work_outcome(outcome, &mut active, &mut tcp, &cfg).await;
         }
 
         // 3. Drive reads, frame parsing, and 64 KiB writes across all active streams.
@@ -584,6 +623,7 @@ pub async fn run_blob_server(
         }
         for id in remove {
             if let Some(mut conn) = active.remove(&id) {
+                conn.log_v2_closed();
                 conn.cancel_all();
             }
         }
@@ -600,81 +640,7 @@ pub async fn run_blob_server(
             }
             maybe_done = done_rx.recv() => {
                 if let Some(outcome) = maybe_done {
-                    // Re-queue onto the same connection synchronously before looping.
-                    if let Some(conn) = active.get_mut(&outcome.conn_id) {
-                        conn.last_activity = Instant::now();
-                        match outcome.req_id {
-                            None => {
-                                match outcome.result {
-                                    Ok(opt) => {
-                                        let data = opt.unwrap_or_default();
-                                        let found = !data.is_empty();
-                                        let mut resp = Vec::with_capacity(7 + data.len());
-                                        resp.extend_from_slice(&[0x48, 0x01, if found { 1 } else { 0 }]);
-                                        resp.extend_from_slice(&(data.len() as u32).to_be_bytes());
-                                        resp.extend_from_slice(&data);
-                                        conn.write_queue.push(None, resp);
-                                        eprintln!(
-                                            "{}",
-                                            json!({
-                                                "stage": "served",
-                                                "protocol": "v1",
-                                                "listenerTransport": cfg.transport_label,
-                                                "hash": outcome.hash_label,
-                                                "bytes": data.len(),
-                                                "found": found
-                                            })
-                                        );
-                                    }
-                                    Err(err) => {
-                                        eprintln!(
-                                            "{}",
-                                            json!({"stage": "client-error", "protocol": "v1", "message": err.to_string()})
-                                        );
-                                        let _ = tcp.abort(outcome.conn_id).await;
-                                        conn.cancel_all();
-                                        active.remove(&outcome.conn_id);
-                                    }
-                                }
-                            }
-                            Some(req_id) => {
-                                if let Some(flag) = conn.active_v2.remove(&req_id) {
-                                    if !flag.load(Ordering::Relaxed) {
-                                        let frame = match outcome.result {
-                                            Ok(Some(bytes)) => {
-                                                if outcome.is_catalog {
-                                                    eprintln!(
-                                                        "{}",
-                                                        json!({
-                                                            "stage": "served-catalog",
-                                                            "protocol": "v2",
-                                                            "bytes": bytes.len()
-                                                        })
-                                                    );
-                                                }
-                                                if bytes.len() > MAX_BLOB {
-                                                    encode_mux_frame(
-                                                        req_id,
-                                                        BLOB_KIND_ERROR,
-                                                        b"Atlas blob exceeds 2 MiB limit",
-                                                    )
-                                                } else {
-                                                    encode_mux_frame(req_id, BLOB_KIND_FOUND, &bytes)
-                                                }
-                                            }
-                                            Ok(None) => encode_mux_frame(req_id, BLOB_KIND_MISSING, &[]),
-                                            Err(err) => {
-                                                let msg = err.to_string();
-                                                let truncated = &msg.as_bytes()[..msg.len().min(MAX_ERROR_BYTES)];
-                                                encode_mux_frame(req_id, BLOB_KIND_ERROR, truncated)
-                                            }
-                                        };
-                                        conn.write_queue.push(Some(req_id), frame);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    apply_blob_work_outcome(outcome, &mut active, &mut tcp, &cfg).await;
                 }
             }
             _ = poll_tick.tick() => {
@@ -684,6 +650,7 @@ pub async fn run_blob_server(
     }
 
     for (id, mut conn) in active.drain() {
+        conn.log_v2_closed();
         conn.cancel_all();
         let _ = tcp.abort(id).await;
     }
@@ -1508,5 +1475,30 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), rpc_task).await;
         http_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blob_connection_tracks_v2_closed_summary_only_for_v2_streams() {
+        let mut v1 = BlobConnection::new("peer-v1".into());
+        v1.protocol = Some(StreamProtocol::V1SingleShot);
+        assert_eq!(v1.v2_closed_summary(), None);
+
+        let mut undetected = BlobConnection::new("peer-none".into());
+        assert_eq!(undetected.v2_closed_summary(), None);
+        undetected.record_v2_blob_served(128);
+        assert_eq!(undetected.v2_closed_summary(), None);
+
+        let mut v2 = BlobConnection::new("peer-v2".into());
+        v2.protocol = Some(StreamProtocol::V2Mux);
+        assert_eq!(
+            v2.v2_closed_summary(),
+            Some(json!({"stage": "v2-closed", "blobs": 0, "bytes": 0}))
+        );
+        v2.record_v2_blob_served(4096);
+        v2.record_v2_blob_served(16384);
+        assert_eq!(
+            v2.v2_closed_summary(),
+            Some(json!({"stage": "v2-closed", "blobs": 2, "bytes": 20480}))
+        );
     }
 }

@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 pub const MUX_HEADER_BYTES: usize = 9;
 /// Read/write slice granularity (64 KiB, matching TS `MUX_IO_CHUNK_BYTES`).
 pub const MUX_IO_CHUNK_BYTES: usize = 64 * 1024;
-/// Slow retransmit/keepalive poll cadence for `FipsTcpEndpoint::poll()` (`min_rto_ms` is 200 ms).
+/// Slow retransmit/keepalive poll cadence for `FipsTcpEndpoint::poll()` (`min_rto_ms` is 150 ms).
 pub const FIPS_TCP_POLL_INTERVAL_MS: u64 = 50;
 
 /// Legacy single-shot v1 request magic bytes (`0x48 0x01`).
@@ -32,13 +32,18 @@ pub const MAX_SERVER_CONCURRENT_PER_CONN: usize = 64;
 
 /// Recommended FIPS/TCP configuration for multiplexed streams (1 MiB send buffer, 64 KiB recv).
 /// Keep high `max_connections_per_peer` so legacy v1 single-shot bursts in `TIME_WAIT` (30s)
-/// never starve new streams from the same peer.
+/// never starve new streams from the same peer, and bound RTO backoff/retries for lossy
+/// cellular and residential ISP links without SACK.
 pub fn fips_tcp_config() -> TcpConfig {
     TcpConfig {
         send_buffer: 1024 * 1024,
         receive_buffer: u16::MAX as usize,
         max_connections: 1024,
         max_connections_per_peer: 256,
+        initial_rto_ms: 400,
+        min_rto_ms: 150,
+        max_rto_ms: 2_500,
+        max_retransmissions: 20,
         ..TcpConfig::default()
     }
 }
@@ -361,5 +366,18 @@ mod tests {
         assert!(q.cancel_req(2));
         assert_eq!(q.len(), 3);
         assert_eq!(q.queue[2].req_id, Some(3));
+    }
+
+    #[test]
+    fn fips_tcp_config_bounds_rto_and_retries_for_lossy_links() {
+        let cfg = fips_tcp_config();
+        assert_eq!(cfg.send_buffer, 1024 * 1024);
+        assert_eq!(cfg.receive_buffer, u16::MAX as usize);
+        assert_eq!(cfg.max_connections, 1024);
+        assert_eq!(cfg.max_connections_per_peer, 256);
+        assert_eq!(cfg.initial_rto_ms, 400);
+        assert_eq!(cfg.min_rto_ms, 150);
+        assert_eq!(cfg.max_rto_ms, 2_500);
+        assert_eq!(cfg.max_retransmissions, 20);
     }
 }
