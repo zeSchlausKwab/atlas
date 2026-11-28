@@ -58,6 +58,11 @@ impl Event {
         );
         Ok(&tags[0][1])
     }
+    fn has_tag(&self, name: &str, value: &str) -> bool {
+        self.tags
+            .iter()
+            .any(|t| t.len() >= 2 && t[0] == name && t[1] == value)
+    }
     fn check(&self, publisher: &str, peer: &str, time: u64) -> Result<(Value, u64)> {
         ensure!(
             self.content.len() <= 256 * 1024 && self.kind == 30064 && self.pubkey == publisher,
@@ -80,8 +85,17 @@ impl Event {
             "Map announcement expired or outside validity window"
         );
         ensure!(
-            self.tag("l")? == "hashtree"
-                && self.tag("t")? == "atlas-map"
+            !self.tags.iter().any(|t| {
+                matches!(
+                    t.first().map(String::as_str),
+                    Some("key" | "encryptedKey" | "selfEncryptedKey")
+                )
+            }),
+            "Encrypted map offers are not supported"
+        );
+        ensure!(
+            self.has_tag("l", "hashtree")
+                && self.has_tag("t", "atlas-map")
                 && self.tag("native-peer")? == peer,
             "Map does not authorize this native provider"
         );
@@ -436,5 +450,101 @@ mod tests {
             assert!(policy.accept(&root, &root, &node, 1001).is_err());
             assert!(policy.check(&root, &child, 1001).is_err());
         }
+    }
+
+    fn sign_with_tags(root: &str, size: u64, tags: Vec<Vec<String>>) -> (Vec<u8>, String) {
+        let secp = Secp256k1::new();
+        let key = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[9; 32]).unwrap());
+        let publisher = key.x_only_public_key().0.to_string();
+        let mut event = Event {
+            id: String::new(),
+            pubkey: publisher.clone(),
+            created_at: 1000,
+            kind: 30064,
+            tags,
+            content: json!({
+                "version": 1,
+                "nativeProfile": "atlas-native-v1",
+                "map": {
+                    "id": "spatial-test",
+                    "url": format!("htree://{root}"),
+                    "bytes": size,
+                    "manifest": {
+                        "snapshot": "00".repeat(32),
+                        "name": "Spatial Test",
+                        "bounds": [15.3, 47.6, 15.72, 48.12],
+                        "minZoom": 0,
+                        "maxZoom": 16
+                    },
+                    "hashtree": {
+                        "version": 1,
+                        "root": root,
+                        "bytes": size,
+                        "chunkBytes": 65536,
+                        "providers": []
+                    }
+                }
+            })
+            .to_string(),
+            sig: String::new(),
+        };
+        let digest = event.digest().unwrap();
+        event.id = hex::encode(digest);
+        event.sig = secp
+            .sign_schnorr_no_aux_rand(&Message::from_digest(digest), &key)
+            .to_string();
+        (serde_json::to_vec(&vec![event]).unwrap(), publisher)
+    }
+
+    #[test]
+    fn accepts_spatial_nostr_tags_and_keeps_membership_strict() {
+        let root = "ab".repeat(32);
+        let spatial_tags = vec![
+            vec!["d".into(), "atlas/spatial-test".into()],
+            vec!["l".into(), "hashtree".into()],
+            vec!["l".into(), "atlas-spatial".into(), "atlas".into()],
+            vec!["t".into(), "atlas-map".into()],
+            vec!["t".into(), "atlas-z5-17-11".into()],
+            vec!["t".into(), "atlas-global".into()],
+            vec!["hash".into(), root.clone()],
+            vec!["expiration".into(), "2000".into()],
+            vec!["native-peer".into(), "peer".into()],
+            vec!["g".into(), "u2".into()],
+            vec!["g".into(), "u2d".into()],
+            vec!["cap".into(), "vector".into()],
+            vec!["cap".into(), "routing:driving".into()],
+            vec!["cap".into(), "ai-scene".into()],
+            vec!["bbox".into(), "15.3,47.6,15.72,48.12".into()],
+            vec!["bytes".into(), "20000".into()],
+            vec!["epoch".into(), "cd".repeat(32)],
+            vec!["source-date".into(), "2026-10-06".into()],
+        ];
+        let (bytes, publisher) = sign_with_tags(&root, 20000, spatial_tags.clone());
+        let policy = Policy::discover(&bytes, &publisher, "peer", 1001).unwrap();
+        assert_eq!(policy.offers.len(), 1);
+
+        // Missing ["t", "atlas-map"] must still be rejected even when other `t` tags exist.
+        let without_atlas_map: Vec<_> = spatial_tags
+            .iter()
+            .filter(|t| !(t[0] == "t" && t[1] == "atlas-map"))
+            .cloned()
+            .collect();
+        let (bytes, publisher) = sign_with_tags(&root, 20000, without_atlas_map);
+        assert!(Policy::discover(&bytes, &publisher, "peer", 1001).is_err());
+
+        // Missing ["l", "hashtree"] must still be rejected even when other `l` tags exist.
+        let without_hashtree: Vec<_> = spatial_tags
+            .iter()
+            .filter(|t| !(t[0] == "l" && t[1] == "hashtree"))
+            .cloned()
+            .collect();
+        let (bytes, publisher) = sign_with_tags(&root, 20000, without_hashtree);
+        assert!(Policy::discover(&bytes, &publisher, "peer", 1001).is_err());
+
+        // Duplicate single-valued tags like `native-peer` or `hash` remain rejected.
+        let mut dup_peer = spatial_tags.clone();
+        dup_peer.push(vec!["native-peer".into(), "other".into()]);
+        let (bytes, publisher) = sign_with_tags(&root, 20000, dup_peer);
+        assert!(Policy::discover(&bytes, &publisher, "peer", 1001).is_err());
     }
 }

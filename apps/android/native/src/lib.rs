@@ -338,10 +338,15 @@ mod tests {
 }
 
 pub mod atlas;
+pub mod mux;
 pub mod policy;
+pub mod rpc;
 
 #[cfg(not(target_os = "android"))]
 pub mod host_store;
+
+#[cfg(not(target_os = "android"))]
+pub mod server;
 
 #[cfg(not(target_os = "android"))]
 pub mod uplinks;

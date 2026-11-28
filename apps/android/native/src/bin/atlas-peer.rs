@@ -1,15 +1,23 @@
-//! Isolated Atlas snapshot provider. Direct native TCP/UDP; no HTTP or WebSocket hop.
+//! Isolated Atlas snapshot provider. Direct native TCP/UDP; no HTTP or WebSocket hop on data plane.
+//! Port 39018: auto-detecting v1 single-shot + persistent MuxStream v2 blob & catalog server.
+//! Port 39019: persistent MuxStream Atlas FIPS RPC server (when `--rpc-upstream` is configured).
 use anyhow::{Context, Result, ensure};
 use fips_core::FipsEndpoint;
-use fips_tcp::ConnectionId;
-use fips_tcp_endpoint::FipsTcpEndpoint;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use soy_fips_demo::{Request, SERVICE_PORT, config, milliseconds, pump};
+use soy_fips_demo::{
+    Request, SERVICE_PORT, config,
+    host_store::{CatalogOffer, HostStore},
+    rpc::{FIPS_RPC_PORT, RpcUpstream},
+    server::{BlobServerConfig, run_blob_server, run_rpc_server, signed_catalog_with_tags},
+};
 use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, Instant},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 #[tokio::main]
@@ -30,18 +38,45 @@ async fn main() -> Result<()> {
             serve(transport, bind, address, corrupt).await?;
         }
         _ => anyhow::bail!(
-            "Usage: atlas-peer serve tcp|udp bind-IP:port visible-IP:port exported-directory [--corrupt] [--host-data /path/to/atlas/data] [--bootstrap public-seed.json] [--uplinks native-entries.json]"
+            "Usage: atlas-peer serve tcp|udp bind-IP:port visible-IP:port state-directory [--corrupt] [--host-data /path/to/atlas/data] [--rpc-upstream http://127.0.0.1:3100] [--bootstrap public-seed.json] [--uplinks native-entries.json]"
         ),
     }
     Ok(())
 }
 
-struct Transfer {
-    request: Vec<u8>,
-    response: Vec<u8>,
-    offset: usize,
-    opened: Instant,
-    closing: bool,
+fn arg_value(flag: &str) -> Result<Option<String>> {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == flag) {
+        let value = args
+            .get(pos + 1)
+            .cloned()
+            .with_context(|| format!("{flag} requires a value"))?;
+        Ok(Some(value))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn wait_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(s) = sigterm.as_mut() {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 async fn serve(transport: &str, bind: &str, address: &str, corrupt: bool) -> Result<()> {
@@ -51,30 +86,23 @@ async fn serve(transport: &str, bind: &str, address: &str, corrupt: bool) -> Res
         .context("Fixture bind must be numeric IP:port")?;
     let directory = std::env::args()
         .nth(5)
-        .context("provide exported map directory after visible endpoint")?;
-    let seed_path = std::env::args()
-        .position(|a| a == "--bootstrap")
-        .map(|n| {
-            std::env::args()
-                .nth(n + 1)
-                .context("--bootstrap needs a public JSON file")
-        })
-        .transpose()?;
-    let bootstrap: Option<soy_fips_demo::atlas::Bootstrap> = seed_path
+        .context("provide state/exported directory after visible endpoint")?;
+    std::fs::create_dir_all(&directory)?;
+
+    let bootstrap: Option<soy_fips_demo::atlas::Bootstrap> = arg_value("--bootstrap")?
         .map(|p| -> Result<_> { Ok(serde_json::from_slice(&std::fs::read(p)?)?) })
         .transpose()?;
     let peer_secret = persistent_secret(
         &directory,
         if bootstrap.is_some() {
             "peer-mesh.key"
+        } else if transport == "tcp" {
+            "peer-tcp.key"
         } else {
-            if transport == "tcp" {
-                "peer-tcp.key"
-            } else {
-                "peer-udp.key"
-            }
+            "peer-udp.key"
         },
     )?;
+
     let mut c = config(transport, Some(bind))?;
     // The provider joins the entry peer outbound; it need not have a public address.
     if let Some(seed) = &bootstrap {
@@ -91,21 +119,19 @@ async fn serve(transport: &str, bind: &str, address: &str, corrupt: bool) -> Res
             &seed.address,
         ));
     }
-    let uplinks = std::env::args()
-        .position(|a| a == "--uplinks")
-        .map(|n| -> Result<soy_fips_demo::uplinks::Uplinks> {
+
+    let uplinks = arg_value("--uplinks")?
+        .map(|path| -> Result<soy_fips_demo::uplinks::Uplinks> {
             ensure!(
                 bootstrap.is_some(),
                 "--uplinks requires mesh mode (--bootstrap)"
             );
-            let path = std::env::args()
-                .nth(n + 1)
-                .context("--uplinks needs a public JSON file")?;
             Ok(serde_json::from_slice(&std::fs::read(path)?)?)
         })
         .transpose()?
         .unwrap_or_default();
     let c = uplinks.apply(c)?;
+
     let endpoint = Arc::new(
         FipsEndpoint::builder()
             .config(c)
@@ -114,44 +140,68 @@ async fn serve(transport: &str, bind: &str, address: &str, corrupt: bool) -> Res
             .bind()
             .await?,
     );
-    let host_arg = std::env::args()
-        .position(|a| a == "--host-data")
-        .map(|n| {
-            std::env::args()
-                .nth(n + 1)
-                .context("--host-data needs a path")
-        })
+
+    let host_arg = arg_value("--host-data")?;
+    let rpc_upstream = arg_value("--rpc-upstream")?
+        .map(|u| RpcUpstream::parse(&u))
         .transpose()?;
+    if rpc_upstream.is_some() {
+        ensure!(
+            host_arg.is_some(),
+            "--rpc-upstream requires --host-data so root authorization can be enforced"
+        );
+    }
+
     let mut host_store = host_arg
         .as_ref()
-        .map(|p| soy_fips_demo::host_store::HostStore::open(std::path::Path::new(&p)))
+        .map(|p| HostStore::open(Path::new(p)))
         .transpose()?;
-    let offers: Vec<serde_json::Value> = if let Some(store) = &host_store {
-        store.offers()
+    let catalog_offers: Vec<CatalogOffer> = if let Some(store) = &mut host_store {
+        store.catalog_offers_for_peer(None)
     } else {
-        serde_json::from_slice(&std::fs::read(
-            std::path::Path::new(&directory).join("offers.json"),
-        )?)?
+        let raw: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(Path::new(&directory).join("offers.json"))?)?;
+        raw.into_iter()
+            .map(|offer| CatalogOffer {
+                offer,
+                extra_tags: Vec::new(),
+            })
+            .collect()
     };
-    ensure!(
-        !offers.is_empty() && offers.len() <= 16,
-        "Expected 1–16 exported maps"
-    );
+    let offers: Vec<serde_json::Value> = catalog_offers.iter().map(|c| c.offer.clone()).collect();
+    if host_store.is_none() {
+        ensure!(
+            !offers.is_empty() && offers.len() <= 16,
+            "Expected 1–16 exported maps"
+        );
+    }
+
     let secret = if bootstrap.is_some() {
         peer_secret
     } else {
         persistent_secret(&directory, &format!("publisher-{transport}.key"))?
     };
-    let (publisher, new_payload) = signed_catalog(&offers, &endpoint.npub(), secret)?;
+
     let time = soy_fips_demo::policy::now();
-    let catalog_path = std::path::Path::new(&directory).join(format!("catalog-{transport}.json"));
-    let previous = std::fs::read(&catalog_path).ok().filter(|b| {
-        soy_fips_demo::policy::Policy::discover(b, &publisher, &endpoint.npub(), time)
-            .is_ok_and(|p| p.offers == offers)
-    });
-    let payload = previous.unwrap_or(new_payload);
-    std::fs::write(&catalog_path, &payload)?;
-    let hash = hex::encode(Sha256::digest(&payload));
+    let (publisher, payload, hash) = if !catalog_offers.is_empty() {
+        let (publisher, new_payload) =
+            signed_catalog_with_tags(&catalog_offers, &endpoint.npub(), secret)?;
+        let catalog_path = Path::new(&directory).join(format!("catalog-{transport}.json"));
+        let previous = std::fs::read(&catalog_path).ok().filter(|b| {
+            soy_fips_demo::policy::Policy::discover(b, &publisher, &endpoint.npub(), time)
+                .is_ok_and(|p| p.offers == offers)
+        });
+        let payload = previous.unwrap_or(new_payload);
+        std::fs::write(&catalog_path, &payload)?;
+        soy_fips_demo::policy::Policy::discover(&payload, &publisher, &endpoint.npub(), time)?;
+        let hash = hex::encode(Sha256::digest(&payload));
+        (publisher, payload, hash)
+    } else {
+        // Private-only host: no public catalog events for anonymous peers, still valid mesh peer.
+        let (publisher, empty_payload) = signed_catalog_with_tags(&[], &endpoint.npub(), secret)?;
+        (publisher, empty_payload, "00".repeat(32))
+    };
+
     let settings = soy_fips_demo::atlas::Settings {
         transport: transport.into(),
         address: if bootstrap.is_some() {
@@ -173,130 +223,91 @@ async fn serve(transport: &str, bind: &str, address: &str, corrupt: bool) -> Res
         bootstrap: bootstrap.clone(),
     };
     settings.validate()?;
-    // Validate signed offers with the same policy before advertising the provider.
-    soy_fips_demo::policy::Policy::discover(&payload, &publisher, &settings.peer, time)?;
-    let request = Request {
-        transport: transport.into(),
-        address: address.into(),
-        peer: endpoint.npub().into(),
-        hash,
-    };
-    request.validate()?;
+
     let public_config = serde_json::to_string(&settings)?;
     std::fs::write(
-        std::path::Path::new(&directory).join(format!("connection-{transport}.json")),
+        Path::new(&directory).join(format!("connection-{transport}.json")),
         &public_config,
     )?;
     println!("{}", public_config);
-    let mut tcp = FipsTcpEndpoint::bind(
-        endpoint.clone(),
-        SERVICE_PORT,
-        fips_tcp::Config::default(),
-        0x534f5953,
-    )
-    .await?;
-    let start = Instant::now();
-    let mut active: HashMap<ConnectionId, Transfer> = HashMap::new();
-    let mut status_at = Instant::now();
-    let operation = async {
-        loop {
-            if status_at.elapsed() >= Duration::from_secs(5) {
-                uplinks
-                    .write_status(&endpoint, std::path::Path::new(&directory))
-                    .await?;
-                status_at = Instant::now();
+
+    let shared_store = host_store.map(|s| Arc::new(Mutex::new(s)));
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    let blob_cfg = BlobServerConfig {
+        service_port: SERVICE_PORT,
+        directory: Path::new(&directory).to_path_buf(),
+        transport_label: transport.into(),
+        host_store: shared_store.clone(),
+        static_offers: catalog_offers,
+        static_catalog_hash: if bootstrap.is_some() {
+            String::new()
+        } else {
+            hash
+        },
+        static_catalog_payload: payload,
+        catalog_secret: secret,
+        corrupt,
+    };
+
+    let status_endpoint = endpoint.clone();
+    let status_dir = Path::new(&directory).to_path_buf();
+    let status_shutdown = shutdown.clone();
+    let status_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while !status_shutdown.load(Ordering::Relaxed) {
+            tick.tick().await;
+            if status_shutdown.load(Ordering::Relaxed) {
+                break;
             }
-            pump(&mut tcp, start).await?;
-            while let Some(id) = tcp.accept() {
-                if active.len() >= 8 {
-                    tcp.abort(id).await?;
-                    continue;
-                }
-                active.insert(
-                    id,
-                    Transfer {
-                        request: Vec::new(),
-                        response: Vec::new(),
-                        offset: 0,
-                        opened: Instant::now(),
-                        closing: false,
-                    },
-                );
-            }
-            let mut remove = Vec::new();
-            for (&id, state) in active.iter_mut() {
-                if tcp.state(id).is_none() {
-                    remove.push(id);
-                    continue;
-                }
-                if state.opened.elapsed() > Duration::from_secs(30) {
-                    let _ = tcp.abort(id).await;
-                    remove.push(id);
-                    continue;
-                }
-                let handled=async {
-                if state.request.len() < 36 {
-                    state.request.extend(
-                        tcp.read(id, 36 - state.request.len(), milliseconds(start))
-                            .await?,
-                    );
-                    if state.request.len() == 36 {
-                        let discovery = state.request[..4]==[0x48,1,2,0] && state.request[4..]==[0;32];
-                        ensure!(state.request[..4]==[0x48,1,1,0] || (discovery && bootstrap.is_some()),"Unsupported native resource request");
-                        let requested=hex::encode(&state.request[4..]);
-                        let data=if discovery {
-                            // Refresh discovery at connection time, including newly published maps.
-                            let fresh = if let Some(path) = &host_arg {
-                                let store = soy_fips_demo::host_store::HostStore::open(std::path::Path::new(path))?;
-                                let offers = store.offers(); host_store = Some(store); offers
-                            } else {offers.clone()};
-                            Some(signed_catalog(&fresh,&endpoint.npub(),secret)?.1)
-                        } else if requested==request.hash {Some(payload.clone())} else if let Some(store)=&mut host_store {store.get(&requested)?} else {
-                            let path=std::path::Path::new(&directory).join("blobs").join(&requested);
-                            match std::fs::metadata(&path) {
-                                Ok(meta) if meta.is_file() && meta.len()<=soy_fips_demo::MAX_BLOB as u64 => Some(std::fs::read(path)?),
-                                _=>None,
-                            }
-                        };
-                        let mut data=data.unwrap_or_default();
-                        let found=!data.is_empty();
-                        if corrupt && !discovery && requested!=request.hash && found {data[0]^=1;}
-                        state.response=vec![0x48,1,if found{1}else{0}];
-                        state.response.extend_from_slice(&(data.len() as u32).to_be_bytes());
-                        state.response.extend_from_slice(&data);
-                        eprintln!("{}",json!({"stage":"served","listenerTransport":transport,"hash":requested,"bytes":data.len(),"found":found}));
-                    }
-                }
-                if !state.response.is_empty() && !state.closing {
-                    let end = (state.offset + 16384).min(state.response.len());
-                    state.offset += tcp
-                        .write(id, &state.response[state.offset..end], milliseconds(start))
-                        .await?;
-                    if state.offset == state.response.len() {
-                        tcp.close(id, milliseconds(start)).await?;
-                        state.closing = true;
-                        remove.push(id); // TCP stack owns FIN/retransmission; release application buffers now.
-                    }
-                }
-                Ok::<_,anyhow::Error>(())
-                }.await;
-                if let Err(e) = handled {
-                    eprintln!(
-                        "{}",
-                        json!({"stage":"client-error","message":e.to_string()})
-                    );
-                    let _ = tcp.abort(id).await;
-                    remove.push(id);
-                }
-            }
-            for id in remove {
-                active.remove(&id);
+            if let Err(err) = uplinks.write_status(&status_endpoint, &status_dir).await {
+                eprintln!("{}", json!({"stage": "uplink-status-error", "message": err.to_string()}));
             }
         }
-        #[allow(unreachable_code)]
-        Ok::<(), anyhow::Error>(())
+    });
+
+    let blob_task = tokio::spawn(run_blob_server(
+        endpoint.clone(),
+        blob_cfg,
+        shutdown.clone(),
+    ));
+
+    let rpc_task = match (rpc_upstream, shared_store) {
+        (Some(upstream), Some(store)) => {
+            eprintln!(
+                "{}",
+                json!({
+                    "stage": "rpc-enabled",
+                    "port": FIPS_RPC_PORT,
+                    "peer": endpoint.npub()
+                })
+            );
+            Some(tokio::spawn(run_rpc_server(
+                endpoint.clone(),
+                FIPS_RPC_PORT,
+                upstream,
+                store,
+                shutdown.clone(),
+            )))
+        }
+        _ => None,
     };
-    let result = tokio::select! { v = operation => v, _ = tokio::signal::ctrl_c() => Ok(()) };
+
+    let result: Result<()> = tokio::select! {
+        res = blob_task => res.context("Blob service task panicked")?,
+        res = async {
+            if let Some(task) = rpc_task {
+                task.await.context("RPC service task panicked")?
+            } else {
+                std::future::pending::<Result<()>>().await
+            }
+        } => res,
+        _ = wait_shutdown_signal() => Ok(()),
+    };
+
+    shutdown.store(true, Ordering::SeqCst);
+    status_task.abort();
     endpoint.shutdown().await?;
     eprintln!("{}", json!({"stage":"closed"}));
     result
@@ -305,7 +316,7 @@ async fn serve(transport: &str, bind: &str, address: &str, corrupt: bool) -> Res
 fn persistent_secret(directory: &str, name: &str) -> Result<[u8; 32]> {
     use std::io::{Read, Write};
     use std::os::unix::fs::OpenOptionsExt;
-    let path = std::path::Path::new(directory).join(name);
+    let path = Path::new(directory).join(name);
     if path.exists() {
         let v = std::fs::read(&path)?;
         ensure!(v.len() == 32, "Invalid provider identity file");
@@ -321,56 +332,6 @@ fn persistent_secret(directory: &str, name: &str) -> Result<[u8; 32]> {
     f.write_all(&secret)?;
     f.sync_all()?;
     Ok(secret)
-}
-
-fn signed_catalog(
-    offers: &[serde_json::Value],
-    peer: &str,
-    secret: [u8; 32],
-) -> Result<(String, Vec<u8>)> {
-    use secp256k1::{Keypair, Message, Secp256k1, SecretKey};
-    let secp = Secp256k1::new();
-    let key = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&secret)?);
-    let publisher = key.x_only_public_key().0.to_string();
-    let time = soy_fips_demo::policy::now();
-    let events: Vec<_> = offers
-        .iter()
-        .map(|offer| -> Result<_> {
-            let mut event = soy_fips_demo::policy::Event {
-                id: String::new(),
-                pubkey: publisher.clone(),
-                created_at: time,
-                kind: 30064,
-                tags: vec![
-                    vec![
-                        "d".into(),
-                        format!("atlas/{}", offer["id"].as_str().context("Missing map id")?),
-                    ],
-                    vec!["l".into(), "hashtree".into()],
-                    vec!["t".into(), "atlas-map".into()],
-                    vec![
-                        "hash".into(),
-                        offer["hashtree"]["root"]
-                            .as_str()
-                            .context("Missing root")?
-                            .into(),
-                    ],
-                    vec!["expiration".into(), (time + 7 * 86400).to_string()],
-                    vec!["native-peer".into(), peer.into()],
-                ],
-                content: json!({"version":1,"nativeProfile":"atlas-native-v1","map":offer})
-                    .to_string(),
-                sig: String::new(),
-            };
-            let digest = event.digest()?;
-            event.id = hex::encode(digest);
-            event.sig = secp
-                .sign_schnorr_no_aux_rand(&Message::from_digest(digest), &key)
-                .to_string();
-            Ok(event)
-        })
-        .collect::<Result<_>>()?;
-    Ok((publisher, serde_json::to_vec(&events)?))
 }
 
 /// FIPS transit only. No Atlas files, HTTP proxy, catalog signer or blob service.
@@ -390,11 +351,11 @@ async fn gateway(tcp: &str, udp: &str, directory: &str) -> Result<()> {
         .await?;
     let public = json!({"peer":endpoint.npub(),"tcp":tcp,"udp":udp});
     std::fs::write(
-        std::path::Path::new(directory).join("gateway.json"),
+        Path::new(directory).join("gateway.json"),
         serde_json::to_vec(&public)?,
     )?;
     println!("{public}");
-    tokio::signal::ctrl_c().await?;
+    wait_shutdown_signal().await;
     endpoint.shutdown().await?;
     Ok(())
 }

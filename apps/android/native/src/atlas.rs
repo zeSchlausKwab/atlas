@@ -260,8 +260,236 @@ impl Link {
         }
         result
     }
+    pub fn endpoint(&self) -> Arc<FipsEndpoint> {
+        self.endpoint.clone()
+    }
+    pub fn peer(&self) -> PeerIdentity {
+        self.peer
+    }
+    /// Open one persistent MuxStream v2 blob & catalog session on port 39018.
+    pub async fn open_v2_session(&mut self, cancel: &AtomicBool) -> Result<V2BlobSession<'_>> {
+        let id = self
+            .tcp
+            .connect(self.peer, milliseconds(self.start))
+            .await
+            .context("Open FIPS v2 MuxStream")?;
+        let mut poll_tick =
+            tokio::time::interval(Duration::from_millis(crate::mux::FIPS_TCP_POLL_INTERVAL_MS));
+        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let established = bounded(cancel, async {
+            loop {
+                match self.tcp.state(id) {
+                    Some(fips_tcp::State::Established) => return Ok(()),
+                    Some(fips_tcp::State::SynSent) | Some(fips_tcp::State::SynReceived) => {}
+                    other => anyhow::bail!("FIPS v2 stream closed during handshake ({other:?})"),
+                }
+                tokio::select! {
+                    res = self.tcp.receive(milliseconds(self.start)) => { res?; }
+                    _ = poll_tick.tick() => { self.tcp.poll(milliseconds(self.start)).await?; }
+                }
+            }
+        })
+        .await;
+        if let Err(e) = established {
+            let _ = self.tcp.abort(id).await;
+            return Err(e);
+        }
+        Ok(V2BlobSession {
+            tcp: &mut self.tcp,
+            id,
+            start: self.start,
+            next_req_id: 1,
+            reader: crate::mux::FrameReader::default(),
+            write_queue: crate::mux::FrameWriteQueue::default(),
+            bytes: &mut self.bytes,
+            blobs: &mut self.blobs,
+        })
+    }
     pub async fn close(&self) {
         let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.shutdown()).await;
+    }
+}
+
+/// Persistent MuxStream v2 client session over a single warm FIPS/TCP stream (port 39018).
+pub struct V2BlobSession<'a> {
+    tcp: &'a mut FipsTcpEndpoint,
+    id: fips_tcp::ConnectionId,
+    start: Instant,
+    next_req_id: u32,
+    reader: crate::mux::FrameReader,
+    write_queue: crate::mux::FrameWriteQueue,
+    bytes: &'a mut u64,
+    blobs: &'a mut u64,
+}
+
+impl<'a> V2BlobSession<'a> {
+    fn alloc_req_id(&mut self) -> u32 {
+        let id = self.next_req_id;
+        self.next_req_id = if id >= 0x3fff_fffe { 1 } else { id + 1 };
+        id
+    }
+
+    /// Request the peer's signed `kind:30064` catalog via `CATALOG_REQ (kind=6)`.
+    pub async fn catalog(&mut self, cancel: &AtomicBool) -> Result<Vec<u8>> {
+        let req_id = self.alloc_req_id();
+        self.write_queue.push(
+            Some(req_id),
+            crate::mux::encode_mux_frame(req_id, crate::mux::BLOB_KIND_CATALOG_REQ, &[]),
+        );
+        let mut poll_tick =
+            tokio::time::interval(Duration::from_millis(crate::mux::FIPS_TCP_POLL_INTERVAL_MS));
+        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let data = bounded(cancel, async {
+            loop {
+                let now_ms = milliseconds(self.start);
+                self.write_queue
+                    .flush_to_tcp(self.tcp, self.id, now_ms)
+                    .await?;
+                loop {
+                    let chunk = self
+                        .tcp
+                        .read(self.id, crate::mux::MUX_IO_CHUNK_BYTES, now_ms)
+                        .await?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    self.reader.push(&chunk);
+                }
+                while let Some((hdr, payload)) = self.reader.next_frame(crate::MAX_BLOB)? {
+                    if hdr.req_id != req_id {
+                        continue;
+                    }
+                    return match hdr.kind {
+                        crate::mux::BLOB_KIND_FOUND => Ok(payload),
+                        crate::mux::BLOB_KIND_MISSING => {
+                            anyhow::bail!("Peer returned MISSING for catalog")
+                        }
+                        crate::mux::BLOB_KIND_ERROR => {
+                            anyhow::bail!(
+                                "Peer catalog error: {}",
+                                String::from_utf8_lossy(&payload)
+                            )
+                        }
+                        other => anyhow::bail!("Unexpected v2 catalog response kind {other}"),
+                    };
+                }
+                ensure!(
+                    !self.tcp.is_read_closed(self.id),
+                    "Peer closed v2 stream before catalog response"
+                );
+                tokio::select! {
+                    res = self.tcp.receive(milliseconds(self.start)) => { res?; }
+                    _ = poll_tick.tick() => { self.tcp.poll(milliseconds(self.start)).await?; }
+                }
+            }
+        })
+        .await?;
+        *self.bytes += data.len() as u64;
+        Ok(data)
+    }
+
+    /// Fetch multiple SHA-256 verified blobs concurrently over this persistent MuxStream v2.
+    pub async fn get_batch(
+        &mut self,
+        hashes: &[String],
+        concurrency: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Vec<u8>>> {
+        let concurrency = concurrency.clamp(1, crate::mux::MAX_SERVER_CONCURRENT_PER_CONN);
+        let parsed: Vec<[u8; 32]> = hashes.iter().map(|h| hash(h)).collect::<Result<_>>()?;
+        let mut results: Vec<Option<Vec<u8>>> = vec![None; parsed.len()];
+        let mut pending: std::collections::HashMap<u32, (usize, [u8; 32])> =
+            std::collections::HashMap::new();
+        let mut next_idx = 0usize;
+        let mut completed = 0usize;
+        let mut poll_tick =
+            tokio::time::interval(Duration::from_millis(crate::mux::FIPS_TCP_POLL_INTERVAL_MS));
+        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        bounded_for(cancel, Duration::from_secs(120), async {
+            while completed < parsed.len() {
+                while next_idx < parsed.len() && pending.len() < concurrency {
+                    let req_id = self.alloc_req_id();
+                    let mut payload = [0u8; crate::mux::BLOB_GET_PAYLOAD_BYTES];
+                    payload[0] = 1; // HTL 1
+                    payload[1..33].copy_from_slice(&parsed[next_idx]);
+                    self.write_queue.push(
+                        Some(req_id),
+                        crate::mux::encode_mux_frame(req_id, crate::mux::BLOB_KIND_GET, &payload),
+                    );
+                    pending.insert(req_id, (next_idx, parsed[next_idx]));
+                    next_idx += 1;
+                }
+
+                let now_ms = milliseconds(self.start);
+                self.write_queue
+                    .flush_to_tcp(self.tcp, self.id, now_ms)
+                    .await?;
+                loop {
+                    let chunk = self
+                        .tcp
+                        .read(self.id, crate::mux::MUX_IO_CHUNK_BYTES, now_ms)
+                        .await?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    self.reader.push(&chunk);
+                }
+
+                while let Some((hdr, payload)) = self.reader.next_frame(crate::MAX_BLOB)? {
+                    let Some((idx, expected)) = pending.remove(&hdr.req_id) else {
+                        continue;
+                    };
+                    match hdr.kind {
+                        crate::mux::BLOB_KIND_FOUND => {
+                            crate::verify(&payload, &expected)?;
+                            *self.bytes += payload.len() as u64;
+                            *self.blobs += 1;
+                            results[idx] = Some(payload);
+                            completed += 1;
+                        }
+                        crate::mux::BLOB_KIND_MISSING => {
+                            anyhow::bail!("Peer does not have blob {}", hashes[idx]);
+                        }
+                        crate::mux::BLOB_KIND_ERROR => {
+                            anyhow::bail!(
+                                "Peer error for blob {}: {}",
+                                hashes[idx],
+                                String::from_utf8_lossy(&payload)
+                            );
+                        }
+                        other => anyhow::bail!("Unexpected v2 blob response kind {other}"),
+                    }
+                }
+
+                if completed >= parsed.len() {
+                    break;
+                }
+                ensure!(
+                    !self.tcp.is_read_closed(self.id),
+                    "Peer closed v2 stream with {} requests still pending",
+                    pending.len()
+                );
+
+                // If we can queue more requests immediately, loop without waiting.
+                if next_idx < parsed.len() && pending.len() < concurrency {
+                    continue;
+                }
+                tokio::select! {
+                    res = self.tcp.receive(milliseconds(self.start)) => { res?; }
+                    _ = poll_tick.tick() => { self.tcp.poll(milliseconds(self.start)).await?; }
+                }
+            }
+            Ok(())
+        })
+        .await?;
+
+        Ok(results.into_iter().map(Option::unwrap).collect())
+    }
+
+    pub async fn close(self) {
+        let _ = self.tcp.close(self.id, milliseconds(self.start)).await;
     }
 }
 async fn bounded<T>(
