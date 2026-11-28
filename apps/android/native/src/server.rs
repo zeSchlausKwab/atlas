@@ -128,7 +128,7 @@ pub struct BlobServerConfig {
     pub corrupt: bool,
 }
 
-enum BlobSource {
+pub(crate) enum BlobSource {
     Catalog,
     Blob(String),
 }
@@ -294,7 +294,7 @@ async fn apply_blob_work_outcome(
     }
 }
 
-fn load_blob_or_catalog(
+pub(crate) fn load_blob_or_catalog(
     cfg: &BlobServerConfig,
     peer_npub: &str,
     peer_pubkey: &str,

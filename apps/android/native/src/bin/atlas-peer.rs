@@ -1,12 +1,14 @@
 //! Isolated Atlas snapshot provider. Direct native TCP/UDP; no HTTP or WebSocket hop on data plane.
 //! Port 39018: auto-detecting v1 single-shot + persistent MuxStream v2 blob & catalog server.
 //! Port 39019: persistent MuxStream Atlas FIPS RPC server (when `--rpc-upstream` is configured).
+//! Port 39020: paced Selective-Repeat + optional XOR-8 FEC Atlas v3 Datagram blob & catalog server.
 use anyhow::{Context, Result, ensure};
 use fips_core::FipsEndpoint;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use soy_fips_demo::{
     Request, SERVICE_PORT, config,
+    datagram_v3::{V3_DATAGRAM_PORT, run_datagram_v3_server},
     host_store::{CatalogOffer, HostStore},
     rpc::{FIPS_RPC_PORT, RpcUpstream},
     server::{BlobServerConfig, run_blob_server, run_rpc_server, signed_catalog_with_tags},
@@ -269,7 +271,15 @@ async fn serve(transport: &str, bind: &str, address: &str, corrupt: bool) -> Res
 
     let blob_task = tokio::spawn(run_blob_server(
         endpoint.clone(),
-        blob_cfg,
+        blob_cfg.clone(),
+        shutdown.clone(),
+    ));
+
+    let mut v3_cfg = blob_cfg;
+    v3_cfg.service_port = V3_DATAGRAM_PORT;
+    let datagram_v3_task = tokio::spawn(run_datagram_v3_server(
+        endpoint.clone(),
+        v3_cfg,
         shutdown.clone(),
     ));
 
@@ -296,6 +306,7 @@ async fn serve(transport: &str, bind: &str, address: &str, corrupt: bool) -> Res
 
     let result: Result<()> = tokio::select! {
         res = blob_task => res.context("Blob service task panicked")?,
+        res = datagram_v3_task => res.context("Datagram v3 service task panicked")?,
         res = async {
             if let Some(task) = rpc_task {
                 task.await.context("RPC service task panicked")?
