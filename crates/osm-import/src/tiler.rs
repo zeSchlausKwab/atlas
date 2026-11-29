@@ -1387,12 +1387,117 @@ fn process_feature_blob(
     Ok((records, height))
 }
 
+// Pipelined sliding credit window (4 x 4 MiB = 16 MiB max in-flight) bounds producer
+// run-ahead when Bun eagerly drains child stdout pipes into JS memory during large builds.
+const OUTPUT_WINDOW: usize = 4 * 1024 * 1024;
+const OUTPUT_CREDITS: usize = 4;
+
 fn frame(out: &mut impl Write, key: &str, bytes: &[u8]) -> Result<(), Error> {
     out.write_all(&(u32::try_from(key.len())?).to_le_bytes())?;
     out.write_all(&(u32::try_from(bytes.len())?).to_le_bytes())?;
     out.write_all(key.as_bytes())?;
     out.write_all(bytes)?;
     Ok(())
+}
+
+struct DisplayOutput<W: Write, R: Read> {
+    output: W,
+    acknowledgments: Option<R>,
+    window_bytes: usize,
+    credits: usize,
+    pending: usize,
+    in_flight: usize,
+}
+
+impl<W: Write, R: Read> DisplayOutput<W, R> {
+    fn new(output: W, acknowledgments: Option<R>) -> Result<Self, Error> {
+        Self::with_limits(output, acknowledgments, OUTPUT_WINDOW, OUTPUT_CREDITS)
+    }
+
+    fn with_limits(
+        mut output: W,
+        acknowledgments: Option<R>,
+        window_bytes: usize,
+        credits: usize,
+    ) -> Result<Self, Error> {
+        if acknowledgments.is_some() {
+            let header = format!(
+                r#"{{"version":1,"windowBytes":{window_bytes},"credits":{credits}}}"#
+            );
+            frame(&mut output, "protocol", header.as_bytes())?;
+            output.flush()?;
+        }
+        Ok(Self {
+            output,
+            acknowledgments,
+            window_bytes,
+            credits,
+            pending: 0,
+            in_flight: 0,
+        })
+    }
+
+    fn read_ack(&mut self) -> Result<(), Error> {
+        if let Some(input) = &mut self.acknowledgments {
+            let mut ack = [0u8; 1];
+            input.read_exact(&mut ack)?;
+            if ack != [1] {
+                return Err("Invalid display tile output acknowledgment".into());
+            }
+            self.in_flight -= 1;
+        }
+        Ok(())
+    }
+
+    fn checkpoint(&mut self) -> Result<(), Error> {
+        if self.pending == 0 {
+            return Ok(());
+        }
+        if self.acknowledgments.is_some() {
+            frame(&mut self.output, "ack", &[])?;
+            self.output.flush()?;
+            self.in_flight += 1;
+            if self.in_flight >= self.credits {
+                self.read_ack()?;
+            }
+        }
+        self.pending = 0;
+        Ok(())
+    }
+
+    fn write_record(&mut self, key: &str, bytes: &[u8]) -> Result<(), Error> {
+        let size = 8 + key.len() + bytes.len();
+        if self.pending > 0 && self.pending + size > self.window_bytes {
+            self.checkpoint()?;
+        }
+        frame(&mut self.output, key, bytes)?;
+        self.pending += size;
+        Ok(())
+    }
+
+    fn tile(&mut self, key: &str, bytes: &[u8]) -> Result<(), Error> {
+        self.write_record(key, bytes)
+    }
+
+    fn batch(&mut self, payload: &[u8]) -> Result<(), Error> {
+        self.write_record("batch", payload)?;
+        if self.acknowledgments.is_some() {
+            self.checkpoint()?;
+        } else {
+            self.output.flush()?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, metadata: &[u8]) -> Result<(), Error> {
+        self.checkpoint()?;
+        while self.in_flight > 0 {
+            self.read_ack()?;
+        }
+        frame(&mut self.output, "metadata", metadata)?;
+        self.output.flush()?;
+        Ok(())
+    }
 }
 
 fn assemble_til2(key: TileKey, mut records: Vec<EncodedRecord>) -> Result<(String, Vec<u8>, u64), Error> {
@@ -1431,11 +1536,12 @@ fn write_spill_run(
     dir: &Path,
     run_index: usize,
     map: &mut HashMap<TileKey, Vec<EncodedRecord>>,
-) -> Result<PathBuf, Error> {
+) -> Result<(PathBuf, u64), Error> {
     let path = dir.join(format!("tiler-run-{run_index}.bin"));
     let mut entries: Vec<(TileKey, Vec<EncodedRecord>)> = map.drain().collect();
     entries.sort_by_key(|(k, _)| *k);
     let mut w = BufWriter::with_capacity(256 * 1024, File::create(&path)?);
+    let mut records = 0u64;
     for (k, recs) in entries {
         for r in recs {
             w.write_all(&[k.layer, k.z])?;
@@ -1445,10 +1551,11 @@ fn write_spill_run(
             w.write_all(&r.points.to_le_bytes())?;
             w.write_all(&(r.bytes.len() as u32).to_le_bytes())?;
             w.write_all(&r.bytes)?;
+            records += 1;
         }
     }
     w.flush()?;
-    Ok(path)
+    Ok((path, records))
 }
 
 fn read_spill_item(reader: &mut BufReader<File>) -> Result<Option<(TileKey, EncodedRecord)>, Error> {
@@ -1585,7 +1692,12 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
     );
 
     let batch_mode = config.mode == "batches";
-    let mut stdout = BufWriter::with_capacity(256 * 1024, std::io::stdout().lock());
+    let use_ack = std::env::var_os("ATLAS_DISPLAY_OUTPUT_ACK")
+        .is_some_and(|v| v == "1");
+    let mut output = DisplayOutput::new(
+        BufWriter::with_capacity(256 * 1024, std::io::stdout().lock()),
+        use_ack.then(|| std::io::stdin().lock()),
+    )?;
     let mut height_stats = BuildingHeightStats::default();
     let mut emitted_tiles = 0u64;
     let mut emitted_features = 0u64;
@@ -1596,6 +1708,7 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
     let mut stream_tiles: HashMap<TileKey, Vec<EncodedRecord>> = HashMap::new();
     let mut buffered_bytes = 0usize;
     let mut spill_runs: Vec<PathBuf> = Vec::new();
+    let mut spilled_records = 0u64;
     let spill_dir = if !batch_mode {
         let base = config
             .scratch_dir
@@ -1635,7 +1748,11 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
                        stream_tiles: &mut HashMap<TileKey, Vec<EncodedRecord>>,
                        buffered_bytes: &mut usize,
                        spill_runs: &mut Vec<PathBuf>,
-                       stdout: &mut BufWriter<std::io::StdoutLock<'_>>,
+                       spilled_records: &mut u64,
+                       output: &mut DisplayOutput<
+                           BufWriter<std::io::StdoutLock<'_>>,
+                           std::io::StdinLock<'_>,
+                       >,
                        last_report: &mut Instant|
      -> Result<(), Error> {
         if raw_batch.is_empty() && last_cursor <= *saved_cursor {
@@ -1667,7 +1784,7 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
             for k in keys {
                 let recs = batch_tiles.remove(&k).unwrap();
                 let (key_str, bytes, feat_cnt) = assemble_til2(k, recs)?;
-                frame(stdout, &key_str, &bytes)?;
+                output.tile(&key_str, &bytes)?;
                 *emitted_tiles += 1;
                 *emitted_features += feat_cnt;
             }
@@ -1675,8 +1792,7 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
                 "cursor": last_cursor,
                 "scanned": scanned
             });
-            frame(stdout, "batch", &serde_json::to_vec(&cp)?)?;
-            stdout.flush()?;
+            output.batch(&serde_json::to_vec(&cp)?)?;
             *saved_cursor = last_cursor;
         } else {
             for (recs, bh) in results {
@@ -1690,8 +1806,10 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
             }
             if *buffered_bytes >= SPILL_MEMORY_BUDGET {
                 let dir = spill_dir.as_ref().unwrap().path();
-                let run_path = write_spill_run(dir, spill_runs.len(), stream_tiles)?;
+                let (run_path, run_records) =
+                    write_spill_run(dir, spill_runs.len(), stream_tiles)?;
                 spill_runs.push(run_path);
+                *spilled_records += run_records;
                 *buffered_bytes = 0;
             }
             *saved_cursor = last_cursor;
@@ -1744,7 +1862,8 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
                         &mut stream_tiles,
                         &mut buffered_bytes,
                         &mut spill_runs,
-                        &mut stdout,
+                        &mut spilled_records,
+                        &mut output,
                         &mut last_report,
                     )?;
                 }
@@ -1761,7 +1880,8 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
                     &mut stream_tiles,
                     &mut buffered_bytes,
                     &mut spill_runs,
-                    &mut stdout,
+                    &mut spilled_records,
+                    &mut output,
                     &mut last_report,
                 )?;
             }
@@ -1780,7 +1900,8 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
         &mut stream_tiles,
         &mut buffered_bytes,
         &mut spill_runs,
-        &mut stdout,
+        &mut spilled_records,
+        &mut output,
         &mut last_report,
     )?;
 
@@ -1802,7 +1923,7 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
             let mut pack_report = Instant::now();
             for (k, recs) in entries {
                 let (key_str, bytes, feat_cnt) = assemble_til2(k, recs)?;
-                frame(&mut stdout, &key_str, &bytes)?;
+                output.tile(&key_str, &bytes)?;
                 emitted_tiles += 1;
                 emitted_features += feat_cnt;
                 if pack_report.elapsed().as_secs() >= 2 {
@@ -1830,9 +1951,23 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
         } else {
             if !stream_tiles.is_empty() {
                 let dir = spill_dir.as_ref().unwrap().path();
-                let run_path = write_spill_run(dir, spill_runs.len(), &mut stream_tiles)?;
+                let (run_path, run_records) =
+                    write_spill_run(dir, spill_runs.len(), &mut stream_tiles)?;
                 spill_runs.push(run_path);
+                spilled_records += run_records;
             }
+            let pack_start = Instant::now();
+            let mut pack_report = Instant::now();
+            let mut merged_records = 0u64;
+            report_progress(
+                "display-packing",
+                "Packing display tiles",
+                0,
+                spilled_records,
+                "records",
+                pack_start,
+                0,
+            );
             let mut readers: Vec<BufReader<File>> = spill_runs
                 .iter()
                 .map(|p| Ok(BufReader::with_capacity(64 * 1024, File::open(p)?)))
@@ -1861,19 +1996,41 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
                     let k = cur_key.take().unwrap();
                     let recs = std::mem::take(&mut cur_recs);
                     let (key_str, bytes, feat_cnt) = assemble_til2(k, recs)?;
-                    frame(&mut stdout, &key_str, &bytes)?;
+                    output.tile(&key_str, &bytes)?;
                     emitted_tiles += 1;
                     emitted_features += feat_cnt;
                 }
                 cur_key = Some(item.key);
                 cur_recs.push(item.record);
+                merged_records += 1;
+                if pack_report.elapsed().as_secs() >= 2 {
+                    pack_report = Instant::now();
+                    report_progress(
+                        "display-packing",
+                        "Packing display tiles",
+                        merged_records,
+                        spilled_records,
+                        "records",
+                        pack_start,
+                        0,
+                    );
+                }
             }
             if let Some(k) = cur_key.take() {
                 let (key_str, bytes, feat_cnt) = assemble_til2(k, cur_recs)?;
-                frame(&mut stdout, &key_str, &bytes)?;
+                output.tile(&key_str, &bytes)?;
                 emitted_tiles += 1;
                 emitted_features += feat_cnt;
             }
+            report_progress(
+                "display-packing",
+                "Packing display tiles",
+                merged_records,
+                spilled_records,
+                "records",
+                pack_start,
+                0,
+            );
         }
     }
 
@@ -1890,8 +2047,7 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
         "tiles": emitted_tiles,
         "features": emitted_features,
     });
-    frame(&mut stdout, "metadata", &serde_json::to_vec(&meta)?)?;
-    stdout.flush()?;
+    output.finish(&serde_json::to_vec(&meta)?)?;
     Ok(())
 }
 
@@ -2103,7 +2259,8 @@ mod tests {
             k1,
             vec![EncodedRecord { class: 0, points: 4, bytes: vec![0, 3, 1, 0] }],
         );
-        let run = write_spill_run(dir.path(), 0, &mut map).unwrap();
+        let (run, count) = write_spill_run(dir.path(), 0, &mut map).unwrap();
+        assert_eq!(count, 2);
         assert!(map.is_empty());
         let mut reader = BufReader::new(File::open(&run).unwrap());
         let first = read_spill_item(&mut reader).unwrap().unwrap();
@@ -2113,5 +2270,62 @@ mod tests {
         assert_eq!(first.1.bytes, vec![0, 3, 1, 0]);
         assert_eq!(second.0, k2);
         assert_eq!(second.1.bytes, vec![2, 3, 1, 0, 9]);
+    }
+
+    #[test]
+    fn display_output_sliding_credit_window_bounds_pending_and_drains_acks() {
+        let mut wire = Vec::new();
+        let acks = std::io::Cursor::new(vec![1u8; 8]);
+        let mut out = DisplayOutput::with_limits(&mut wire, Some(acks), 64, 2).unwrap();
+        out.tile("tile/land/10/1/1", &[0u8; 24]).unwrap(); // 8+16+24 = 48 <= 64
+        out.tile("tile/land/10/1/2", &[0u8; 24]).unwrap(); // triggers checkpoint #1, pending = 48
+        out.tile("tile/land/10/1/3", &[0u8; 24]).unwrap(); // triggers checkpoint #2 + reads ack #1
+        out.finish(b"{}").unwrap(); // triggers checkpoint #3 + drains remaining acks
+
+        // Parse back all frames on wire to confirm exact protocol -> tile -> ack -> ... -> metadata order
+        let mut pos = 0usize;
+        let mut keys = Vec::new();
+        while pos < wire.len() {
+            let kl = u32::from_le_bytes(wire[pos..pos + 4].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(wire[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            pos += 8;
+            let key = std::str::from_utf8(&wire[pos..pos + kl]).unwrap().to_owned();
+            pos += kl + len;
+            keys.push(key);
+        }
+        assert_eq!(
+            keys,
+            vec![
+                "protocol",
+                "tile/land/10/1/1",
+                "ack",
+                "tile/land/10/1/2",
+                "ack",
+                "tile/land/10/1/3",
+                "ack",
+                "metadata",
+            ]
+        );
+    }
+
+    #[test]
+    fn display_output_standalone_mode_omits_protocol_and_ack_frames() {
+        let mut wire = Vec::new();
+        let out = DisplayOutput::new(&mut wire, None::<std::io::Empty>).unwrap();
+        let mut out = out;
+        out.tile("tile/land/10/1/1", b"TIL2\x00\x00\x00\x00").unwrap();
+        out.finish(b"{}").unwrap();
+
+        let mut pos = 0usize;
+        let mut keys = Vec::new();
+        while pos < wire.len() {
+            let kl = u32::from_le_bytes(wire[pos..pos + 4].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(wire[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            pos += 8;
+            let key = std::str::from_utf8(&wire[pos..pos + kl]).unwrap().to_owned();
+            pos += kl + len;
+            keys.push(key);
+        }
+        assert_eq!(keys, vec!["tile/land/10/1/1", "metadata"]);
     }
 }

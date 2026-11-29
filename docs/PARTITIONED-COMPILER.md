@@ -60,6 +60,19 @@ from the existing SQLite checkpoint without repeating graph construction.
 Regression checks exercise delayed writers, fragmented frames, missing credits,
 truncation, cancellation and unchanged standalone native output.
 
+## Bounded native display output
+
+`display-tiles` uses the same explicit credit-window IPC pattern when the CLI
+sets `ATLAS_DISPLAY_OUTPUT_ACK=1`. The native process announces `{version:1,
+windowBytes:4194304,credits:4}` (up to 16 MiB in flight), emits an `ack` frame
+after each window, blocks when all 4 credits are in flight, and drains every
+outstanding acknowledgment before writing the final `metadata` frame. The CLI
+sends each 1-byte stdin acknowledgment only after preceding display tile writes
+and batch checkpoints complete, bounding child-pipe memory during large
+multi-gigabyte spill-merge streams while keeping standalone unacknowledged
+invocations unchanged. During spill-merge, `display-tiles` also emits periodic
+`display-packing` progress updates.
+
 ## Search and nearest street
 
 - `search/locations`: `{schema:"locations-paged-v1",records,pages,names:true}`.
