@@ -56,11 +56,33 @@ pub fn import(
             if legacy_routing && walking::node_blocked(&node.tags) {
                 blocked_nodes.insert(node.id);
             }
-            if node.tags.get("natural").map(|v| v.as_str()) == Some("peak") {
-                let elevation = node.tags.get("ele").and_then(|v| parse_elevation(v));
-                let peak = json!({"id": format!("node/{}", node.id.0), "name": node.tags.get("name").map(|v| v.as_str()).unwrap_or("Unnamed peak"), "coordinates": position, "elevation": elevation});
-                peaks.push(peak);
-                features.push(json!({"type":"Feature", "geometry":{"type":"Point","coordinates":position}, "properties":{"id":format!("node/{}",node.id.0),"class":7,"name":node.tags.get("name").map(|v|v.as_str()),"elevation":elevation}}));
+            if let Some(til3_meta) =
+                crate::til3::is_display_peak_node(&node.tags).then(|| {
+                    let elevation = node.tags.get("ele").and_then(|v| parse_elevation(v));
+                    (
+                        elevation,
+                        crate::til3::classify_osm_tags(
+                            7,
+                            false,
+                            &format!("node/{}", node.id.0),
+                            node.tags.get("name").map(|v| v.as_str()),
+                            elevation,
+                            &node.tags,
+                        ),
+                    )
+                })
+            {
+                let (elevation, meta) = til3_meta;
+                if node.tags.get("natural").map(|v| v.as_str()) == Some("peak") {
+                    let peak = json!({"id": format!("node/{}", node.id.0), "name": node.tags.get("name").map(|v| v.as_str()).unwrap_or("Unnamed peak"), "coordinates": position, "elevation": elevation});
+                    peaks.push(peak);
+                }
+                let tags: serde_json::Map<String, Value> = node
+                    .tags
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), json!(v.as_str())))
+                    .collect();
+                features.push(json!({"type":"Feature", "geometry":{"type":"Point","coordinates":position}, "properties":{"id":format!("node/{}",node.id.0),"class":7,"name":node.tags.get("name").map(|v|v.as_str()),"elevation":elevation,"tags":tags,"til3":meta}}));
             }
             if let (Some(place), Some(name)) = (node.tags.get("place"), node.tags.get("name")) {
                 if ["city", "town", "village"].contains(&place.as_str()) {
@@ -132,7 +154,16 @@ pub fn import(
                     .iter()
                     .map(|(k, v)| (k.to_string(), json!(v.as_str())))
                     .collect();
-                features.push(json!({"type":"Feature","geometry":{"type":"MultiPolygon","coordinates":coordinates},"properties":{"id":format!("relation/{}",relation.id.0),"class":class,"boundaryRefs":boundary_refs,"name":relation.tags.get("name").map(|v|v.as_str()).unwrap_or(""),"tags":tags}}));
+                let rel_id = format!("relation/{}", relation.id.0);
+                let til3 = crate::til3::classify_osm_tags(
+                    class,
+                    true,
+                    &rel_id,
+                    relation.tags.get("name").map(|v| v.as_str()),
+                    None,
+                    &relation.tags,
+                );
+                features.push(json!({"type":"Feature","geometry":{"type":"MultiPolygon","coordinates":coordinates},"properties":{"id":rel_id,"class":class,"boundaryRefs":boundary_refs,"name":relation.tags.get("name").map(|v|v.as_str()).unwrap_or(""),"tags":tags,"til3":til3}}));
                 assembled_relations += 1;
             }
             Err(_) => skipped_relations += 1,
@@ -367,8 +398,19 @@ pub(crate) fn way_class(way: &osmpbfreader::Way) -> Option<(u8, bool)> {
             .contains(&highway)
             {
                 4
-            } else if ["path", "footway", "cycleway", "steps", "bridleway", "track"]
-                .contains(&highway)
+            } else if [
+                "path",
+                "footway",
+                "pedestrian",
+                "corridor",
+                "sidewalk",
+                "cycleway",
+                "steps",
+                "bridleway",
+                "track",
+                "via_ferrata",
+            ]
+            .contains(&highway)
             {
                 5
             } else {
@@ -376,7 +418,25 @@ pub(crate) fn way_class(way: &osmpbfreader::Way) -> Option<(u8, bool)> {
             },
             false,
         ))
-    } else if !tag("railway").is_empty() {
+    } else if tag("route") == "ferry" {
+        Some((4, false))
+    } else if !tag("piste:type").is_empty() {
+        Some((5, false))
+    } else if !tag("railway").is_empty()
+        || matches!(
+            tag("aerialway"),
+            "cable_car"
+                | "gondola"
+                | "mixed_lift"
+                | "chair_lift"
+                | "drag_lift"
+                | "t-bar"
+                | "j-bar"
+                | "platter"
+                | "rope_tow"
+                | "magic_carpet"
+        )
+    {
         Some((6, false))
     } else if !tag("waterway").is_empty() {
         Some((1, closed && tag("area") == "yes"))
@@ -408,8 +468,17 @@ pub(crate) fn way_feature_with_coords(
         .iter()
         .map(|(k, v)| (k.to_string(), json!(v.as_str())))
         .collect();
+    let id = format!("way/{}", way.id.0);
+    let til3 = crate::til3::classify_osm_tags(
+        class,
+        polygon,
+        &id,
+        way.tags.get("name").map(|v| v.as_str()),
+        None,
+        &way.tags,
+    );
     Ok(Some(
-        json!({"type":"Feature","geometry":geometry,"properties":{"id":format!("way/{}",way.id.0),"class":class,"name":tag("name"),"tags":tags}}),
+        json!({"type":"Feature","geometry":geometry,"properties":{"id":id,"class":class,"name":tag("name"),"tags":tags,"til3":til3}}),
     ))
 }
 

@@ -12,22 +12,66 @@ pub fn class(tags: &Tags) -> Option<u8> {
     {
         Some(2)
     } else if tag("natural") == "water"
-        || tag("landuse") == "reservoir"
-        || tag("waterway") == "riverbank"
+        || matches!(tag("landuse"), "reservoir" | "basin")
+        || matches!(tag("waterway"), "riverbank" | "dock")
+        || tag("leisure") == "swimming_pool"
     {
         Some(1)
-    } else if ["wood", "scrub", "grassland", "heath"].contains(&tag("natural"))
+    } else if [
+        "wood",
+        "scrub",
+        "grassland",
+        "heath",
+        "fell",
+        "tundra",
+        "bare_rock",
+        "scree",
+        "rock",
+        "shingle",
+        "glacier",
+        "sand",
+        "beach",
+        "dune",
+        "wetland",
+    ]
+    .contains(&tag("natural"))
         || [
             "forest",
             "meadow",
             "grass",
+            "village_green",
             "farmland",
             "orchard",
             "vineyard",
+            "allotments",
+            "plant_nursery",
+            "residential",
+            "commercial",
+            "retail",
+            "industrial",
+            "quarry",
+            "railway",
+            "brownfield",
+            "cemetery",
+            "military",
             "recreation_ground",
         ]
         .contains(&tag("landuse"))
-        || ["park", "garden", "golf_course"].contains(&tag("leisure"))
+        || tag("amenity") == "grave_yard"
+        || matches!(tag("aeroway"), "aerodrome" | "apron" | "runway")
+        || [
+            "park",
+            "garden",
+            "golf_course",
+            "pitch",
+            "stadium",
+            "playground",
+            "sports_centre",
+            "track",
+            "nature_reserve",
+        ]
+        .contains(&tag("leisure"))
+        || matches!(tag("boundary"), "protected_area" | "national_park")
     {
         Some(0)
     } else if [

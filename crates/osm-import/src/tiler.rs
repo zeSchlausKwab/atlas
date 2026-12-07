@@ -1,14 +1,18 @@
 //! Native multi-threaded vector tile slicer, Douglas-Peucker simplifier, layer splitter,
-//! building height aggregator, and TIL2 binary encoder.
-//! Keeps exact binary compatibility with `crates/renderer` and `packages/format/src/tiles.ts`.
-use flate2::read::GzDecoder;
+//! building height aggregator, and `TIL2` / `TIL3` + `TPK1` + `zstd` binary encoder.
+//! Keeps exact binary compatibility with `docs/FORMAT-V4.md`, `crates/renderer`, and `packages/format/src/tiles.ts`.
+use crate::til3::{
+    self, Til3BuildingHeight, Til3DisplayMeta, CLASS_BUILDINGS, CLASS_LAND, CLASS_PEAKS,
+    CLASS_WATER, ELE_UNKNOWN, MAX_TILE_FEATURES, MAX_TILE_POINTS, MAX_TILE_STRINGS,
+    TIL3_FLAG_HAS_ELEVATION_I16, TIL3_FLAG_HAS_STRINGS, TIL3_MAGIC,
+};
 use rayon::prelude::*;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
+    collections::{BTreeSet, BinaryHeap, HashMap},
     fs::File,
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -21,10 +25,9 @@ pub const TILE_EXTENT: f64 = 65535.0;
 const TILE_EXTENT_U16: u16 = 65535;
 const MAX_BUILDING_HEIGHT: f64 = 2000.0;
 const MAX_SOURCE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_TILE_FEATURES: usize = 500_000;
-const MAX_TILE_POINTS: usize = 3_000_000;
 const SPILL_MEMORY_BUDGET: usize = 128 * 1024 * 1024;
 const CURSOR_STRIDE: u64 = 1u64 << 32;
+pub const ZST1_ENVELOPE_MAGIC: &[u8; 4] = b"ZST1";
 
 const LAYER_NAMES: [&str; 6] = ["land", "water", "buildings", "roads", "railways", "peaks"];
 
@@ -77,6 +80,76 @@ pub struct TilerConfig {
     pub scratch_dir: Option<String>,
     #[serde(default)]
     pub count_building_heights: bool,
+    /// `"til3"` (v4 default in stream mode) or `"til2"` (default in batches mode).
+    #[serde(default)]
+    pub tile_format: Option<String>,
+    /// Minimum zoom at which `TPK1` tile-packs are emitted (defaults to `14` for TIL3 stream mode).
+    #[serde(default)]
+    pub tile_pack_min_zoom: Option<u8>,
+    /// `TPK1` pack dimension (`4`, `8`, or `0` to disable; defaults to `4` for TIL3 stream mode).
+    #[serde(default)]
+    pub tile_pack_size: Option<u8>,
+    /// Output block compression: `"zstd"` (level 6 deterministic, default for TIL3 stream) or `"none"`.
+    #[serde(default)]
+    pub compress: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OutputFormat {
+    til3: bool,
+    pack_min_zoom: u8,
+    pack_size: u8,
+    compress_zstd: bool,
+}
+
+impl OutputFormat {
+    fn from_config(config: &TilerConfig) -> Result<Self, Error> {
+        let batch_mode = config.mode == "batches";
+        let til3 = match config.tile_format.as_deref() {
+            Some("til3") => true,
+            Some("til2") => false,
+            None => !batch_mode,
+            Some(other) => return Err(format!("Unsupported tileFormat: {other}").into()),
+        };
+        let pack_size = match config.tile_pack_size {
+            Some(0) => 0,
+            Some(4) => 4,
+            Some(8) => 8,
+            None => {
+                if til3 && !batch_mode {
+                    4
+                } else {
+                    0
+                }
+            }
+            Some(other) => {
+                return Err(format!("Unsupported tilePackSize: {other} (expected 0, 4, or 8)").into())
+            }
+        };
+        if pack_size > 0 && (batch_mode || !til3) {
+            return Err("TPK1 tile packing requires stream mode with tileFormat=til3".into());
+        }
+        let pack_min_zoom = if pack_size > 0 {
+            config.tile_pack_min_zoom.unwrap_or(14)
+        } else {
+            u8::MAX
+        };
+        let compress_zstd = match config.compress.as_deref() {
+            Some("zstd") => true,
+            Some("none") => false,
+            None => til3 && !batch_mode,
+            Some(other) => return Err(format!("Unsupported compress mode: {other}").into()),
+        };
+        if compress_zstd && batch_mode {
+            return Err("Batch spool mode does not support pre-compressed zstd output".into());
+        }
+        Ok(Self {
+            til3,
+            pack_min_zoom,
+            pack_size,
+            compress_zstd,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
@@ -1020,23 +1093,79 @@ struct TileKey {
     y: u32,
 }
 
-#[derive(Clone)]
-struct EncodedRecord {
-    class: u8,
-    points: u32,
-    bytes: Vec<u8>,
+impl TileKey {
+    /// Pack-contiguous ordering: when `TPK1` packing is active at `z >= pack_min_zoom`,
+    /// groups tiles by `(layer, z, px, py)` in exact row-major `(dy, dx)` order so both
+    /// in-memory and multi-GB external spill merge-sorts stream packs with O(1) pack memory.
+    #[inline]
+    fn sort_key(&self, pack_min_zoom: u8, pack_size: u8) -> (u8, u8, u32, u32, u8, u8) {
+        if pack_size > 0 && self.z >= pack_min_zoom {
+            let s = pack_size as u32;
+            (
+                self.layer,
+                self.z,
+                self.x / s,
+                self.y / s,
+                (self.y % s) as u8,
+                (self.x % s) as u8,
+            )
+        } else {
+            (self.layer, self.z, self.x, self.y, 0, 0)
+        }
+    }
 }
 
-fn encode_tile_record(
-    cls: u8,
-    kind: u8,
-    height: Option<BuildingHeight>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Til3Record {
+    osm_id: i64,
+    osm_kind: u8,
+    layer_class: u8,
+    subclass: u8,
+    geometry: u8,
+    attr_flags: u16,
+    z_layer: i8,
+    grade_rank: u8,
+    part_count: u16,
+    building: Option<Til3BuildingHeight>,
+    ele_m: Option<i16>,
+    name: Option<String>,
+    ref_str: Option<String>,
+    points: u32,
+    /// Pre-encoded zigzag LEB128 parts bytes (`repeat part_count { point_count, first_x, first_y, deltas }`).
+    parts_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EncodedRecord {
+    Til2 {
+        class: u8,
+        points: u32,
+        bytes: Vec<u8>,
+    },
+    Til3(Til3Record),
+}
+
+impl EncodedRecord {
+    fn mem_bytes(&self) -> usize {
+        match self {
+            EncodedRecord::Til2 { bytes, .. } => bytes.len() + 32,
+            EncodedRecord::Til3(r) => {
+                64 + r.parts_bytes.len()
+                    + r.name.as_ref().map_or(0, String::len)
+                    + r.ref_str.as_ref().map_or(0, String::len)
+            }
+        }
+    }
+}
+
+fn quantize_geom_parts(
+    compact: bool,
     geom: &ProjectedGeom,
     z: u8,
     tx: u32,
     ty: u32,
     sq_tol: f64,
-) -> Option<EncodedRecord> {
+) -> Option<(Vec<Vec<[u16; 2]>>, u32)> {
     let scale = (1u64 << z) as f64;
     let tx_f = tx as f64;
     let ty_f = ty as f64;
@@ -1062,7 +1191,6 @@ fn encode_tile_record(
             }
         }
         ProjectedGeom::Polygons(polys) => {
-            let compact = z < 13 && (cls == 0 || cls == 1);
             let min_twice_area = 2.0 * (TILE_EXTENT / 512.0).powi(2);
             for (ext, holes) in polys {
                 let mut qext = quantize_ring(ext, sq_tol, scale, tx_f, ty_f);
@@ -1106,36 +1234,110 @@ fn encode_tile_record(
     if total_points == 0 || total_points > MAX_TILE_POINTS {
         return None;
     }
+    Some((parts, total_points as u32))
+}
 
-    let capacity = 4
-        + if cls == 2 { 9 } else { 0 }
-        + parts.iter().map(|p| 4 + p.len() * 4).sum::<usize>();
-    let mut bytes = Vec::with_capacity(capacity);
-    bytes.push(cls);
-    bytes.push(kind);
-    bytes.extend_from_slice(&(parts.len() as u16).to_le_bytes());
-    if cls == 2 {
-        let h = height.unwrap_or(BuildingHeight {
-            height: -1.0,
-            min_height: 0.0,
-            source: 0,
-        });
-        bytes.extend_from_slice(&h.height.to_le_bytes());
-        bytes.extend_from_slice(&h.min_height.to_le_bytes());
-        bytes.push(h.source);
-    }
-    for part in &parts {
-        bytes.extend_from_slice(&(part.len() as u32).to_le_bytes());
-        for &[px, py] in part {
-            bytes.extend_from_slice(&px.min(TILE_EXTENT_U16).to_le_bytes());
-            bytes.extend_from_slice(&py.min(TILE_EXTENT_U16).to_le_bytes());
+#[derive(Clone)]
+enum FeatureMeta {
+    Til2 {
+        cls: u8,
+        kind: u8,
+        height: Option<BuildingHeight>,
+    },
+    Til3 {
+        meta: Til3DisplayMeta,
+        kind: u8,
+        building: Option<Til3BuildingHeight>,
+    },
+}
+
+fn encode_tile_record(
+    fmeta: &FeatureMeta,
+    geom: &ProjectedGeom,
+    z: u8,
+    tx: u32,
+    ty: u32,
+    sq_tol: f64,
+) -> Option<EncodedRecord> {
+    match fmeta {
+        FeatureMeta::Til2 { cls, kind, height } => {
+            let compact = z < 13 && (*cls == 0 || *cls == 1);
+            let (parts, total_points) = quantize_geom_parts(compact, geom, z, tx, ty, sq_tol)?;
+            let capacity = 4
+                + if *cls == 2 { 9 } else { 0 }
+                + parts.iter().map(|p| 4 + p.len() * 4).sum::<usize>();
+            let mut bytes = Vec::with_capacity(capacity);
+            bytes.push(*cls);
+            bytes.push(*kind);
+            bytes.extend_from_slice(&(parts.len() as u16).to_le_bytes());
+            if *cls == 2 {
+                let h = height.unwrap_or(BuildingHeight {
+                    height: -1.0,
+                    min_height: 0.0,
+                    source: 0,
+                });
+                bytes.extend_from_slice(&h.height.to_le_bytes());
+                bytes.extend_from_slice(&h.min_height.to_le_bytes());
+                bytes.push(h.source);
+            }
+            for part in &parts {
+                bytes.extend_from_slice(&(part.len() as u32).to_le_bytes());
+                for &[px, py] in part {
+                    bytes.extend_from_slice(&px.min(TILE_EXTENT_U16).to_le_bytes());
+                    bytes.extend_from_slice(&py.min(TILE_EXTENT_U16).to_le_bytes());
+                }
+            }
+            Some(EncodedRecord::Til2 {
+                class: *cls,
+                points: total_points,
+                bytes,
+            })
+        }
+        FeatureMeta::Til3 {
+            meta,
+            kind,
+            building,
+        } => {
+            let compact = z < 13 && (meta.layer_class == CLASS_LAND || meta.layer_class == CLASS_WATER);
+            let (parts, total_points) = quantize_geom_parts(compact, geom, z, tx, ty, sq_tol)?;
+            let est_cap = parts.len() * 8 + (total_points as usize) * 3;
+            let mut parts_bytes = Vec::with_capacity(est_cap);
+            for part in &parts {
+                parts_bytes.extend_from_slice(&(part.len() as u32).to_le_bytes());
+                let x0 = part[0][0].min(TILE_EXTENT_U16);
+                let y0 = part[0][1].min(TILE_EXTENT_U16);
+                parts_bytes.extend_from_slice(&x0.to_le_bytes());
+                parts_bytes.extend_from_slice(&y0.to_le_bytes());
+                let mut prev_x = x0 as i32;
+                let mut prev_y = y0 as i32;
+                for &[rx, ry] in &part[1..] {
+                    let x = rx.min(TILE_EXTENT_U16) as i32;
+                    let y = ry.min(TILE_EXTENT_U16) as i32;
+                    til3::write_uleb128(&mut parts_bytes, til3::zigzag_encode(x - prev_x));
+                    til3::write_uleb128(&mut parts_bytes, til3::zigzag_encode(y - prev_y));
+                    prev_x = x;
+                    prev_y = y;
+                }
+            }
+            Some(EncodedRecord::Til3(Til3Record {
+                osm_id: meta.osm_id,
+                osm_kind: meta.osm_kind,
+                layer_class: meta.layer_class,
+                subclass: meta.subclass,
+                geometry: *kind,
+                attr_flags: meta.attr_flags,
+                z_layer: meta.z_layer,
+                grade_rank: meta.grade_rank,
+                part_count: parts.len() as u16,
+                building: *building,
+                ele_m: meta.ele_m,
+                name: meta.name.clone(),
+                ref_str: meta.ref_str.clone(),
+                points: total_points,
+                parts_bytes,
+            }))
         }
     }
-    Some(EncodedRecord {
-        class: cls,
-        points: total_points as u32,
-        bytes,
-    })
 }
 
 fn find_root_tile(bbox: [f64; 4], max_root_z: u8) -> (u8, u32, u32) {
@@ -1172,9 +1374,7 @@ fn slice_quadtree(
     hi: u8,
     eff_max_zoom: u8,
     layer: u8,
-    cls: u8,
-    kind: u8,
-    height: Option<BuildingHeight>,
+    fmeta: &FeatureMeta,
     mask: &SelectionMask,
     out: &mut Vec<(TileKey, EncodedRecord)>,
 ) {
@@ -1192,7 +1392,7 @@ fn slice_quadtree(
 
     if z >= lo && mask.selected_cell(z, tx, ty) {
         let sq_tol = sq_tolerance(z, eff_max_zoom);
-        if let Some(rec) = encode_tile_record(cls, kind, height, geom, z, tx, ty, sq_tol) {
+        if let Some(rec) = encode_tile_record(fmeta, geom, z, tx, ty, sq_tol) {
             out.push((TileKey { layer, z, x: tx, y: ty }, rec));
         }
     }
@@ -1234,8 +1434,8 @@ fn slice_quadtree(
                 if !g.is_empty() {
                     let b = [lb[0], lb[1].max(tile_y0), lb[2], lb[3].min(mid_y)];
                     slice_quadtree(
-                        &g, b, child_z, left_x, top_y, lo, hi, eff_max_zoom, layer, cls, kind,
-                        height, mask, out,
+                        &g, b, child_z, left_x, top_y, lo, hi, eff_max_zoom, layer, fmeta, mask,
+                        out,
                     );
                 }
             }
@@ -1248,8 +1448,8 @@ fn slice_quadtree(
                 if !g.is_empty() {
                     let b = [lb[0], lb[1].max(mid_y), lb[2], lb[3].min(tile_y1)];
                     slice_quadtree(
-                        &g, b, child_z, left_x, bot_y, lo, hi, eff_max_zoom, layer, cls, kind,
-                        height, mask, out,
+                        &g, b, child_z, left_x, bot_y, lo, hi, eff_max_zoom, layer, fmeta, mask,
+                        out,
                     );
                 }
             }
@@ -1273,8 +1473,8 @@ fn slice_quadtree(
                 if !g.is_empty() {
                     let b = [rb[0], rb[1].max(tile_y0), rb[2], rb[3].min(mid_y)];
                     slice_quadtree(
-                        &g, b, child_z, right_x, top_y, lo, hi, eff_max_zoom, layer, cls, kind,
-                        height, mask, out,
+                        &g, b, child_z, right_x, top_y, lo, hi, eff_max_zoom, layer, fmeta, mask,
+                        out,
                     );
                 }
             }
@@ -1287,8 +1487,8 @@ fn slice_quadtree(
                 if !g.is_empty() {
                     let b = [rb[0], rb[1].max(mid_y), rb[2], rb[3].min(tile_y1)];
                     slice_quadtree(
-                        &g, b, child_z, right_x, bot_y, lo, hi, eff_max_zoom, layer, cls, kind,
-                        height, mask, out,
+                        &g, b, child_z, right_x, bot_y, lo, hi, eff_max_zoom, layer, fmeta, mask,
+                        out,
                     );
                 }
             }
@@ -1297,23 +1497,15 @@ fn slice_quadtree(
 }
 
 fn inflate_bounded(compressed: &[u8], id: &str) -> Result<Vec<u8>, String> {
-    let mut decoder = GzDecoder::new(compressed).take((MAX_SOURCE_BYTES + 1) as u64);
-    let mut raw = Vec::new();
-    decoder
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("Cannot decode display geometry {id} (128 MiB source limit): {e}"))?;
-    if raw.len() > MAX_SOURCE_BYTES {
-        return Err(format!(
-            "Display geometry {id} exceeds the 128 MiB source limit"
-        ));
-    }
-    Ok(raw)
+    til3::decompress_auto_bounded(compressed, MAX_SOURCE_BYTES)
+        .map_err(|e| format!("Cannot decode display geometry {id} (128 MiB source limit): {e}"))
 }
 
 fn process_feature_blob(
     id: &str,
     compressed: &[u8],
     config: &TilerConfig,
+    format: OutputFormat,
     layer_mask: u8,
     mask: &SelectionMask,
 ) -> Result<(Vec<(TileKey, EncodedRecord)>, Option<BuildingHeight>), String> {
@@ -1329,12 +1521,6 @@ fn process_feature_blob(
         return Ok((Vec::new(), None));
     }
     let cls = cls_i as u8;
-    let Some(layer) = layer_index_for_class(cls) else {
-        return Ok((Vec::new(), None));
-    };
-    if (layer_mask & (1 << layer)) == 0 {
-        return Ok((Vec::new(), None));
-    }
     let tags = props.and_then(|p| p.get("tags")).and_then(Value::as_object);
     let height = if cls == 2 {
         Some(building_height(tags))
@@ -1342,16 +1528,79 @@ fn process_feature_blob(
         None
     };
 
-    let min_z = display_min_zoom(cls, tags);
+    let Some(geom_val) = feature.get("geometry") else {
+        return Ok((Vec::new(), height));
+    };
+
+    let (layer, min_z, til3_meta) = if format.til3 {
+        let is_polygon = matches!(
+            geom_val.get("type").and_then(Value::as_str),
+            Some("Polygon" | "MultiPolygon")
+        );
+        let meta = props
+            .and_then(|p| p.get("til3"))
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value::<Til3DisplayMeta>(v.clone()).ok())
+            .or_else(|| {
+                let fallback_name = props.and_then(|p| p.get("name")).and_then(Value::as_str);
+                let fallback_ele = props
+                    .and_then(|p| p.get("elevation"))
+                    .and_then(Value::as_f64);
+                til3::classify_json_tags(cls, is_polygon, id, fallback_name, fallback_ele, tags)
+            });
+        let Some(mut meta) = meta else {
+            return Ok((Vec::new(), height));
+        };
+        meta.attr_flags &= til3::ATTR_VALID_MASK;
+        meta.z_layer = meta.z_layer.clamp(-5, 5);
+        meta.ele_m = meta.ele_m.filter(|&e| e != ELE_UNKNOWN);
+        meta.name = meta.name.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let mut end = trimmed.len().min(til3::MAX_STRING_BYTES);
+                while end > 0 && !trimmed.is_char_boundary(end) {
+                    end -= 1;
+                }
+                (end > 0).then(|| trimmed[..end].to_owned())
+            }
+        });
+        meta.ref_str = meta.ref_str.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let mut end = trimmed.len().min(til3::MAX_STRING_BYTES);
+                while end > 0 && !trimmed.is_char_boundary(end) {
+                    end -= 1;
+                }
+                (end > 0).then(|| trimmed[..end].to_owned())
+            }
+        });
+        let Some(layer) = til3::til3_layer_index(meta.layer_class) else {
+            return Ok((Vec::new(), height));
+        };
+        let min_z = til3::til3_display_min_zoom(meta.layer_class, meta.subclass);
+        (layer, min_z, Some(meta))
+    } else {
+        let Some(layer) = layer_index_for_class(cls) else {
+            return Ok((Vec::new(), height));
+        };
+        let min_z = display_min_zoom(cls, tags);
+        (layer, min_z, None)
+    };
+
+    if (layer_mask & (1 << layer)) == 0 {
+        return Ok((Vec::new(), None));
+    }
+
     let lo = config.min_zoom.max(min_z);
     let hi = config.max_zoom;
     if lo > hi {
         return Ok((Vec::new(), height));
     }
 
-    let Some(geom_val) = feature.get("geometry") else {
-        return Ok((Vec::new(), height));
-    };
     let eff_max_zoom = config.max_zoom.max(13);
     let min_sq_tol = sq_tolerance(hi, eff_max_zoom);
     let Some((kind, geom, bbox)) = parse_feature_geometry(geom_val, min_sq_tol) else {
@@ -1367,6 +1616,31 @@ fn process_feature_blob(
     if root_geom.is_empty() {
         return Ok((Vec::new(), height));
     }
+
+    let fmeta = if let Some(meta) = til3_meta {
+        let building = if meta.layer_class == CLASS_BUILDINGS {
+            let bh = height.unwrap_or(BuildingHeight {
+                height: -1.0,
+                min_height: 0.0,
+                source: 0,
+            });
+            Some(Til3BuildingHeight::from_meters(
+                bh.height,
+                bh.min_height,
+                bh.source,
+            ))
+        } else {
+            None
+        };
+        FeatureMeta::Til3 {
+            meta,
+            kind,
+            building,
+        }
+    } else {
+        FeatureMeta::Til2 { cls, kind, height }
+    };
+
     let mut records = Vec::new();
     slice_quadtree(
         &root_geom,
@@ -1378,9 +1652,7 @@ fn process_feature_blob(
         hi,
         eff_max_zoom,
         layer,
-        cls,
-        kind,
-        height,
+        &fmeta,
         mask,
         &mut records,
     );
@@ -1500,10 +1772,26 @@ impl<W: Write, R: Read> DisplayOutput<W, R> {
     }
 }
 
-fn assemble_til2(key: TileKey, mut records: Vec<EncodedRecord>) -> Result<(String, Vec<u8>, u64), Error> {
-    records.sort_by_key(|r| r.class);
-    let feature_count = records.len();
-    let total_points: u64 = records.iter().map(|r| r.points as u64).sum();
+fn assemble_til2(
+    key: TileKey,
+    records: Vec<EncodedRecord>,
+) -> Result<(String, Vec<u8>, u64), Error> {
+    let mut til2_recs: Vec<(u8, u32, Vec<u8>)> = Vec::with_capacity(records.len());
+    for r in records {
+        match r {
+            EncodedRecord::Til2 {
+                class,
+                points,
+                bytes,
+            } => til2_recs.push((class, points, bytes)),
+            EncodedRecord::Til3(_) => {
+                return Err("Internal error: TIL3 record passed to assemble_til2".into())
+            }
+        }
+    }
+    til2_recs.sort_by_key(|r| r.0);
+    let feature_count = til2_recs.len();
+    let total_points: u64 = til2_recs.iter().map(|r| r.1 as u64).sum();
     let key_str = format!(
         "tile/{}/{}/{}/{}",
         LAYER_NAMES[key.layer as usize], key.z, key.x, key.y
@@ -1520,26 +1808,363 @@ fn assemble_til2(key: TileKey, mut records: Vec<EncodedRecord>) -> Result<(Strin
         )
         .into());
     }
-    let total_len = 8 + records.iter().map(|r| r.bytes.len()).sum::<usize>();
+    let total_len = 8 + til2_recs.iter().map(|r| r.2.len()).sum::<usize>();
     let mut bytes = Vec::with_capacity(total_len);
     bytes.extend_from_slice(b"TIL2");
     bytes.extend_from_slice(&(feature_count as u32).to_le_bytes());
-    for r in &records {
-        bytes.extend_from_slice(&r.bytes);
+    for (_, _, rec_bytes) in &til2_recs {
+        bytes.extend_from_slice(rec_bytes);
     }
     Ok((key_str, bytes, feature_count as u64))
 }
 
+fn assemble_til3(key: TileKey, records: Vec<EncodedRecord>) -> Result<(Vec<u8>, u64), Error> {
+    let mut recs: Vec<Til3Record> = Vec::with_capacity(records.len());
+    for r in records {
+        match r {
+            EncodedRecord::Til3(t) => recs.push(t),
+            EncodedRecord::Til2 { .. } => {
+                return Err("Internal error: TIL2 record passed to assemble_til3".into())
+            }
+        }
+    }
+    let key_str = format!(
+        "tile/{}/{}/{}/{}",
+        LAYER_NAMES[key.layer as usize], key.z, key.x, key.y
+    );
+    let feature_count = recs.len();
+    let total_points: u64 = recs.iter().map(|r| r.points as u64).sum();
+    if total_points > MAX_TILE_POINTS as u64 {
+        return Err(format!(
+            "Tile {key_str} exceeds its 3,000,000-point limit after display filtering; finer display partitioning is required"
+        )
+        .into());
+    }
+    if feature_count > MAX_TILE_FEATURES {
+        return Err(format!(
+            "Tile {key_str} exceeds its 500,000-feature limit after display filtering; finer display partitioning is required"
+        )
+        .into());
+    }
+
+    // Strict canonical sorting (§6.2): primary (layer_class, subclass, osm_id), deterministic tie-break.
+    recs.sort_by(|a, b| {
+        (a.layer_class, a.subclass, a.osm_id, a.osm_kind)
+            .cmp(&(b.layer_class, b.subclass, b.osm_id, b.osm_kind))
+            .then_with(|| {
+                (a.geometry, a.attr_flags, a.z_layer, a.grade_rank)
+                    .cmp(&(b.geometry, b.attr_flags, b.z_layer, b.grade_rank))
+            })
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.ref_str.cmp(&b.ref_str))
+            .then_with(|| a.building.cmp(&b.building))
+            .then_with(|| a.ele_m.cmp(&b.ele_m))
+            .then_with(|| a.parts_bytes.cmp(&b.parts_bytes))
+    });
+
+    let mut string_set: BTreeSet<&str> = BTreeSet::new();
+    let mut has_peaks = false;
+    for r in &recs {
+        if r.layer_class == CLASS_PEAKS {
+            has_peaks = true;
+        }
+        if let Some(s) = r.name.as_deref().filter(|s| !s.is_empty()) {
+            string_set.insert(s);
+        }
+        if let Some(s) = r.ref_str.as_deref().filter(|s| !s.is_empty()) {
+            string_set.insert(s);
+        }
+    }
+    if string_set.len() > MAX_TILE_STRINGS {
+        return Err(format!(
+            "Tile {key_str} exceeds its {MAX_TILE_STRINGS}-string limit"
+        )
+        .into());
+    }
+    let strings: Vec<&str> = string_set.into_iter().collect();
+    let string_idx: HashMap<&str, u32> = strings
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s, (i + 1) as u32))
+        .collect();
+
+    let mut flags = 0u16;
+    if !strings.is_empty() {
+        flags |= TIL3_FLAG_HAS_STRINGS;
+    }
+    if has_peaks {
+        flags |= TIL3_FLAG_HAS_ELEVATION_I16;
+    }
+
+    let estimated = 16
+        + strings.iter().map(|s| 2 + s.len()).sum::<usize>()
+        + recs
+            .iter()
+            .map(|r| 24 + r.parts_bytes.len())
+            .sum::<usize>();
+    let mut out = Vec::with_capacity(estimated);
+    out.extend_from_slice(TIL3_MAGIC);
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&(feature_count as u32).to_le_bytes());
+
+    if (flags & TIL3_FLAG_HAS_STRINGS) != 0 {
+        out.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        for s in &strings {
+            out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+    }
+
+    for r in &recs {
+        out.push(r.layer_class);
+        out.push(r.subclass);
+        out.push(r.geometry);
+        out.extend_from_slice(&r.attr_flags.to_le_bytes());
+        out.push(r.z_layer as u8);
+        out.push(r.grade_rank);
+        out.extend_from_slice(&r.part_count.to_le_bytes());
+
+        if (flags & TIL3_FLAG_HAS_STRINGS) != 0 {
+            let n_idx = r
+                .name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(|s| string_idx.get(s).copied())
+                .unwrap_or(0);
+            let r_idx = r
+                .ref_str
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(|s| string_idx.get(s).copied())
+                .unwrap_or(0);
+            out.extend_from_slice(&n_idx.to_le_bytes());
+            out.extend_from_slice(&r_idx.to_le_bytes());
+        }
+
+        if r.layer_class == CLASS_BUILDINGS {
+            let bh = r.building.unwrap_or_default();
+            out.extend_from_slice(&bh.height_dm.to_le_bytes());
+            out.extend_from_slice(&bh.min_h_dm.to_le_bytes());
+            out.push(bh.h_source);
+        }
+
+        if r.layer_class == CLASS_PEAKS && (flags & TIL3_FLAG_HAS_ELEVATION_I16) != 0 {
+            out.extend_from_slice(&r.ele_m.unwrap_or(ELE_UNKNOWN).to_le_bytes());
+        }
+
+        out.extend_from_slice(&r.parts_bytes);
+    }
+
+    Ok((out, feature_count as u64))
+}
+
+fn wrap_zst1(features: u64, raw_len: usize, zstd_bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut env = Vec::with_capacity(12 + zstd_bytes.len());
+    env.extend_from_slice(ZST1_ENVELOPE_MAGIC);
+    env.extend_from_slice(&u32::try_from(features)?.to_le_bytes());
+    env.extend_from_slice(&u32::try_from(raw_len)?.to_le_bytes());
+    env.extend_from_slice(zstd_bytes);
+    Ok(env)
+}
+
+struct PendingPack {
+    layer: u8,
+    z: u8,
+    px: u32,
+    py: u32,
+    tiles: Vec<(u8, u8, Vec<u8>)>,
+    features: u64,
+}
+
+const COMPRESS_BATCH_BLOCKS: usize = 64;
+const COMPRESS_BATCH_RAW_BYTES: usize = 2 * 1024 * 1024;
+
+struct TilePackEmitter<'a, W: Write, R: Read> {
+    output: &'a mut DisplayOutput<W, R>,
+    pool: &'a rayon::ThreadPool,
+    format: OutputFormat,
+    pending_pack: Option<PendingPack>,
+    ready_blocks: Vec<(String, Vec<u8>, u64)>,
+    ready_raw_bytes: usize,
+    emitted_blocks: u64,
+    emitted_features: u64,
+}
+
+impl<'a, W: Write, R: Read> TilePackEmitter<'a, W, R> {
+    fn new(
+        output: &'a mut DisplayOutput<W, R>,
+        pool: &'a rayon::ThreadPool,
+        format: OutputFormat,
+    ) -> Self {
+        Self {
+            output,
+            pool,
+            format,
+            pending_pack: None,
+            ready_blocks: Vec::with_capacity(COMPRESS_BATCH_BLOCKS),
+            ready_raw_bytes: 0,
+            emitted_blocks: 0,
+            emitted_features: 0,
+        }
+    }
+
+    fn flush_pending_pack(&mut self) -> Result<(), Error> {
+        let Some(pack) = self.pending_pack.take() else {
+            return Ok(());
+        };
+        let refs: Vec<(u8, u8, &[u8])> = pack
+            .tiles
+            .iter()
+            .map(|(dx, dy, data)| (*dx, *dy, data.as_slice()))
+            .collect();
+        let tpk1 = til3::encode_tpk1(self.format.pack_size, &refs)
+            .map_err(|e| -> Error { e.into() })?;
+        let key_str = format!(
+            "tile/{}/{}/p/{}/{}",
+            LAYER_NAMES[pack.layer as usize], pack.z, pack.px, pack.py
+        );
+        self.ready_raw_bytes += tpk1.len();
+        self.ready_blocks.push((key_str, tpk1, pack.features));
+        if self.ready_blocks.len() >= COMPRESS_BATCH_BLOCKS
+            || self.ready_raw_bytes >= COMPRESS_BATCH_RAW_BYTES
+        {
+            self.flush_ready()?;
+        }
+        Ok(())
+    }
+
+    fn flush_ready(&mut self) -> Result<(), Error> {
+        if self.ready_blocks.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(&mut self.ready_blocks);
+        self.ready_raw_bytes = 0;
+
+        if self.format.compress_zstd {
+            let compressed: Vec<(String, Vec<u8>, u64)> = self
+                .pool
+                .install(|| {
+                    batch
+                        .into_par_iter()
+                        .map(|(key, raw, feats)| -> Result<(String, Vec<u8>, u64), String> {
+                            let zbytes = til3::compress_zstd_level6(&raw)?;
+                            let env = wrap_zst1(feats, raw.len(), &zbytes)
+                                .map_err(|e| e.to_string())?;
+                            Ok((key, env, feats))
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .map_err(|e| -> Error { e.into() })?;
+            for (key, env, feats) in compressed {
+                self.output.tile(&key, &env)?;
+                self.emitted_blocks += 1;
+                self.emitted_features += feats;
+            }
+        } else {
+            for (key, raw, feats) in batch {
+                self.output.tile(&key, &raw)?;
+                self.emitted_blocks += 1;
+                self.emitted_features += feats;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_tile(&mut self, key: TileKey, records: Vec<EncodedRecord>) -> Result<(), Error> {
+        if !self.format.til3 {
+            let (key_str, bytes, feat_cnt) = assemble_til2(key, records)?;
+            self.ready_raw_bytes += bytes.len();
+            self.ready_blocks.push((key_str, bytes, feat_cnt));
+            if self.ready_blocks.len() >= COMPRESS_BATCH_BLOCKS
+                || self.ready_raw_bytes >= COMPRESS_BATCH_RAW_BYTES
+            {
+                self.flush_ready()?;
+            }
+            return Ok(());
+        }
+
+        let (til3_bytes, feat_cnt) = assemble_til3(key, records)?;
+        if self.format.pack_size > 0 && key.z >= self.format.pack_min_zoom {
+            let s = self.format.pack_size as u32;
+            let px = key.x / s;
+            let py = key.y / s;
+            let dx = (key.x % s) as u8;
+            let dy = (key.y % s) as u8;
+            let same_pack = self.pending_pack.as_ref().is_some_and(|p| {
+                p.layer == key.layer && p.z == key.z && p.px == px && p.py == py
+            });
+            if !same_pack {
+                self.flush_pending_pack()?;
+                self.pending_pack = Some(PendingPack {
+                    layer: key.layer,
+                    z: key.z,
+                    px,
+                    py,
+                    tiles: Vec::with_capacity((s * s) as usize),
+                    features: 0,
+                });
+            }
+            let pack = self.pending_pack.as_mut().unwrap();
+            pack.tiles.push((dx, dy, til3_bytes));
+            pack.features += feat_cnt;
+        } else {
+            self.flush_pending_pack()?;
+            let key_str = format!(
+                "tile/{}/{}/{}/{}",
+                LAYER_NAMES[key.layer as usize], key.z, key.x, key.y
+            );
+            self.ready_raw_bytes += til3_bytes.len();
+            self.ready_blocks.push((key_str, til3_bytes, feat_cnt));
+            if self.ready_blocks.len() >= COMPRESS_BATCH_BLOCKS
+                || self.ready_raw_bytes >= COMPRESS_BATCH_RAW_BYTES
+            {
+                self.flush_ready()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(u64, u64), Error> {
+        self.flush_pending_pack()?;
+        self.flush_ready()?;
+        Ok((self.emitted_blocks, self.emitted_features))
+    }
+}
+
 // --- External merge-sort spill for continent/planet builds ---
+
+fn write_opt_str(w: &mut impl Write, s: Option<&str>) -> Result<(), Error> {
+    if let Some(text) = s {
+        let b = text.as_bytes();
+        w.write_all(&u16::try_from(b.len())?.to_le_bytes())?;
+        w.write_all(b)?;
+    } else {
+        w.write_all(&0u16.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn read_opt_str(r: &mut impl Read) -> Result<Option<String>, Error> {
+    let mut len_buf = [0u8; 2];
+    r.read_exact(&mut len_buf)?;
+    let len = u16::from_le_bytes(len_buf) as usize;
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(Some(String::from_utf8(buf)?))
+}
 
 fn write_spill_run(
     dir: &Path,
     run_index: usize,
     map: &mut HashMap<TileKey, Vec<EncodedRecord>>,
+    format: OutputFormat,
 ) -> Result<(PathBuf, u64), Error> {
     let path = dir.join(format!("tiler-run-{run_index}.bin"));
     let mut entries: Vec<(TileKey, Vec<EncodedRecord>)> = map.drain().collect();
-    entries.sort_by_key(|(k, _)| *k);
+    entries.sort_by_key(|(k, _)| k.sort_key(format.pack_min_zoom, format.pack_size));
     let mut w = BufWriter::with_capacity(256 * 1024, File::create(&path)?);
     let mut records = 0u64;
     for (k, recs) in entries {
@@ -1547,10 +2172,51 @@ fn write_spill_run(
             w.write_all(&[k.layer, k.z])?;
             w.write_all(&k.x.to_le_bytes())?;
             w.write_all(&k.y.to_le_bytes())?;
-            w.write_all(&[r.class])?;
-            w.write_all(&r.points.to_le_bytes())?;
-            w.write_all(&(r.bytes.len() as u32).to_le_bytes())?;
-            w.write_all(&r.bytes)?;
+            match r {
+                EncodedRecord::Til2 {
+                    class,
+                    points,
+                    bytes,
+                } => {
+                    w.write_all(&[0u8, class])?;
+                    w.write_all(&points.to_le_bytes())?;
+                    w.write_all(&(bytes.len() as u32).to_le_bytes())?;
+                    w.write_all(&bytes)?;
+                }
+                EncodedRecord::Til3(t) => {
+                    w.write_all(&[1u8])?;
+                    w.write_all(&t.osm_id.to_le_bytes())?;
+                    w.write_all(&[
+                        t.osm_kind,
+                        t.layer_class,
+                        t.subclass,
+                        t.geometry,
+                        t.z_layer as u8,
+                        t.grade_rank,
+                    ])?;
+                    w.write_all(&t.attr_flags.to_le_bytes())?;
+                    w.write_all(&t.part_count.to_le_bytes())?;
+                    w.write_all(&t.points.to_le_bytes())?;
+                    if let Some(bh) = t.building {
+                        w.write_all(&[1u8])?;
+                        w.write_all(&bh.height_dm.to_le_bytes())?;
+                        w.write_all(&bh.min_h_dm.to_le_bytes())?;
+                        w.write_all(&[bh.h_source])?;
+                    } else {
+                        w.write_all(&[0u8])?;
+                    }
+                    if let Some(ele) = t.ele_m {
+                        w.write_all(&[1u8])?;
+                        w.write_all(&ele.to_le_bytes())?;
+                    } else {
+                        w.write_all(&[0u8])?;
+                    }
+                    write_opt_str(&mut w, t.name.as_deref())?;
+                    write_opt_str(&mut w, t.ref_str.as_deref())?;
+                    w.write_all(&(t.parts_bytes.len() as u32).to_le_bytes())?;
+                    w.write_all(&t.parts_bytes)?;
+                }
+            }
             records += 1;
         }
     }
@@ -1559,41 +2225,116 @@ fn write_spill_run(
 }
 
 fn read_spill_item(reader: &mut BufReader<File>) -> Result<Option<(TileKey, EncodedRecord)>, Error> {
-    let mut hdr = [0u8; 19];
-    match reader.read_exact(&mut hdr) {
+    let mut key_hdr = [0u8; 11];
+    match reader.read_exact(&mut key_hdr) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e.into()),
     }
     let key = TileKey {
-        layer: hdr[0],
-        z: hdr[1],
-        x: u32::from_le_bytes(hdr[2..6].try_into().unwrap()),
-        y: u32::from_le_bytes(hdr[6..10].try_into().unwrap()),
+        layer: key_hdr[0],
+        z: key_hdr[1],
+        x: u32::from_le_bytes(key_hdr[2..6].try_into().unwrap()),
+        y: u32::from_le_bytes(key_hdr[6..10].try_into().unwrap()),
     };
-    let class = hdr[10];
-    let points = u32::from_le_bytes(hdr[11..15].try_into().unwrap());
-    let len = u32::from_le_bytes(hdr[15..19].try_into().unwrap()) as usize;
-    let mut bytes = vec![0u8; len];
-    reader.read_exact(&mut bytes)?;
-    Ok(Some((
-        key,
-        EncodedRecord {
-            class,
-            points,
-            bytes,
-        },
-    )))
+    let tag = key_hdr[10];
+    match tag {
+        0 => {
+            let mut hdr = [0u8; 9];
+            reader.read_exact(&mut hdr)?;
+            let class = hdr[0];
+            let points = u32::from_le_bytes(hdr[1..5].try_into().unwrap());
+            let len = u32::from_le_bytes(hdr[5..9].try_into().unwrap()) as usize;
+            let mut bytes = vec![0u8; len];
+            reader.read_exact(&mut bytes)?;
+            Ok(Some((
+                key,
+                EncodedRecord::Til2 {
+                    class,
+                    points,
+                    bytes,
+                },
+            )))
+        }
+        1 => {
+            let mut fixed = [0u8; 22];
+            reader.read_exact(&mut fixed)?;
+            let osm_id = i64::from_le_bytes(fixed[0..8].try_into().unwrap());
+            let osm_kind = fixed[8];
+            let layer_class = fixed[9];
+            let subclass = fixed[10];
+            let geometry = fixed[11];
+            let z_layer = fixed[12] as i8;
+            let grade_rank = fixed[13];
+            let attr_flags = u16::from_le_bytes(fixed[14..16].try_into().unwrap());
+            let part_count = u16::from_le_bytes(fixed[16..18].try_into().unwrap());
+            let points = u32::from_le_bytes(fixed[18..22].try_into().unwrap());
+
+            let mut flag = [0u8; 1];
+            reader.read_exact(&mut flag)?;
+            let building = if flag[0] != 0 {
+                let mut bh = [0u8; 5];
+                reader.read_exact(&mut bh)?;
+                Some(Til3BuildingHeight {
+                    height_dm: i16::from_le_bytes(bh[0..2].try_into().unwrap()),
+                    min_h_dm: i16::from_le_bytes(bh[2..4].try_into().unwrap()),
+                    h_source: bh[4],
+                })
+            } else {
+                None
+            };
+
+            reader.read_exact(&mut flag)?;
+            let ele_m = if flag[0] != 0 {
+                let mut eb = [0u8; 2];
+                reader.read_exact(&mut eb)?;
+                Some(i16::from_le_bytes(eb))
+            } else {
+                None
+            };
+
+            let name = read_opt_str(reader)?;
+            let ref_str = read_opt_str(reader)?;
+            let mut plen_buf = [0u8; 4];
+            reader.read_exact(&mut plen_buf)?;
+            let plen = u32::from_le_bytes(plen_buf) as usize;
+            let mut parts_bytes = vec![0u8; plen];
+            reader.read_exact(&mut parts_bytes)?;
+
+            Ok(Some((
+                key,
+                EncodedRecord::Til3(Til3Record {
+                    osm_id,
+                    osm_kind,
+                    layer_class,
+                    subclass,
+                    geometry,
+                    attr_flags,
+                    z_layer,
+                    grade_rank,
+                    part_count,
+                    building,
+                    ele_m,
+                    name,
+                    ref_str,
+                    points,
+                    parts_bytes,
+                }),
+            )))
+        }
+        other => Err(format!("Corrupt spill record tag: {other}").into()),
+    }
 }
 
 struct HeapItem {
+    sort_key: (u8, u8, u32, u32, u8, u8),
     key: TileKey,
     run_idx: usize,
     record: EncodedRecord,
 }
 impl PartialEq for HeapItem {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.run_idx == other.run_idx
+        self.sort_key == other.sort_key && self.key == other.key && self.run_idx == other.run_idx
     }
 }
 impl Eq for HeapItem {}
@@ -1604,8 +2345,9 @@ impl PartialOrd for HeapItem {
 }
 impl Ord for HeapItem {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.key
-            .cmp(&other.key)
+        self.sort_key
+            .cmp(&other.sort_key)
+            .then_with(|| self.key.cmp(&other.key))
             .then_with(|| self.run_idx.cmp(&other.run_idx))
     }
 }
@@ -1636,9 +2378,25 @@ fn report_progress(stage: &str, message: &str, completed: u64, total: u64, unit:
 
 pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
     let config: TilerConfig = serde_json::from_slice(&std::fs::read(config_path)?)?;
+    let use_ack = std::env::var_os("ATLAS_DISPLAY_OUTPUT_ACK").is_some_and(|v| v == "1");
+    run_with_io(
+        source_path,
+        &config,
+        BufWriter::with_capacity(256 * 1024, std::io::stdout().lock()),
+        use_ack.then(|| std::io::stdin().lock()),
+    )
+}
+
+fn run_with_io<W: Write, R: Read>(
+    source_path: &str,
+    config: &TilerConfig,
+    writer: W,
+    acks: Option<R>,
+) -> Result<(), Error> {
     if config.min_zoom > config.max_zoom || config.max_zoom > 16 {
         return Err("Invalid zoom range".into());
     }
+    let format = OutputFormat::from_config(config)?;
     let workers = config.workers.clamp(1, 32);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
@@ -1651,9 +2409,7 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
         }
     }
     let classes: Vec<u8> = (0u8..8)
-        .filter(|&c| {
-            layer_index_for_class(c).is_some_and(|l| (layer_mask & (1 << l)) != 0)
-        })
+        .filter(|&c| layer_index_for_class(c).is_some_and(|l| (layer_mask & (1 << l)) != 0))
         .collect();
     let mask = SelectionMask::new(config.polygon.clone());
 
@@ -1692,12 +2448,7 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
     );
 
     let batch_mode = config.mode == "batches";
-    let use_ack = std::env::var_os("ATLAS_DISPLAY_OUTPUT_ACK")
-        .is_some_and(|v| v == "1");
-    let mut output = DisplayOutput::new(
-        BufWriter::with_capacity(256 * 1024, std::io::stdout().lock()),
-        use_ack.then(|| std::io::stdin().lock()),
-    )?;
+    let mut output = DisplayOutput::new(writer, acks)?;
     let mut height_stats = BuildingHeightStats::default();
     let mut emitted_tiles = 0u64;
     let mut emitted_features = 0u64;
@@ -1749,10 +2500,7 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
                        buffered_bytes: &mut usize,
                        spill_runs: &mut Vec<PathBuf>,
                        spilled_records: &mut u64,
-                       output: &mut DisplayOutput<
-                           BufWriter<std::io::StdoutLock<'_>>,
-                           std::io::StdinLock<'_>,
-                       >,
+                       output: &mut DisplayOutput<W, R>,
                        last_report: &mut Instant|
      -> Result<(), Error> {
         if raw_batch.is_empty() && last_cursor <= *saved_cursor {
@@ -1761,13 +2509,16 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
         let items = std::mem::take(raw_batch);
         *raw_batch_bytes = 0;
 
-        let results: Vec<(Vec<(TileKey, EncodedRecord)>, Option<BuildingHeight>)> = pool.install(|| {
-            items
-                .into_par_iter()
-                .map(|(id, data)| process_feature_blob(&id, &data, &config, layer_mask, &mask))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .map_err(|e| -> Error { e.into() })?;
+        let results: Vec<(Vec<(TileKey, EncodedRecord)>, Option<BuildingHeight>)> = pool
+            .install(|| {
+                items
+                    .into_par_iter()
+                    .map(|(id, data)| {
+                        process_feature_blob(&id, &data, config, format, layer_mask, &mask)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(|e| -> Error { e.into() })?;
 
         if batch_mode {
             let mut batch_tiles: HashMap<TileKey, Vec<EncodedRecord>> = HashMap::new();
@@ -1783,10 +2534,21 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
             keys.sort();
             for k in keys {
                 let recs = batch_tiles.remove(&k).unwrap();
-                let (key_str, bytes, feat_cnt) = assemble_til2(k, recs)?;
-                output.tile(&key_str, &bytes)?;
-                *emitted_tiles += 1;
-                *emitted_features += feat_cnt;
+                if format.til3 {
+                    let (bytes, feat_cnt) = assemble_til3(k, recs)?;
+                    let key_str = format!(
+                        "tile/{}/{}/{}/{}",
+                        LAYER_NAMES[k.layer as usize], k.z, k.x, k.y
+                    );
+                    output.tile(&key_str, &bytes)?;
+                    *emitted_tiles += 1;
+                    *emitted_features += feat_cnt;
+                } else {
+                    let (key_str, bytes, feat_cnt) = assemble_til2(k, recs)?;
+                    output.tile(&key_str, &bytes)?;
+                    *emitted_tiles += 1;
+                    *emitted_features += feat_cnt;
+                }
             }
             let cp = serde_json::json!({
                 "cursor": last_cursor,
@@ -1800,14 +2562,14 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
                     height_stats.record(h);
                 }
                 for (k, r) in recs {
-                    *buffered_bytes += r.bytes.len() + 32;
+                    *buffered_bytes += r.mem_bytes();
                     stream_tiles.entry(k).or_default().push(r);
                 }
             }
             if *buffered_bytes >= SPILL_MEMORY_BUDGET {
                 let dir = spill_dir.as_ref().unwrap().path();
                 let (run_path, run_records) =
-                    write_spill_run(dir, spill_runs.len(), stream_tiles)?;
+                    write_spill_run(dir, spill_runs.len(), stream_tiles, format)?;
                 spill_runs.push(run_path);
                 *spilled_records += run_records;
                 *buffered_bytes = 0;
@@ -1832,7 +2594,11 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
     {
         let mut stmt = db.prepare(&query)?;
         let mut rows = stmt.query(params![start_cell, start_cell, start_rowid])?;
-        let batch_byte_limit = if batch_mode { 4 * 1024 * 1024 } else { 16 * 1024 * 1024 };
+        let batch_byte_limit = if batch_mode {
+            4 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024
+        };
         let batch_item_limit = if batch_mode { 5000 } else { 8000 };
 
         while let Some(row) = rows.next()? {
@@ -1915,23 +2681,23 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
             start_time,
             initial_scanned,
         );
+        let mut emitter = TilePackEmitter::new(&mut output, &pool, format);
         if spill_runs.is_empty() {
             let mut entries: Vec<(TileKey, Vec<EncodedRecord>)> = stream_tiles.drain().collect();
-            entries.sort_by_key(|(k, _)| *k);
+            entries.sort_by_key(|(k, _)| k.sort_key(format.pack_min_zoom, format.pack_size));
             let tile_total = entries.len() as u64;
             let pack_start = Instant::now();
             let mut pack_report = Instant::now();
+            let mut packed_tiles = 0u64;
             for (k, recs) in entries {
-                let (key_str, bytes, feat_cnt) = assemble_til2(k, recs)?;
-                output.tile(&key_str, &bytes)?;
-                emitted_tiles += 1;
-                emitted_features += feat_cnt;
+                emitter.push_tile(k, recs)?;
+                packed_tiles += 1;
                 if pack_report.elapsed().as_secs() >= 2 {
                     pack_report = Instant::now();
                     report_progress(
                         "display-packing",
                         "Packing display tiles",
-                        emitted_tiles,
+                        packed_tiles,
                         tile_total,
                         "blocks",
                         pack_start,
@@ -1939,10 +2705,13 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
                     );
                 }
             }
+            let (blocks, feats) = emitter.finish()?;
+            emitted_tiles += blocks;
+            emitted_features += feats;
             report_progress(
                 "display-packing",
                 "Packing display tiles",
-                emitted_tiles,
+                packed_tiles,
                 tile_total,
                 "blocks",
                 pack_start,
@@ -1952,7 +2721,7 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
             if !stream_tiles.is_empty() {
                 let dir = spill_dir.as_ref().unwrap().path();
                 let (run_path, run_records) =
-                    write_spill_run(dir, spill_runs.len(), &mut stream_tiles)?;
+                    write_spill_run(dir, spill_runs.len(), &mut stream_tiles, format)?;
                 spill_runs.push(run_path);
                 spilled_records += run_records;
             }
@@ -1976,6 +2745,7 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
             for (idx, r) in readers.iter_mut().enumerate() {
                 if let Some((key, record)) = read_spill_item(r)? {
                     heap.push(Reverse(HeapItem {
+                        sort_key: key.sort_key(format.pack_min_zoom, format.pack_size),
                         key,
                         run_idx: idx,
                         record,
@@ -1987,6 +2757,7 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
             while let Some(Reverse(item)) = heap.pop() {
                 if let Some((next_key, next_rec)) = read_spill_item(&mut readers[item.run_idx])? {
                     heap.push(Reverse(HeapItem {
+                        sort_key: next_key.sort_key(format.pack_min_zoom, format.pack_size),
                         key: next_key,
                         run_idx: item.run_idx,
                         record: next_rec,
@@ -1995,10 +2766,7 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
                 if cur_key.is_some_and(|k| k != item.key) {
                     let k = cur_key.take().unwrap();
                     let recs = std::mem::take(&mut cur_recs);
-                    let (key_str, bytes, feat_cnt) = assemble_til2(k, recs)?;
-                    output.tile(&key_str, &bytes)?;
-                    emitted_tiles += 1;
-                    emitted_features += feat_cnt;
+                    emitter.push_tile(k, recs)?;
                 }
                 cur_key = Some(item.key);
                 cur_recs.push(item.record);
@@ -2017,11 +2785,11 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
                 }
             }
             if let Some(k) = cur_key.take() {
-                let (key_str, bytes, feat_cnt) = assemble_til2(k, cur_recs)?;
-                output.tile(&key_str, &bytes)?;
-                emitted_tiles += 1;
-                emitted_features += feat_cnt;
+                emitter.push_tile(k, cur_recs)?;
             }
+            let (blocks, feats) = emitter.finish()?;
+            emitted_tiles += blocks;
+            emitted_features += feats;
             report_progress(
                 "display-packing",
                 "Packing display tiles",
@@ -2046,6 +2814,13 @@ pub fn run(source_path: &str, config_path: &str) -> Result<(), Error> {
         "cursor": last_cursor,
         "tiles": emitted_tiles,
         "features": emitted_features,
+        "tileFormat": if format.til3 { "til3" } else { "til2" },
+        "codec": if format.compress_zstd { "zstd" } else { "none" },
+        "tilePack": if format.pack_size > 0 {
+            serde_json::json!({ "minZoom": format.pack_min_zoom, "packSize": format.pack_size })
+        } else {
+            Value::Null
+        },
     });
     output.finish(&serde_json::to_vec(&meta)?)?;
     Ok(())
@@ -2103,6 +2878,36 @@ mod tests {
         enc.finish().unwrap()
     }
 
+    fn zstd_json(v: &Value) -> Vec<u8> {
+        let raw = serde_json::to_vec(v).unwrap();
+        til3::compress_zstd(&raw, til3::SOURCE_STORE_ZSTD_LEVEL).unwrap()
+    }
+
+    fn base_config(min_zoom: u8, max_zoom: u8, til3: bool) -> TilerConfig {
+        TilerConfig {
+            polygon: vec![[9.4, 47.0], [9.7, 47.0], [9.7, 47.3], [9.4, 47.3]],
+            min_zoom,
+            max_zoom,
+            layers: vec![
+                "land".into(),
+                "water".into(),
+                "buildings".into(),
+                "roads".into(),
+                "railways".into(),
+                "peaks".into(),
+            ],
+            workers: 2,
+            start_cursor: 0,
+            mode: "stream".into(),
+            scratch_dir: None,
+            count_building_heights: true,
+            tile_format: Some(if til3 { "til3" } else { "til2" }.into()),
+            tile_pack_min_zoom: if til3 { Some(14) } else { None },
+            tile_pack_size: if til3 { Some(4) } else { Some(0) },
+            compress: Some(if til3 { "zstd" } else { "none" }.into()),
+        }
+    }
+
     #[test]
     fn building_height_matches_js_contract() {
         let parse = |v: Value| building_height(v.as_object());
@@ -2133,24 +2938,8 @@ mod tests {
 
     #[test]
     fn slices_clips_simplifies_and_encodes_valid_til2() {
-        let config = TilerConfig {
-            polygon: vec![[9.4, 47.0], [9.7, 47.0], [9.7, 47.3], [9.4, 47.3]],
-            min_zoom: 12,
-            max_zoom: 14,
-            layers: vec![
-                "land".into(),
-                "water".into(),
-                "buildings".into(),
-                "roads".into(),
-                "railways".into(),
-                "peaks".into(),
-            ],
-            workers: 2,
-            start_cursor: 0,
-            mode: "stream".into(),
-            scratch_dir: None,
-            count_building_heights: true,
-        };
+        let config = base_config(12, 14, false);
+        let format = OutputFormat::from_config(&config).unwrap();
         let mask = SelectionMask::new(config.polygon.clone());
         let layer_mask = 0b111111u8;
 
@@ -2170,7 +2959,8 @@ mod tests {
                 ]
             }
         }));
-        let (recs, bh) = process_feature_blob("way/1", &building, &config, layer_mask, &mask).unwrap();
+        let (recs, bh) =
+            process_feature_blob("way/1", &building, &config, format, layer_mask, &mask).unwrap();
         assert_eq!(bh.unwrap().height, 18.0);
         // Building minZoom is 13 -> appears at z13 and z14, never z12
         assert!(recs.iter().all(|(k, _)| k.z >= 13 && k.layer == 2));
@@ -2197,7 +2987,8 @@ mod tests {
             "properties": {"id": "node/1", "class": 7, "name": "Test Peak", "elevation": 1800.0},
             "geometry": {"type": "Point", "coordinates": [9.55, 47.15]}
         }));
-        let (peak_recs, _) = process_feature_blob("node/1", &peak, &config, layer_mask, &mask).unwrap();
+        let (peak_recs, _) =
+            process_feature_blob("node/1", &peak, &config, format, layer_mask, &mask).unwrap();
         assert_eq!(peak_recs.len(), 3); // z12, z13, z14
         assert!(peak_recs.iter().all(|(k, _)| k.layer == 5));
     }
@@ -2230,46 +3021,483 @@ mod tests {
             mode: "stream".into(),
             scratch_dir: None,
             count_building_heights: false,
+            tile_format: Some("til2".into()),
+            tile_pack_min_zoom: None,
+            tile_pack_size: Some(0),
+            compress: Some("none".into()),
         };
         let cfg6 = make_cfg(6);
         let cfg7 = make_cfg(7);
+        let f6 = OutputFormat::from_config(&cfg6).unwrap();
+        let f7 = OutputFormat::from_config(&cfg7).unwrap();
         let m6 = SelectionMask::new(cfg6.polygon.clone());
         let m7 = SelectionMask::new(cfg7.polygon.clone());
-        let (r6, _) = process_feature_blob("way/1", &feat, &cfg6, 0b10, &m6).unwrap();
-        let (r7, _) = process_feature_blob("way/1", &feat, &cfg7, 0b10, &m7).unwrap();
-        let z6_from_6: Vec<_> = r6.iter().filter(|(k, _)| k.z == 6).map(|(k, r)| (*k, r.bytes.clone())).collect();
-        let z6_from_7: Vec<_> = r7.iter().filter(|(k, _)| k.z == 6).map(|(k, r)| (*k, r.bytes.clone())).collect();
+        let (r6, _) = process_feature_blob("way/1", &feat, &cfg6, f6, 0b10, &m6).unwrap();
+        let (r7, _) = process_feature_blob("way/1", &feat, &cfg7, f7, 0b10, &m7).unwrap();
+        let z6_from_6: Vec<_> = r6
+            .iter()
+            .filter(|(k, _)| k.z == 6)
+            .map(|(k, r)| (*k, r.clone()))
+            .collect();
+        let z6_from_7: Vec<_> = r7
+            .iter()
+            .filter(|(k, _)| k.z == 6)
+            .map(|(k, r)| (*k, r.clone()))
+            .collect();
         assert!(!z6_from_6.is_empty());
         assert_eq!(z6_from_6, z6_from_7);
-        let pts: u32 = r6.iter().map(|(_, r)| r.points).sum();
+        let pts: u32 = r6
+            .iter()
+            .map(|(_, r)| match r {
+                EncodedRecord::Til2 { points, .. } => *points,
+                EncodedRecord::Til3(t) => t.points,
+            })
+            .sum();
         assert!(pts < 100, "expected simplified polygon <100 pts, got {pts}");
     }
 
     #[test]
-    fn external_spill_runs_roundtrip_sorted_by_tile_key() {
+    fn external_spill_runs_roundtrip_til2_and_til3_in_pack_contiguous_order() {
         let dir = tempfile::tempdir().unwrap();
-        let k1 = TileKey { layer: 0, z: 12, x: 100, y: 200 };
-        let k2 = TileKey { layer: 2, z: 13, x: 200, y: 400 };
+        let til3_fmt = OutputFormat {
+            til3: true,
+            pack_min_zoom: 14,
+            pack_size: 4,
+            compress_zstd: true,
+        };
+        // Two z14 tiles in the same 4x4 pack (px=25, py=50) + one z12 tile
+        let k_z12 = TileKey {
+            layer: 0,
+            z: 12,
+            x: 100,
+            y: 200,
+        };
+        let k_pack_b = TileKey {
+            layer: 2,
+            z: 14,
+            x: 102, // px=25, dx=2
+            y: 201, // py=50, dy=1
+        };
+        let k_pack_a = TileKey {
+            layer: 2,
+            z: 14,
+            x: 103, // px=25, dx=3
+            y: 200, // py=50, dy=0 -> MUST come before (dx=2, dy=1) in row-major order!
+        };
+
+        let rec_a = EncodedRecord::Til3(Til3Record {
+            osm_id: 501,
+            osm_kind: til3::OSM_KIND_WAY,
+            layer_class: CLASS_BUILDINGS,
+            subclass: til3::BUILDING_RESIDENTIAL,
+            geometry: til3::GEOM_POLYGON,
+            attr_flags: til3::ATTR_IS_LIT,
+            z_layer: 0,
+            grade_rank: 0,
+            part_count: 1,
+            building: Some(Til3BuildingHeight {
+                height_dm: 185,
+                min_h_dm: 30,
+                h_source: 5,
+            }),
+            ele_m: None,
+            name: Some("Haus A".into()),
+            ref_str: None,
+            points: 4,
+            parts_bytes: vec![4, 0, 0, 0, 10, 0, 20, 0, 2, 0, 0, 2, 1, 1],
+        });
+        let rec_b = EncodedRecord::Til3(Til3Record {
+            osm_id: 502,
+            osm_kind: til3::OSM_KIND_NODE,
+            layer_class: CLASS_PEAKS,
+            subclass: til3::PEAK_PEAK,
+            geometry: til3::GEOM_POINT,
+            attr_flags: 0,
+            z_layer: 0,
+            grade_rank: 4,
+            part_count: 1,
+            building: None,
+            ele_m: Some(2076),
+            name: Some("Schneeberg".into()),
+            ref_str: Some("E4".into()),
+            points: 1,
+            parts_bytes: vec![1, 0, 0, 0, 0, 128, 0, 64],
+        });
+        let rec_z12 = EncodedRecord::Til2 {
+            class: 0,
+            points: 4,
+            bytes: vec![0, 3, 1, 0],
+        };
+
         let mut map = HashMap::new();
-        map.insert(
-            k2,
-            vec![EncodedRecord { class: 2, points: 5, bytes: vec![2, 3, 1, 0, 9] }],
-        );
-        map.insert(
-            k1,
-            vec![EncodedRecord { class: 0, points: 4, bytes: vec![0, 3, 1, 0] }],
-        );
-        let (run, count) = write_spill_run(dir.path(), 0, &mut map).unwrap();
-        assert_eq!(count, 2);
+        map.insert(k_pack_b, vec![rec_b.clone()]);
+        map.insert(k_pack_a, vec![rec_a.clone()]);
+        map.insert(k_z12, vec![rec_z12.clone()]);
+
+        let (run, count) = write_spill_run(dir.path(), 0, &mut map, til3_fmt).unwrap();
+        assert_eq!(count, 3);
         assert!(map.is_empty());
+
         let mut reader = BufReader::new(File::open(&run).unwrap());
         let first = read_spill_item(&mut reader).unwrap().unwrap();
         let second = read_spill_item(&mut reader).unwrap().unwrap();
+        let third = read_spill_item(&mut reader).unwrap().unwrap();
         assert!(read_spill_item(&mut reader).unwrap().is_none());
-        assert_eq!(first.0, k1);
-        assert_eq!(first.1.bytes, vec![0, 3, 1, 0]);
-        assert_eq!(second.0, k2);
-        assert_eq!(second.1.bytes, vec![2, 3, 1, 0, 9]);
+        assert_eq!(first, (k_z12, rec_z12));
+        assert_eq!(second, (k_pack_a, rec_a));
+        assert_eq!(third, (k_pack_b, rec_b));
+    }
+
+    #[test]
+    fn end_to_end_til3_tpk1_zstd_pipeline_is_deterministic_across_workers_and_codecs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("source.sqlite");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE features(id TEXT PRIMARY KEY, class INTEGER, data BLOB, cell INTEGER);
+             CREATE INDEX feature_cells ON features(cell);",
+        )
+        .unwrap();
+
+        // Mix zstd-compressed and legacy gzip-compressed source blobs!
+        let rows: Vec<(&str, i64, Vec<u8>, i64)> = vec![
+            (
+                "relation/10",
+                0,
+                zstd_json(&serde_json::json!({
+                    "type": "Feature",
+                    "properties": {"id": "relation/10", "class": 0, "tags": {"landuse": "forest", "name": "Wienerwald"}},
+                    "geometry": {"type": "Polygon", "coordinates": [[[9.50, 47.10], [9.56, 47.10], [9.56, 47.16], [9.50, 47.16], [9.50, 47.10]]]}
+                })),
+                100,
+            ),
+            (
+                "way/20",
+                2,
+                gzip_json(&serde_json::json!({
+                    "type": "Feature",
+                    "properties": {"id": "way/20", "class": 2, "tags": {"building": "apartments", "height": "24.5 m", "min_height": "3 m"}},
+                    "geometry": {"type": "Polygon", "coordinates": [[[9.521, 47.121], [9.522, 47.121], [9.522, 47.122], [9.521, 47.122], [9.521, 47.121]]]}
+                })),
+                101,
+            ),
+            (
+                "way/30",
+                4,
+                zstd_json(&serde_json::json!({
+                    "type": "Feature",
+                    "properties": {"id": "way/30", "class": 4, "tags": {"highway": "motorway", "bridge": "yes", "layer": "1", "ref": "A1", "name": "Westautobahn", "surface": "asphalt", "lanes": "4"}},
+                    "geometry": {"type": "LineString", "coordinates": [[9.49, 47.12], [9.57, 47.12]]}
+                })),
+                102,
+            ),
+            (
+                "way/40",
+                5,
+                zstd_json(&serde_json::json!({
+                    "type": "Feature",
+                    "properties": {"id": "way/40", "class": 5, "tags": {"highway": "path", "sac_scale": "alpine_hiking", "surface": "rock"}},
+                    "geometry": {"type": "LineString", "coordinates": [[9.51, 47.13], [9.55, 47.14]]}
+                })),
+                103,
+            ),
+            (
+                "way/50",
+                6,
+                gzip_json(&serde_json::json!({
+                    "type": "Feature",
+                    "properties": {"id": "way/50", "class": 6, "tags": {"aerialway": "cable_car", "name": "Gipfelbahn"}},
+                    "geometry": {"type": "LineString", "coordinates": [[9.51, 47.11], [9.54, 47.14]]}
+                })),
+                104,
+            ),
+            (
+                "node/60",
+                7,
+                zstd_json(&serde_json::json!({
+                    "type": "Feature",
+                    "properties": {"id": "node/60", "class": 7, "name": "Schneeberg", "elevation": 2076.0, "tags": {"natural": "peak", "ele": "2076 m", "name": "Schneeberg"}},
+                    "geometry": {"type": "Point", "coordinates": [9.53, 47.13]}
+                })),
+                105,
+            ),
+        ];
+        for (id, cls, data, cell) in rows {
+            db.execute(
+                "INSERT INTO features VALUES(?,?,?,?)",
+                params![id, cls, data, cell],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let run_stream = |workers: usize| -> Vec<u8> {
+            let mut cfg = base_config(12, 14, true);
+            cfg.workers = workers;
+            let mut wire = Vec::new();
+            let acks = std::io::Cursor::new(vec![1u8; 64]);
+            run_with_io(db_path.to_str().unwrap(), &cfg, &mut wire, Some(acks)).unwrap();
+            wire
+        };
+
+        let wire_1 = run_stream(1);
+        let wire_4 = run_stream(4);
+        // Byte-for-byte deterministic across worker counts!
+        assert_eq!(wire_1, wire_4);
+
+        // Parse wire frames and verify protocol, ZST1, TIL3 (z12-13), TPK1 (z14), ACK, metadata
+        let mut pos = 0usize;
+        let mut saw_protocol = false;
+        let mut saw_z13_til3 = false;
+        let mut saw_z14_tpk1 = false;
+        let mut saw_motorway_bridge = false;
+        let mut saw_alpine_path = false;
+        let mut saw_peak = false;
+        let mut saw_building = false;
+        let mut saw_cable_car = false;
+        let mut saw_metadata = false;
+
+        while pos < wire_1.len() {
+            let kl = u32::from_le_bytes(wire_1[pos..pos + 4].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(wire_1[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            pos += 8;
+            let key = std::str::from_utf8(&wire_1[pos..pos + kl]).unwrap();
+            pos += kl;
+            let body = &wire_1[pos..pos + len];
+            pos += len;
+
+            match key {
+                "protocol" => saw_protocol = true,
+                "ack" => assert!(body.is_empty()),
+                "metadata" => {
+                    let meta: Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(meta["tileFormat"], "til3");
+                    assert_eq!(meta["codec"], "zstd");
+                    assert_eq!(meta["tilePack"]["minZoom"], 14);
+                    assert_eq!(meta["tilePack"]["packSize"], 4);
+                    assert_eq!(meta["buildingHeights"]["tagged"], 1);
+                    saw_metadata = true;
+                }
+                k if k.starts_with("tile/") => {
+                    assert_eq!(&body[0..4], ZST1_ENVELOPE_MAGIC);
+                    let feat_cnt = u32::from_le_bytes(body[4..8].try_into().unwrap()) as u64;
+                    let raw_len = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+                    let zstd_payload = &body[12..];
+                    assert!(til3::is_zstd(zstd_payload));
+                    let raw = til3::decompress_zstd_bounded(zstd_payload, 16 * 1024 * 1024).unwrap();
+                    assert_eq!(raw.len(), raw_len);
+
+                    let check_til3 = |til3_bytes: &[u8],
+                                      saw_motorway_bridge: &mut bool,
+                                      saw_alpine_path: &mut bool,
+                                      saw_peak: &mut bool,
+                                      saw_building: &mut bool,
+                                      saw_cable_car: &mut bool| {
+                        let dec = til3::decode_til3(til3_bytes).unwrap();
+                        for f in dec.features {
+                            if f.layer_class == til3::CLASS_ROADS
+                                && f.subclass == til3::ROAD_MOTORWAY
+                            {
+                                assert_eq!(f.z_layer, 1);
+                                assert_eq!(f.grade_rank, 4);
+                                assert!((f.attr_flags & til3::ATTR_IS_BRIDGE) != 0);
+                                assert!((f.attr_flags & til3::ATTR_IS_PAVED) != 0);
+                                assert_eq!(f.name.as_deref(), Some("Westautobahn"));
+                                assert_eq!(f.ref_str.as_deref(), Some("A1"));
+                                *saw_motorway_bridge = true;
+                            }
+                            if f.layer_class == til3::CLASS_PATHS
+                                && f.subclass == til3::PATH_ALPINE
+                            {
+                                assert_eq!(f.grade_rank, 4);
+                                assert!((f.attr_flags & til3::ATTR_IS_UNPAVED) != 0);
+                                *saw_alpine_path = true;
+                            }
+                            if f.layer_class == til3::CLASS_PEAKS {
+                                assert_eq!(f.ele_m, Some(2076));
+                                assert_eq!(f.name.as_deref(), Some("Schneeberg"));
+                                *saw_peak = true;
+                            }
+                            if f.layer_class == til3::CLASS_BUILDINGS {
+                                let bh = f.building.unwrap();
+                                assert_eq!(bh.height_dm, 245);
+                                assert_eq!(bh.min_h_dm, 30);
+                                assert_eq!(bh.h_source, 5);
+                                *saw_building = true;
+                            }
+                            if f.layer_class == til3::CLASS_RAIL
+                                && f.subclass == til3::RAIL_CABLE
+                            {
+                                assert_eq!(f.name.as_deref(), Some("Gipfelbahn"));
+                                *saw_cable_car = true;
+                            }
+                        }
+                    };
+
+                    if k.contains("/p/") {
+                        assert!(k.contains("/14/p/"));
+                        assert_eq!(&raw[0..4], b"TPK1");
+                        assert_eq!(til3::tpk1_total_features(&raw).unwrap(), feat_cnt);
+                        let pack = til3::decode_tpk1(&raw).unwrap();
+                        assert_eq!(pack.pack_size, 4);
+                        for tile in &pack.tiles {
+                            check_til3(
+                                &tile.payload,
+                                &mut saw_motorway_bridge,
+                                &mut saw_alpine_path,
+                                &mut saw_peak,
+                                &mut saw_building,
+                                &mut saw_cable_car,
+                            );
+                        }
+                        saw_z14_tpk1 = true;
+                    } else {
+                        assert_eq!(&raw[0..4], b"TIL3");
+                        assert_eq!(til3::til3_feature_count(&raw).unwrap() as u64, feat_cnt);
+                        check_til3(
+                            &raw,
+                            &mut saw_motorway_bridge,
+                            &mut saw_alpine_path,
+                            &mut saw_peak,
+                            &mut saw_building,
+                            &mut saw_cable_car,
+                        );
+                        if k.contains("/13/") {
+                            saw_z13_til3 = true;
+                        }
+                    }
+                }
+                other => panic!("Unexpected frame key: {other}"),
+            }
+        }
+        assert!(saw_protocol);
+        assert!(saw_metadata);
+        assert!(saw_z13_til3);
+        assert!(saw_z14_tpk1);
+        assert!(saw_motorway_bridge);
+        assert!(saw_alpine_path);
+        assert!(saw_peak);
+        assert!(saw_building);
+        assert!(saw_cable_car);
+    }
+
+    #[test]
+    fn spill_merge_with_tile_pack_emitter_matches_in_memory_tpk1_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let format = OutputFormat {
+            til3: true,
+            pack_min_zoom: 14,
+            pack_size: 4,
+            compress_zstd: true,
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+
+        let make_rec = |osm_id: i64, name: &str, x: u16, y: u16| -> EncodedRecord {
+            let mut parts_bytes = Vec::new();
+            parts_bytes.extend_from_slice(&1u32.to_le_bytes());
+            parts_bytes.extend_from_slice(&x.to_le_bytes());
+            parts_bytes.extend_from_slice(&y.to_le_bytes());
+            EncodedRecord::Til3(Til3Record {
+                osm_id,
+                osm_kind: til3::OSM_KIND_NODE,
+                layer_class: CLASS_PEAKS,
+                subclass: til3::PEAK_PEAK,
+                geometry: til3::GEOM_POINT,
+                attr_flags: 0,
+                z_layer: 0,
+                grade_rank: 3,
+                part_count: 1,
+                building: None,
+                ele_m: Some(1800 + osm_id as i16),
+                name: Some(name.to_owned()),
+                ref_str: None,
+                points: 1,
+                parts_bytes,
+            })
+        };
+
+        // Two runs that each contribute tiles to the same 4x4 pack (px=10, py=20) AND same tile (41, 80)
+        let k_a = TileKey { layer: 5, z: 14, x: 41, y: 80 }; // dx=1, dy=0
+        let k_b = TileKey { layer: 5, z: 14, x: 42, y: 81 }; // dx=2, dy=1
+        let k_c = TileKey { layer: 5, z: 13, x: 20, y: 40 }; // z13 standalone TIL3
+
+        let mut run0 = HashMap::new();
+        run0.insert(k_b, vec![make_rec(20, "Peak B", 300, 400)]);
+        run0.insert(k_a, vec![make_rec(10, "Peak A2", 100, 200)]);
+        let mut run1 = HashMap::new();
+        run1.insert(k_a, vec![make_rec(5, "Peak A1", 150, 250)]);
+        run1.insert(k_c, vec![make_rec(1, "Peak Z13", 500, 600)]);
+
+        // Combine in-memory baseline
+        let mut combined: HashMap<TileKey, Vec<EncodedRecord>> = HashMap::new();
+        for (k, v) in run0.iter().chain(run1.iter()) {
+            combined.entry(*k).or_default().extend(v.iter().cloned());
+        }
+        let mut mem_wire = Vec::new();
+        {
+            let mut out = DisplayOutput::new(&mut mem_wire, None::<std::io::Empty>).unwrap();
+            let mut em = TilePackEmitter::new(&mut out, &pool, format);
+            let mut entries: Vec<_> = combined.drain().collect();
+            entries.sort_by_key(|(k, _)| k.sort_key(format.pack_min_zoom, format.pack_size));
+            for (k, recs) in entries {
+                em.push_tile(k, recs).unwrap();
+            }
+            let (blocks, feats) = em.finish().unwrap();
+            assert_eq!(blocks, 2); // 1 z13 TIL3 + 1 z14 TPK1 pack containing k_a and k_b
+            assert_eq!(feats, 4);
+            out.finish(b"{}").unwrap();
+        }
+
+        // Spill two runs and merge via BinaryHeap + TilePackEmitter
+        let (p0, _) = write_spill_run(dir.path(), 0, &mut run0, format).unwrap();
+        let (p1, _) = write_spill_run(dir.path(), 1, &mut run1, format).unwrap();
+        let mut readers = vec![
+            BufReader::new(File::open(&p0).unwrap()),
+            BufReader::new(File::open(&p1).unwrap()),
+        ];
+        let mut heap: BinaryHeap<Reverse<HeapItem>> = BinaryHeap::new();
+        for (idx, r) in readers.iter_mut().enumerate() {
+            if let Some((key, record)) = read_spill_item(r).unwrap() {
+                heap.push(Reverse(HeapItem {
+                    sort_key: key.sort_key(format.pack_min_zoom, format.pack_size),
+                    key,
+                    run_idx: idx,
+                    record,
+                }));
+            }
+        }
+        let mut spill_wire = Vec::new();
+        {
+            let mut out = DisplayOutput::new(&mut spill_wire, None::<std::io::Empty>).unwrap();
+            let mut em = TilePackEmitter::new(&mut out, &pool, format);
+            let mut cur_key: Option<TileKey> = None;
+            let mut cur_recs = Vec::new();
+            while let Some(Reverse(item)) = heap.pop() {
+                if let Some((next_key, next_rec)) = read_spill_item(&mut readers[item.run_idx]).unwrap() {
+                    heap.push(Reverse(HeapItem {
+                        sort_key: next_key.sort_key(format.pack_min_zoom, format.pack_size),
+                        key: next_key,
+                        run_idx: item.run_idx,
+                        record: next_rec,
+                    }));
+                }
+                if cur_key.is_some_and(|k| k != item.key) {
+                    em.push_tile(cur_key.take().unwrap(), std::mem::take(&mut cur_recs)).unwrap();
+                }
+                cur_key = Some(item.key);
+                cur_recs.push(item.record);
+            }
+            if let Some(k) = cur_key.take() {
+                em.push_tile(k, cur_recs).unwrap();
+            }
+            let (blocks, feats) = em.finish().unwrap();
+            assert_eq!(blocks, 2);
+            assert_eq!(feats, 4);
+            out.finish(b"{}").unwrap();
+        }
+
+        // Exact byte-for-byte parity between in-memory and multi-run spill-merge!
+        assert_eq!(spill_wire, mem_wire);
     }
 
     #[test]

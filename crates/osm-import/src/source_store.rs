@@ -5,35 +5,30 @@ use crate::{
     node_store::{fence_path, NodeStore, NodeWriter},
     objects,
     source_checkpoint::{discard_legacy, Progress, State},
+    til3,
     world::WorldProfile,
 };
-use flate2::{read::GzDecoder, write::GzEncoder, Compression, Crc};
+use flate2::Crc;
 use osmpbfreader::{blocks, NodeId, OsmId, OsmObj, Relation, RelationId, WayId};
 use rayon::prelude::*;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
-use std::{
-    collections::HashMap,
-    io::{Read, Write},
-    path::Path,
-};
+use std::{collections::HashMap, io::Read, path::Path};
 
 type Error = Box<dyn std::error::Error>;
 
-fn verify_gzip_blob(gzipped: &[u8], expected_crc: u32, expected_len: usize) -> bool {
-    if gzipped.len() < 18 {
+const MAX_UNPACK_BYTES: usize = 128 * 1024 * 1024;
+
+fn verify_zstd_blob(compressed: &[u8], expected_crc: u32, expected_len: usize) -> bool {
+    if !til3::is_zstd(compressed) {
         return false;
     }
-    let trailer_crc =
-        u32::from_le_bytes(gzipped[gzipped.len() - 8..gzipped.len() - 4].try_into().unwrap());
-    let trailer_len = u32::from_le_bytes(gzipped[gzipped.len() - 4..].try_into().unwrap());
-    if trailer_crc != expected_crc || trailer_len != expected_len as u32 {
+    // Verify the compressed zstd stream round-trips cleanly to the exact CRC & length,
+    // catching transient non-ECC RAM bit-flips before SQLite commit.
+    let Ok(mut decoder) = zstd::stream::read::Decoder::new(compressed) else {
         return false;
-    }
-    // Verify the compressed deflate stream also round-trips cleanly to the exact CRC & length,
-    // catching transient non-ECC RAM bit-flips in either deflate or crc32 passes before commit.
-    let mut decoder = GzDecoder::new(gzipped);
+    };
     let mut check_crc = Crc::new();
     let mut total = 0usize;
     let mut buf = [0u8; 8192];
@@ -59,15 +54,13 @@ fn pack(value: &impl Serialize) -> Result<Vec<u8>, Error> {
     crc.update(&raw);
     let expected_crc = crc.sum();
     for attempt in 0..3 {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(&raw)?;
-        let out = encoder.finish()?;
-        if verify_gzip_blob(&out, expected_crc, raw.len()) {
+        let out = til3::compress_zstd(&raw, til3::SOURCE_STORE_ZSTD_LEVEL)?;
+        if verify_zstd_blob(&out, expected_crc, raw.len()) {
             return Ok(out);
         }
         if attempt == 2 {
             return Err(format!(
-                "Gzip integrity verification failed after 3 attempts (expected crc {expected_crc:#010x}, len {}); possible hardware memory error",
+                "Zstd integrity verification failed after 3 attempts (expected crc {expected_crc:#010x}, len {}); possible hardware memory error",
                 raw.len()
             )
             .into());
@@ -77,7 +70,8 @@ fn pack(value: &impl Serialize) -> Result<Vec<u8>, Error> {
 }
 
 fn unpack<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
-    Ok(serde_json::from_reader(GzDecoder::new(bytes))?)
+    let raw = til3::decompress_auto_bounded(bytes, MAX_UNPACK_BYTES)?;
+    Ok(serde_json::from_slice(&raw)?)
 }
 
 struct PackedFeature {
@@ -302,7 +296,7 @@ struct Stage0Block {
     nodes: Vec<(NodeId, [i32; 2])>,
     source_objects: Vec<PackedObject>,
     locations: Vec<(i64, f64, f64, Option<String>, Option<String>, String, bool)>,
-    peaks: Vec<(i64, String, PackedFeature)>,
+    peaks: Vec<(i64, Option<String>, PackedFeature)>,
     member_ways: Vec<i64>,
     relations: Vec<(i64, Option<u8>, Vec<u8>)>,
 }
@@ -406,33 +400,51 @@ pub fn import(source: &str, output: &str) -> Result<(), Error> {
                                             ));
                                         }
                                     }
-                                    if profile.is_none()
-                                        && node.tags.get("natural").map(|v| v.as_str())
-                                            == Some("peak")
-                                    {
+                                    if profile.is_none() && til3::is_display_peak_node(&node.tags) {
                                         let elevation = node
                                             .tags
                                             .get("ele")
                                             .and_then(|v| display::parse_elevation(v));
-                                        let peak = json!({
-                                            "id": format!("node/{}", node.id.0),
-                                            "name": node.tags.get("name").map(|v| v.as_str()).unwrap_or("Unnamed peak"),
-                                            "coordinates": p,
-                                            "elevation": elevation
+                                        let is_peak = node.tags.get("natural").map(|v| v.as_str())
+                                            == Some("peak");
+                                        let peak_json = is_peak.then(|| {
+                                            json!({
+                                                "id": format!("node/{}", node.id.0),
+                                                "name": node.tags.get("name").map(|v| v.as_str()).unwrap_or("Unnamed peak"),
+                                                "coordinates": p,
+                                                "elevation": elevation
+                                            })
+                                            .to_string()
                                         });
+                                        let node_id = format!("node/{}", node.id.0);
+                                        let tags: serde_json::Map<String, Value> = node
+                                            .tags
+                                            .iter()
+                                            .map(|(k, v)| (k.to_string(), json!(v.as_str())))
+                                            .collect();
+                                        let til3_meta = til3::classify_osm_tags(
+                                            7,
+                                            false,
+                                            &node_id,
+                                            node.tags.get("name").map(|v| v.as_str()),
+                                            elevation,
+                                            &node.tags,
+                                        );
                                         let feat = json!({
                                             "type": "Feature",
                                             "geometry": {"type": "Point", "coordinates": p},
                                             "properties": {
-                                                "id": format!("node/{}", node.id.0),
+                                                "id": node_id,
                                                 "class": 7,
                                                 "name": node.tags.get("name").map(|v| v.as_str()),
-                                                "elevation": elevation
+                                                "elevation": elevation,
+                                                "tags": tags,
+                                                "til3": til3_meta
                                             }
                                         });
                                         out.peaks.push((
                                             node.id.0,
-                                            peak.to_string(),
+                                            peak_json,
                                             pack_feature(&feat)?,
                                         ));
                                     }
@@ -505,7 +517,9 @@ pub fn import(source: &str, output: &str) -> Result<(), Error> {
                 if !blk.peaks.is_empty() {
                     let mut peak_stmt = db.prepare_cached("INSERT INTO peaks VALUES(?,?)")?;
                     for (id, peak_json, feat) in &blk.peaks {
-                        peak_stmt.execute(params![id, peak_json])?;
+                        if let Some(pj) = peak_json {
+                            peak_stmt.execute(params![id, pj])?;
+                        }
                         insert_packed_feature(&db, feat)?;
                     }
                 }
@@ -804,17 +818,27 @@ pub fn import(source: &str, output: &str) -> Result<(), Error> {
                                 .iter()
                                 .map(|(k, v)| (k.to_string(), json!(v.as_str())))
                                 .collect();
+                            let rel_id = format!("relation/{id}");
+                            let til3_meta = til3::classify_osm_tags(
+                                class,
+                                true,
+                                &rel_id,
+                                relation.tags.get("name").map(|v| v.as_str()),
+                                None,
+                                &relation.tags,
+                            );
                             store_feature(
                                 &db,
                                 &json!({
                                     "type": "Feature",
                                     "geometry": {"type": "MultiPolygon", "coordinates": coordinates},
                                     "properties": {
-                                        "id": format!("relation/{id}"),
+                                        "id": rel_id,
                                         "class": class,
                                         "boundaryRefs": boundary_refs,
                                         "name": relation.tags.get("name").map(|v| v.as_str()).unwrap_or(""),
-                                        "tags": tags
+                                        "tags": tags,
+                                        "til3": til3_meta
                                     }
                                 }),
                                 profile.as_ref(),
@@ -993,7 +1017,8 @@ pub fn import(source: &str, output: &str) -> Result<(), Error> {
             return Err(format!("Source database integrity check failed: {check}").into());
         }
         let stats = json!({
-            "schema": "source-store-v1",
+            "schema": "atlas-source-sqlite-v5",
+            "blobCodec": "zstd",
             "coordinates": state.coordinates,
             "skippedWays": state.skipped_ways,
             "assembledRelations": state.assembled,
@@ -1070,7 +1095,9 @@ mod tests {
     }
 
     #[test]
-    fn pack_verifies_gzip_crc_and_detects_bit_flip() {
+    fn pack_verifies_zstd_crc_detects_bit_flip_and_reads_legacy_gzip() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
         let payload = json!({
             "id": "way/472281608",
             "coords": [[15.0690731, 48.5247527], [15.069266, 48.5248]],
@@ -1080,12 +1107,21 @@ mod tests {
         let mut crc = Crc::new();
         crc.update(&raw);
         let packed = pack(&payload).unwrap();
-        assert!(verify_gzip_blob(&packed, crc.sum(), raw.len()));
+        assert!(til3::is_zstd(&packed));
+        assert!(verify_zstd_blob(&packed, crc.sum(), raw.len()));
         let decoded: Value = unpack(&packed).unwrap();
         assert_eq!(decoded, payload);
         let mut corrupted = packed.clone();
-        let crc_idx = corrupted.len() - 8;
-        corrupted[crc_idx] ^= 0x01;
-        assert!(!verify_gzip_blob(&corrupted, crc.sum(), raw.len()));
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0x01;
+        assert!(!verify_zstd_blob(&corrupted, crc.sum(), raw.len()));
+
+        // Legacy gzip blobs remain transparently readable via unpack()
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(&raw).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        assert!(til3::is_gzip(&gz_bytes));
+        let decoded_gz: Value = unpack(&gz_bytes).unwrap();
+        assert_eq!(decoded_gz, payload);
     }
 }

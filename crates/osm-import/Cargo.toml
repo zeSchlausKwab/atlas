@@ -12,6 +12,7 @@ memmap2 = "0.9"
 tempfile = "3"
 rusqlite = { version = "0.37", features = ["bundled", "trace"] }
 flate2 = "1"
+zstd = "0.14"
 serde = { version = "1", features = ["derive"] }
 geo = { version = "=0.33.1", default-features = false }
 rayon = "1"

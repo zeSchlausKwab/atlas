@@ -10,11 +10,19 @@ import type { PackageSelection } from "../../provisioning/src/selection";
 import { BlockSpool } from "./block-spool";
 import { nativeDiagnostics } from "./native-diagnostics";
 import type { BlockWriter } from "./stream-writer";
+import type { InputBlock } from "../../format/src/writer";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const MAX_TILE_FRAME_BYTES = 64 * 1024 * 1024;
 const MAX_ACK_WINDOW_BYTES = 16 * 1024 * 1024;
 const MAX_ACK_CREDITS = 16;
+
+export type DisplayTileFormat = "til2" | "til3";
+export type DisplayTileCompress = "zstd" | "none";
+export interface DisplayTilePackConfig {
+  minZoom: number;
+  packSize: 4 | 8;
+}
 
 export interface BuildingHeightStats {
   tagged: number;
@@ -29,15 +37,142 @@ export interface NativeTileMetadata {
   cursor: number;
   tiles: number;
   features: number;
+  tileFormat?: DisplayTileFormat;
+  codec?: DisplayTileCompress;
+  tilePack?: DisplayTilePackConfig | null;
+}
+
+function popcountBigInt(v: bigint): number {
+  let n = v;
+  let c = 0;
+  while (n !== 0n) {
+    n &= n - 1n;
+    c += 1;
+  }
+  return c;
+}
+
+function parseTileFramePayload(
+  key: string,
+  body: Uint8Array,
+): {
+  bytes: Uint8Array;
+  features: number;
+  codec?: "zstd";
+  rawLength?: number;
+} {
+  if (body.length < 8) {
+    throw new Error(`Invalid native display tile frame: ${key}`);
+  }
+  const m0 = body[0]!,
+    m1 = body[1]!,
+    m2 = body[2]!,
+    m3 = body[3]!;
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+
+  // "ZST1" pre-compressed envelope: [ZST1:4][features:u32][rawLength:u32][zstdBytes...]
+  if (m0 === 0x5a && m1 === 0x53 && m2 === 0x54 && m3 === 0x31) {
+    if (body.length < 16) {
+      throw new Error(`Truncated ZST1 display tile frame: ${key}`);
+    }
+    const features = view.getUint32(4, true);
+    const rawLength = view.getUint32(8, true);
+    const payload = body.subarray(12);
+    if (
+      payload[0] !== 0x28 ||
+      payload[1] !== 0xb5 ||
+      payload[2] !== 0x2f ||
+      payload[3] !== 0xfd
+    ) {
+      throw new Error(`Invalid zstd magic inside ZST1 frame: ${key}`);
+    }
+    return { bytes: payload, features, codec: "zstd", rawLength };
+  }
+
+  // "TIL1" / "TIL2": [magic:4][features:u32][...]
+  if (
+    m0 === 0x54 &&
+    m1 === 0x49 &&
+    m2 === 0x4c &&
+    (m3 === 0x31 || m3 === 0x32)
+  ) {
+    return { bytes: body, features: view.getUint32(4, true) };
+  }
+
+  // "TIL3": [TIL3:4][flags:u16][features:u32][...]
+  if (m0 === 0x54 && m1 === 0x49 && m2 === 0x4c && m3 === 0x33) {
+    if (body.length < 10) {
+      throw new Error(`Truncated TIL3 display tile frame: ${key}`);
+    }
+    const flags = view.getUint16(4, true);
+    if ((flags & ~0x0003) !== 0) {
+      throw new Error(`Unsupported TIL3 flags in frame: ${key}`);
+    }
+    return { bytes: body, features: view.getUint32(6, true) };
+  }
+
+  // "TPK1": [TPK1:4][pack_size:u8][mask:u16|u64][lengths:u32*N][payloads...]
+  if (m0 === 0x54 && m1 === 0x50 && m2 === 0x4b && m3 === 0x31) {
+    const packSize = body[4]!;
+    if (packSize !== 4 && packSize !== 8) {
+      throw new Error(`Unsupported TPK1 packSize ${packSize} in frame: ${key}`);
+    }
+    const maskBytes = packSize === 4 ? 2 : 8;
+    if (body.length < 5 + maskBytes) {
+      throw new Error(`Truncated TPK1 header: ${key}`);
+    }
+    const mask =
+      packSize === 4
+        ? BigInt(view.getUint16(5, true))
+        : view.getBigUint64(5, true);
+    if (mask === 0n) {
+      throw new Error(`Empty TPK1 presence_mask: ${key}`);
+    }
+    const tileCount = popcountBigInt(mask);
+    let pos = 5 + maskBytes;
+    if (pos + tileCount * 4 > body.length) {
+      throw new Error(`Truncated TPK1 lengths: ${key}`);
+    }
+    const lengths: number[] = [];
+    for (let i = 0; i < tileCount; i++) {
+      lengths.push(view.getUint32(pos, true));
+      pos += 4;
+    }
+    let features = 0;
+    for (const len of lengths) {
+      if (pos + len > body.length) {
+        throw new Error(`Truncated TPK1 payload: ${key}`);
+      }
+      const tileSlice = body.subarray(pos, pos + len);
+      const parsed = parseTileFramePayload(key, tileSlice);
+      if (parsed.codec) {
+        throw new Error(`Nested compressed frame inside TPK1: ${key}`);
+      }
+      features += parsed.features;
+      pos += len;
+    }
+    if (pos !== body.length) {
+      throw new Error(`Trailing bytes in TPK1 frame: ${key}`);
+    }
+    return { bytes: body, features };
+  }
+
+  throw new Error(`Unsupported display tile magic in frame: ${key}`);
 }
 
 /** Consume a native display-tiles framed stream with explicit producer ACK flow control.
- * Acknowledgments are only emitted after preceding tile/batch callbacks finish so Bun's
- * child-process stdout pipe cannot accumulate gigabytes of unconsumed frames in JS memory. */
+ * Supports TIL2, TIL3, TPK1 (4x4 / 8x8), and ZST1 (zstd L6) frames without relaxing
+ * the bounded 4x4 MiB sliding credit-window protocol. */
 export async function consumeDisplayTileStream(options: {
   chunks: AsyncIterable<Uint8Array>;
   signal: AbortSignal;
-  onTile: (key: string, bytes: Uint8Array, features: number) => Promise<void> | void;
+  onTile: (
+    key: string,
+    bytes: Uint8Array,
+    features: number,
+    codec?: "zstd",
+    rawLength?: number,
+  ) => Promise<void> | void;
   onBatch?: (batch: { cursor: number; scanned: number }) => Promise<void> | void;
   acknowledge?: () => Promise<void>;
   requireAck?: boolean;
@@ -185,14 +320,16 @@ export async function consumeDisplayTileStream(options: {
     if (!key.startsWith("tile/") || body.length < 8) {
       throw new Error(`Invalid native display tile frame: ${key}`);
     }
-    const features = new DataView(
-      body.buffer,
-      body.byteOffset,
-      body.byteLength,
-    ).getUint32(4, true);
+    const parsed = parseTileFramePayload(key, body);
     if (protocol) pending += frameBytes;
     tiles += 1;
-    await options.onTile(key, body, features);
+    await options.onTile(
+      key,
+      parsed.bytes,
+      parsed.features,
+      parsed.codec,
+      parsed.rawLength,
+    );
   }
 
   if ((options.requireAck && !protocol) || !metadata || (protocol && pending)) {
@@ -209,9 +346,18 @@ async function runNativeDisplayTiler(options: {
   startCursor: number;
   workers: number;
   countBuildingHeights: boolean;
+  tileFormat?: DisplayTileFormat;
+  tilePack?: DisplayTilePackConfig | false;
+  compress?: DisplayTileCompress;
   signal: AbortSignal;
   progress: (message: string) => void;
-  onTile: (key: string, bytes: Uint8Array, features: number) => Promise<void> | void;
+  onTile: (
+    key: string,
+    bytes: Uint8Array,
+    features: number,
+    codec?: "zstd",
+    rawLength?: number,
+  ) => Promise<void> | void;
   onBatch?: (batch: { cursor: number; scanned: number }) => Promise<void> | void;
 }): Promise<NativeTileMetadata> {
   options.signal.throwIfAborted();
@@ -221,20 +367,26 @@ async function runNativeDisplayTiler(options: {
   });
   const tmpDir = await mkdtemp(join(options.workDir, "display-tiles-"));
   const configPath = join(tmpDir, "config.json");
-  await Bun.write(
-    configPath,
-    JSON.stringify({
-      polygon: options.selection.polygon,
-      minZoom: options.selection.minZoom,
-      maxZoom: options.selection.maxZoom,
-      layers: options.selection.layers,
-      workers: options.workers,
-      startCursor: options.startCursor,
-      mode: options.mode,
-      scratchDir: tmpDir,
-      countBuildingHeights: options.countBuildingHeights,
-    }),
-  );
+  const config: Record<string, unknown> = {
+    polygon: options.selection.polygon,
+    minZoom: options.selection.minZoom,
+    maxZoom: options.selection.maxZoom,
+    layers: options.selection.layers,
+    workers: options.workers,
+    startCursor: options.startCursor,
+    mode: options.mode,
+    scratchDir: tmpDir,
+    countBuildingHeights: options.countBuildingHeights,
+  };
+  if (options.tileFormat !== undefined) config.tileFormat = options.tileFormat;
+  if (options.tilePack === false) {
+    config.tilePackSize = 0;
+  } else if (options.tilePack !== undefined) {
+    config.tilePackMinZoom = options.tilePack.minZoom;
+    config.tilePackSize = options.tilePack.packSize;
+  }
+  if (options.compress !== undefined) config.compress = options.compress;
+  await Bun.write(configPath, JSON.stringify(config));
 
   const child = spawn(binary, [options.sourcePath, configPath], {
     cwd: ROOT,
@@ -300,8 +452,8 @@ async function runNativeDisplayTiler(options: {
   }
 }
 
-/** Stream complete TIL2 display tiles directly from the native Rust tiler into
- * StreamWriter without BlockSpool, temp JSON, or double-gzipping. */
+/** Stream complete display tiles (`TIL3` + `TPK1` 4x4 packs at z14-16 + `zstd` L6 by default)
+ * directly from the native Rust tiler into StreamWriter without BlockSpool or temp JSON. */
 export async function streamNativeDisplayTiles(options: {
   sourcePath: string;
   selection: PackageSelection;
@@ -310,8 +462,20 @@ export async function streamNativeDisplayTiles(options: {
   signal: AbortSignal;
   progress: (message: string) => void;
   workers?: number;
+  tileFormat?: DisplayTileFormat;
+  tilePack?: DisplayTilePackConfig | false;
+  compress?: DisplayTileCompress;
 }): Promise<NativeTileMetadata> {
   const workers = compilerWorkers(options.workers ?? 1);
+  const tileFormat: DisplayTileFormat = options.tileFormat ?? "til3";
+  const tilePack: DisplayTilePackConfig | false =
+    options.tilePack !== undefined
+      ? options.tilePack
+      : tileFormat === "til3"
+        ? { minZoom: 14, packSize: 4 }
+        : false;
+  const compress: DisplayTileCompress =
+    options.compress ?? (tileFormat === "til3" ? "zstd" : "none");
   return runNativeDisplayTiler({
     sourcePath: options.sourcePath,
     selection: options.selection,
@@ -320,10 +484,24 @@ export async function streamNativeDisplayTiles(options: {
     startCursor: 0,
     workers,
     countBuildingHeights: options.selection.layers.includes("buildings"),
+    tileFormat,
+    tilePack,
+    compress,
     signal: options.signal,
     progress: options.progress,
-    onTile: async (key, bytes, features) => {
-      if (features > 0) await options.writer.add({ key, bytes, features });
+    onTile: async (key, bytes, features, codec, rawLength) => {
+      if (features > 0) {
+        const block: InputBlock = codec
+          ? {
+              key,
+              bytes,
+              features,
+              codec: codec as InputBlock["codec"],
+              rawLength,
+            }
+          : { key, bytes, features };
+        await options.writer.add(block);
+      }
     },
   });
 }
@@ -393,6 +571,9 @@ export async function partitionTiles(
       startCursor,
       workers: resolvedWorkers,
       countBuildingHeights: selection.layers.includes("buildings"),
+      tileFormat: "til2",
+      tilePack: false,
+      compress: "none",
       signal,
       progress,
       onTile: (key, bytes) => {

@@ -17,6 +17,7 @@ mod source_store;
 pub use source_store::import as import_source_store;
 
 mod objects;
+pub mod til3;
 mod tiler;
 mod world;
 mod world_select;
