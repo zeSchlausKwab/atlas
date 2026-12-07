@@ -54,6 +54,7 @@ import {
   shardBounds,
   shardPolygon,
 } from "../packages/provisioning/src/shards";
+import { buildBrowserApp } from "../scripts/build-web";
 
 const tempDirs: string[] = [];
 
@@ -1065,7 +1066,8 @@ describe("Deliverable 5: Host Console HTML structure, accessibility & bundle hyg
   });
 
   test("built host browser bundle dist/host/host.js contains zero static node: or bun: leaks", async () => {
-    const bundlePath = join(import.meta.dir, "..", "dist/host/host.js");
+    const outDir = await buildBrowserApp("host");
+    const bundlePath = join(outDir, "host.js");
     const bundle = await readFile(bundlePath, "utf8");
     expect(bundle.length).toBeGreaterThan(10_000);
     expect(bundle).not.toMatch(/\bfrom\s*["'](node:|bun:)/);
