@@ -24,6 +24,7 @@ import { locations, streets } from "../../geocoding/src/index";
 import type { Polygon as GeoPolygon } from "geojson";
 import { geomIntersects } from "../../spatial/src/geom";
 import { StreamWriter } from "../../cli/src/stream-writer";
+import { zstdDecompress } from "../../format/src/zstd";
 import {
   HEADER_SIZE,
   project,
@@ -311,11 +312,17 @@ export async function preparePackage(
           if ((await sha256(stored)) !== b.hash)
             throw new Error(`Integrity check failed: ${b.key}`);
           const decoded =
-            b.codec === "gzip"
-              ? Bun.gunzipSync(stored as Uint8Array<ArrayBuffer>)
-              : stored;
+            b.codec === "zstd"
+              ? zstdDecompress(
+                  stored,
+                  b.rawLength ?? 768 * 1024 * 1024,
+                  b.rawLength !== undefined,
+                )
+              : b.codec === "gzip"
+                ? Bun.gunzipSync(stored as Uint8Array<ArrayBuffer>)
+                : stored;
           if (
-            b.codec === "gzip" &&
+            (b.codec === "gzip" || b.codec === "zstd") &&
             b.rawLength !== undefined &&
             decoded.length !== b.rawLength
           )

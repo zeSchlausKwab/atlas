@@ -232,7 +232,7 @@ test("offline export carries zoom coverage, provenance, split tile layers and qu
     queries: true,
   });
   const child = await new AtlasReader(new FileSource(blob)).open();
-  expect(child.index.header.version).toBe(3);
+  expect(child.index.header.version).toBe(4);
   expect(child.index.manifest.selection?.parentSnapshot).toBe(
     parent.index.manifest.snapshot,
   );

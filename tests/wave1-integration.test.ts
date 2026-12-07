@@ -299,7 +299,7 @@ describe("Wave 1 cross-track integration", () => {
       const excerptReader = await new AtlasReader(
         new FileSource(Bun.file(outPath)),
       ).open();
-      expect(excerptReader.index.header.version).toBe(3);
+      expect(excerptReader.index.header.version).toBe(4);
       expect((await excerptReader.block(`routing/driving/cells/11/${x11}/${y11}`)).subarray(0, 4)).toEqual(
         new TextEncoder().encode("MLD1"),
       );

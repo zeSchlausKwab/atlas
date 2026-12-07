@@ -1,4 +1,6 @@
 import type { Manifest } from "./index";
+import type { BlockCodec, TilePackDescriptor } from "./merkle";
+
 /** Descriptive data contract only. A descriptor never installs or executes code. */
 export interface DataFamily {
   id: string;
@@ -19,7 +21,30 @@ export interface DataFamily {
   };
   dependencies: Array<{ id: string; fingerprint: string }>;
 }
+
+/** ATLAS v4 family descriptor carrying deterministic content identity (`merkleRoot`)
+ *  and archive-local `FAM1` root directory location for block-aligned FIPS delivery. */
+export interface DataFamilyV4 extends DataFamily {
+  /** Deterministic SHA-256 Merkle root of logical keys + payload hashes ONLY
+   *  (independent of file byte offsets, archive name, or sibling families). */
+  merkleRoot: string;
+  /** Exact stored payload byte total and block count for this family. */
+  bytes: number;
+  blockCount: number;
+  /** FIPS/directory root blob hash (compressed FAM1) for
+   *  direct block-aligned Merkle traversal over FIPS port 39020. */
+  directoryRootHash: string;
+  /** Byte offset of the compressed FAM1 root blob relative to HEADER_SIZE (32). */
+  directoryRootOffset: number;
+  directoryRootLength: number;
+  directoryRootCodec: BlockCodec;
+  /** Optional pack granularity for spatial tile families (e.g. { minZoom: 14, packSize: 4 }). */
+  tilePack?: TilePackDescriptor;
+}
+
 const key = /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]*$/;
+const HASH_RE = /^[a-f0-9]{64}$/;
+
 export function validateFamilies(
   value: unknown,
 ): asserts value is DataFamily[] | undefined {
@@ -65,14 +90,14 @@ export function validateFamilies(
       !p.url ||
       typeof p.attribution !== "string" ||
       (p.license !== undefined && typeof p.license !== "string") ||
-      (p.fingerprint !== undefined && !/^[a-f0-9]{64}$/.test(p.fingerprint)) ||
+      (p.fingerprint !== undefined && !HASH_RE.test(p.fingerprint)) ||
       !Array.isArray(f.dependencies) ||
       f.dependencies.some(
         (d: DataFamily["dependencies"][number]) =>
           !d ||
           typeof d.id !== "string" ||
           !key.test(d.id) ||
-          !/^[a-f0-9]{64}$/.test(d.fingerprint),
+          !HASH_RE.test(d.fingerprint),
       )
     )
       throw new Error("Invalid family descriptor");
@@ -90,6 +115,57 @@ export function validateFamilies(
     prefixes.push(f.blockPrefix);
   }
 }
+
+export function validateFamiliesV4(
+  value: unknown,
+  minOffset: number,
+  maxOffset: number,
+): asserts value is DataFamilyV4[] {
+  if (!Array.isArray(value)) throw new Error("Invalid v4 family catalog");
+  validateFamilies(value);
+  const ranges: Array<[number, number]> = [];
+  for (const raw of value) {
+    const f = raw as unknown as DataFamilyV4;
+    if (
+      typeof f.merkleRoot !== "string" ||
+      !HASH_RE.test(f.merkleRoot) ||
+      !Number.isSafeInteger(f.bytes) ||
+      f.bytes < 0 ||
+      !Number.isSafeInteger(f.blockCount) ||
+      f.blockCount < 0 ||
+      typeof f.directoryRootHash !== "string" ||
+      !HASH_RE.test(f.directoryRootHash) ||
+      !Number.isSafeInteger(f.directoryRootOffset) ||
+      !Number.isSafeInteger(f.directoryRootLength) ||
+      f.directoryRootOffset < minOffset ||
+      f.directoryRootLength <= 0 ||
+      f.directoryRootOffset + f.directoryRootLength > maxOffset ||
+      (f.directoryRootCodec !== "zstd" && f.directoryRootCodec !== "gzip")
+    ) {
+      throw new Error("Invalid v4 family Merkle descriptor");
+    }
+    if (f.tilePack !== undefined) {
+      if (
+        !f.tilePack ||
+        typeof f.tilePack !== "object" ||
+        !Number.isInteger(f.tilePack.minZoom) ||
+        f.tilePack.minZoom < 0 ||
+        f.tilePack.minZoom > 24 ||
+        (f.tilePack.packSize !== 4 && f.tilePack.packSize !== 8)
+      ) {
+        throw new Error("Invalid v4 family tilePack descriptor");
+      }
+    }
+    const start = f.directoryRootOffset;
+    const end = start + f.directoryRootLength;
+    for (const [rs, re] of ranges) {
+      if (start < re && rs < end)
+        throw new Error("Overlapping v4 family directory root ranges");
+    }
+    ranges.push([start, end]);
+  }
+}
+
 const builtIn = (id: string) =>
   /^(raster:|tile:|routing:)/.test(id) ||
   [
@@ -102,9 +178,29 @@ const builtIn = (id: string) =>
     "objects",
     "query",
   ].includes(id);
+
+function stripV4Fields(f: DataFamily): DataFamily {
+  return {
+    id: f.id,
+    version: f.version,
+    schema: { id: f.schema.id, version: f.schema.version },
+    encoding: f.encoding,
+    blockPrefix: f.blockPrefix,
+    coverage: {
+      bounds: [...f.coverage.bounds] as [number, number, number, number],
+      ...(f.coverage.minZoom !== undefined ? { minZoom: f.coverage.minZoom } : {}),
+      ...(f.coverage.maxZoom !== undefined ? { maxZoom: f.coverage.maxZoom } : {}),
+    },
+    provenance: { ...f.provenance },
+    dependencies: f.dependencies.map((d) => ({ ...d })),
+  };
+}
+
 /** Rebuilds known family descriptors from authoritative manifest metadata; preserves extension descriptors. */
 export function familyCatalog(m: Omit<Manifest, "snapshot">): DataFamily[] {
-  const result: DataFamily[] = (m.families ?? []).filter((f) => !builtIn(f.id));
+  const result: DataFamily[] = (m.families ?? [])
+    .filter((f) => !builtIn(f.id))
+    .map(stripV4Fields);
   const add = (
     id: string,
     blockPrefix: string,

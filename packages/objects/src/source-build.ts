@@ -6,6 +6,7 @@ import { measuredProgress } from "../../provisioning/src/compiler-progress";
 import { ObjectWriter } from "./build";
 import type { ObjectStaging } from "./staging";
 import type { SourceObject } from "./model";
+import { isZstdFrame } from "../../format/src/zstd";
 
 export async function writeSourceObjects(
   db: Database,
@@ -84,7 +85,9 @@ export async function writeSourceObjects(
           signal?.throwIfAborted();
           let raw: Uint8Array;
           try {
-            raw = Bun.gunzipSync(data as Uint8Array<ArrayBuffer>);
+            raw = isZstdFrame(data)
+              ? Bun.zstdDecompressSync(data as Uint8Array<ArrayBuffer>)
+              : Bun.gunzipSync(data as Uint8Array<ArrayBuffer>);
           } catch (error) {
             throw new Error(
               `Failed to decompress source object ${id ?? "<unknown>"} (rowid ${rowid}, cell ${cell}): ${error instanceof Error ? error.message : String(error)}`,

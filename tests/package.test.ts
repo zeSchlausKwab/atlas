@@ -8,7 +8,7 @@ import {
 } from "../packages/format/src/reader";
 import {
   FORMAT_VERSION,
-  HEADER_FLAG_GZIP_INDEX,
+  HEADER_FLAG_ZSTD_INDEX,
   HEADER_SIZE,
   decodeIndex,
   encodeHeader,
@@ -52,8 +52,10 @@ describe("ATLAS v3 format and query contract", () => {
     expect(a).toEqual(await fixture());
     const header = parseHeader(a.subarray(0, HEADER_SIZE));
     expect(header.version).toBe(FORMAT_VERSION);
-    expect(header.flags).toBe(HEADER_FLAG_GZIP_INDEX);
-    expect(header.indexOffset).toBe(HEADER_SIZE + inputs[0]!.bytes.length);
+    expect(header.flags).toBe(HEADER_FLAG_ZSTD_INDEX);
+    expect(header.indexOffset).toBeGreaterThanOrEqual(
+      HEADER_SIZE + inputs[0]!.bytes.length,
+    );
     expect(header.fileLength).toBe(a.length);
     const reader = await new AtlasReader(new FileSource(new Blob([a]))).open();
     expect(reader.bytesRead).toBe(
@@ -111,7 +113,7 @@ describe("ATLAS v3 format and query contract", () => {
       expect(() => parseHeader(wrongVersion)).toThrow("version");
     }
     const badFlags = bytes.slice(0, HEADER_SIZE);
-    new DataView(badFlags.buffer).setUint32(12, 2, true);
+    new DataView(badFlags.buffer).setUint32(12, 4, true);
     expect(() => parseHeader(badFlags)).toThrow("flags");
     const header = parseHeader(bytes.slice(0, HEADER_SIZE));
     await expect(

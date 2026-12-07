@@ -87,6 +87,7 @@ export class BudgetCache<K, V> {
     return this.entries();
   }
 }
+
 export const DEFAULT_DECODED_BUDGETS = {
   map: 32 * 1024 * 1024,
   labels: 8 * 1024 * 1024,
@@ -95,30 +96,120 @@ export const DEFAULT_DECODED_BUDGETS = {
   directory: 1024 * 1024,
 };
 export type CacheDomain = keyof typeof DEFAULT_DECODED_BUDGETS;
-function domain(key: string): CacheDomain {
+
+export function cacheDomainForKey(key: string): CacheDomain {
   if (
     key.startsWith("tile/") ||
     key.startsWith("raster/") ||
+    key.startsWith("dem/") ||
     key.startsWith("boundary-display/")
   )
     return "map";
   if (key.startsWith("labels/")) return "labels";
-  if (key.startsWith("routing/")) return "routing";
-  if (key.startsWith("index/")) return "directory";
+  if (key.startsWith("routing/") || key.startsWith("transit/"))
+    return "routing";
+  if (
+    key.startsWith("index/") ||
+    key.startsWith("fam1/") ||
+    key.startsWith("pag1/")
+  )
+    return "directory";
   return "semantic";
 }
-/** Independent budgets keep a routing/search operation from evicting the map. */
+
+/** Content-addressed `sha256`-keyed LRU cache for decoded or wire payloads shared across revisions. */
+export class ContentAddressedCache {
+  private readonly lru: BudgetCache<string, Uint8Array>;
+  constructor(budget = 64 * 1024 * 1024) {
+    this.lru = new BudgetCache<string, Uint8Array>(
+      budget,
+      (bytes) => bytes.byteLength,
+    );
+  }
+  get stats() {
+    return this.lru.stats;
+  }
+  get size() {
+    return this.lru.size;
+  }
+  has(hash: string) {
+    return this.lru.has(hash);
+  }
+  get(hash: string) {
+    return this.lru.get(hash);
+  }
+  set(hash: string, bytes: Uint8Array) {
+    this.lru.set(hash, bytes);
+    return this;
+  }
+  delete(hash: string) {
+    return this.lru.delete(hash);
+  }
+  clear() {
+    this.lru.clear();
+  }
+  entries() {
+    return this.lru.entries();
+  }
+  [Symbol.iterator]() {
+    return this.lru.entries();
+  }
+}
+
+/** Independent budgets keep a routing/search operation from evicting the map.
+ *  Supports content-addressed `sha256` keying so identical blocks reuse across revisions. */
 export class DecodedCache {
   private groups: Record<CacheDomain, BudgetCache<string, Uint8Array>>;
+  private keyToStore = new Map<string, { domain: CacheDomain; storeKey: string }>();
+  private storeToKeys = new Map<string, Set<string>>();
+
   constructor(budgets: Partial<typeof DEFAULT_DECODED_BUDGETS> = {}) {
     const limits = { ...DEFAULT_DECODED_BUDGETS, ...budgets };
     this.groups = Object.fromEntries(
       Object.entries(limits).map(([k, v]) => [
         k,
-        new BudgetCache<string, Uint8Array>(v, (bytes) => bytes.byteLength),
+        new BudgetCache<string, Uint8Array>(
+          v,
+          (bytes) => bytes.byteLength,
+          (_, storeKey) => this.unlinkStoreKey(k as CacheDomain, storeKey),
+        ),
       ]),
     ) as typeof this.groups;
   }
+
+  private unlinkStoreKey(d: CacheDomain, storeKey: string) {
+    const composite = `${d}\0${storeKey}`;
+    const keys = this.storeToKeys.get(composite);
+    if (!keys) return;
+    for (const logicalKey of keys) {
+      const mapping = this.keyToStore.get(logicalKey);
+      if (mapping && mapping.domain === d && mapping.storeKey === storeKey) {
+        this.keyToStore.delete(logicalKey);
+      }
+    }
+    this.storeToKeys.delete(composite);
+  }
+
+  private linkKey(d: CacheDomain, logicalKey: string, storeKey: string) {
+    const prev = this.keyToStore.get(logicalKey);
+    if (prev && (prev.domain !== d || prev.storeKey !== storeKey)) {
+      const prevComp = `${prev.domain}\0${prev.storeKey}`;
+      const set = this.storeToKeys.get(prevComp);
+      if (set) {
+        set.delete(logicalKey);
+        if (set.size === 0) this.storeToKeys.delete(prevComp);
+      }
+    }
+    this.keyToStore.set(logicalKey, { domain: d, storeKey });
+    const composite = `${d}\0${storeKey}`;
+    let set = this.storeToKeys.get(composite);
+    if (!set) {
+      set = new Set();
+      this.storeToKeys.set(composite, set);
+    }
+    set.add(logicalKey);
+  }
+
   get stats() {
     return Object.fromEntries(
       Object.entries(this.groups).map(([k, c]) => [k, c.stats]),
@@ -127,22 +218,72 @@ export class DecodedCache {
   get size() {
     return Object.values(this.groups).reduce((n, c) => n + c.size, 0);
   }
-  get(key: string) {
-    return this.groups[domain(key)].get(key);
+  getByHash(hash: string, domainHint?: CacheDomain): Uint8Array | undefined {
+    if (domainHint) return this.groups[domainHint].get(hash);
+    for (const c of Object.values(this.groups)) {
+      const hit = c.get(hash);
+      if (hit) return hit;
+    }
+    return undefined;
   }
-  has(key: string) {
-    return this.groups[domain(key)].has(key);
+  hasHash(hash: string, domainHint?: CacheDomain): boolean {
+    if (domainHint) return this.groups[domainHint].has(hash);
+    for (const c of Object.values(this.groups)) {
+      if (c.has(hash)) return true;
+    }
+    return false;
   }
-  set(key: string, bytes: Uint8Array) {
-    this.groups[domain(key)].set(key, bytes);
+  get(key: string, hash?: string): Uint8Array | undefined {
+    const d = cacheDomainForKey(key);
+    if (hash !== undefined) {
+      const hit = this.groups[d].get(hash);
+      if (hit) this.linkKey(d, key, hash);
+      return hit;
+    }
+    const mapped = this.keyToStore.get(key);
+    if (mapped) return this.groups[mapped.domain].get(mapped.storeKey);
+    return this.groups[d].get(key);
   }
-  delete(key: string) {
-    return this.groups[domain(key)].delete(key);
+  has(key: string, hash?: string): boolean {
+    const d = cacheDomainForKey(key);
+    if (hash !== undefined) return this.groups[d].has(hash);
+    const mapped = this.keyToStore.get(key);
+    if (mapped) return this.groups[mapped.domain].has(mapped.storeKey);
+    return this.groups[d].has(key);
+  }
+  set(key: string, bytes: Uint8Array, hash?: string) {
+    const d = cacheDomainForKey(key);
+    const storeKey = hash ?? key;
+    this.groups[d].set(storeKey, bytes);
+    if (this.groups[d].has(storeKey)) {
+      this.linkKey(d, key, storeKey);
+    }
+  }
+  delete(key: string, hash?: string) {
+    const d = cacheDomainForKey(key);
+    if (hash && this.groups[d].delete(hash)) return true;
+    const mapped = this.keyToStore.get(key);
+    if (mapped) return this.groups[mapped.domain].delete(mapped.storeKey);
+    return this.groups[d].delete(key);
   }
   clear() {
     for (const c of Object.values(this.groups)) c.clear();
+    this.keyToStore.clear();
+    this.storeToKeys.clear();
   }
   *[Symbol.iterator](): IterableIterator<[string, Uint8Array]> {
-    for (const c of Object.values(this.groups)) yield* c;
+    const yielded = new Set<string>();
+    for (const [logicalKey, { domain: d, storeKey }] of this.keyToStore) {
+      const bytes = this.groups[d].get(storeKey);
+      if (bytes) {
+        yielded.add(`${d}\0${storeKey}`);
+        yield [logicalKey, bytes];
+      }
+    }
+    for (const [d, c] of Object.entries(this.groups)) {
+      for (const [k, bytes] of c) {
+        if (!yielded.has(`${d}\0${k}`)) yield [k, bytes];
+      }
+    }
   }
 }

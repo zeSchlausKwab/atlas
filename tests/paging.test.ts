@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { encodePackage } from "../packages/format/src/writer";
 import { AtlasReader, FileSource } from "../packages/format/src/reader";
-import { HEADER_SIZE, type Manifest } from "../packages/format/src/index";
+import { FORMAT_VERSION, HEADER_SIZE, type Manifest } from "../packages/format/src/index";
 const manifest: Omit<Manifest, "snapshot"> = {
   format: "atlas",
   version: 1,
@@ -73,7 +73,7 @@ test("a complete catalog is an explicit operation and v3 always pages spatial bl
     new FileSource(new Blob([await fixture()])),
   ).open();
   expect(await r.allBlocks()).toHaveLength(4096);
-  expect(r.index.header.version).toBe(3);
+  expect(r.index.header.version).toBe(FORMAT_VERSION);
   expect(r.index.pages.length).toBe(4);
   expect(await r.tiles(8, 128, 128, 64, 64, ["water"])).toHaveLength(1);
 });

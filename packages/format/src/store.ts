@@ -1,6 +1,7 @@
 import { PinnedBlockStore } from "./pinned-store";
 import { isRoutingCell } from "./index";
 import type { Block } from "./index";
+
 export interface SavedIndex {
   header: Uint8Array;
   index: Uint8Array;
@@ -15,6 +16,15 @@ export interface BlockStore {
   get(snapshot: string, block: Block): Promise<Uint8Array | undefined>;
   put(snapshot: string, block: Block, bytes: Uint8Array): Promise<void>;
   keys(snapshot: string): Promise<string[]>;
+  /** Direct content-addressed lookup by 64-hex SHA-256 (independent of snapshot/offset). */
+  getByHash?(hash: string): Promise<Uint8Array | undefined>;
+  /** Direct content-addressed write by 64-hex SHA-256 (for FAM1/PAG1/block reuse across revisions). */
+  putByHash?(
+    hash: string,
+    key: string,
+    bytes: Uint8Array,
+    snapshot?: string,
+  ): Promise<void>;
   /** Drain any queued background writes and pending LRU timestamp touches. */
   flush?(): Promise<void>;
 }
@@ -27,6 +37,7 @@ export interface BrowserBlockStoreOptions {
 }
 interface MetaEntry {
   id: string;
+  hash?: string;
   snapshot: string;
   key: string;
   bytes: number;
@@ -34,6 +45,7 @@ interface MetaEntry {
 }
 interface WriteEntry {
   id: string;
+  hash: string;
   snapshot: string;
   key: string;
   bytes: Uint8Array;
@@ -50,6 +62,12 @@ const eligible = (key: string, persistHashtreeChunks: boolean) =>
   (persistHashtreeChunks && key.startsWith("hashtree/")) ||
   key.startsWith("tile/") ||
   key.startsWith("raster/") ||
+  key.startsWith("dem/") ||
+  key.startsWith("poi/") ||
+  key.startsWith("knowledge/") ||
+  key.startsWith("transit/") ||
+  key.startsWith("fam1/") ||
+  key.startsWith("pag1/") ||
   key.startsWith("labels/") ||
   key.startsWith("search/") ||
   key.startsWith("features/") ||
@@ -72,7 +90,10 @@ const done = (tx: IDBTransaction) => {
   const completion = new Promise<void>((resolve, reject) => {
     tx.oncomplete = () => resolve();
     tx.onerror = tx.onabort = () =>
-      reject(tx.error ?? new DOMException("IndexedDB transaction aborted", "AbortError"));
+      reject(
+        tx.error ??
+          new DOMException("IndexedDB transaction aborted", "AbortError"),
+      );
   });
   void completion.catch(() => {});
   return completion;
@@ -97,9 +118,9 @@ function isTransientError(error: unknown): boolean {
   );
 }
 
-/** Compressed, hash-checked immutable blocks. 128 MiB LRU across all snapshots.
- * Uses non-blocking write-behind batching, readonly gets with debounced LRU touches,
- * incremental byte accounting, indexed eviction, and transient quota recovery. */
+/** Content-addressed, hash-checked immutable blocks (`sha256:<hash>`). 128 MiB LRU
+ * across all revisions so unchanged blocks reuse across monthly updates with zero
+ * network transfer, while preserving seamless read fallback for legacy v3 entries. */
 export class BrowserBlockStore implements BlockStore {
   available = true;
   readonly cachesAtlasBlocks: boolean;
@@ -256,7 +277,10 @@ export class BrowserBlockStore implements BlockStore {
     return total;
   }
 
-  private async evictBytes(db: IDBDatabase, targetBytes: number): Promise<number> {
+  private async evictBytes(
+    db: IDBDatabase,
+    targetBytes: number,
+  ): Promise<number> {
     if (targetBytes <= 0) return 0;
     const tx = db.transaction(["data", "meta"], "readwrite");
     const end = done(tx);
@@ -323,15 +347,18 @@ export class BrowserBlockStore implements BlockStore {
     });
   }
 
-  private id(snapshot: string, b: Block) {
+  /** Content-addressed primary key: independent of snapshot and file byte offset. */
+  private contentId(hash: string) {
+    return `sha256:${hash}`;
+  }
+
+  /** Legacy v3 key retained solely as a read fallback for pre-existing IndexedDB rows. */
+  private legacyId(snapshot: string, b: Block) {
     return `${snapshot}:${b.key}:${b.hash}`;
   }
 
-  async get(snapshot: string, b: Block) {
-    const pinned = await this.pins.get(snapshot, b).catch(() => undefined);
-    if (pinned) return pinned;
-    if (!eligible(b.key, this.persistHashtreeChunks)) return;
-    const id = this.id(snapshot, b);
+  async getByHash(hash: string): Promise<Uint8Array | undefined> {
+    const id = this.contentId(hash);
     const buffered = this.pendingWrites.get(id) ?? this.inFlightWrites.get(id);
     if (buffered) {
       buffered.used = Date.now();
@@ -344,6 +371,58 @@ export class BrowserBlockStore implements BlockStore {
     );
     if (bytes) this.scheduleTouch(id);
     return bytes;
+  }
+
+  async putByHash(
+    hash: string,
+    key: string,
+    bytes: Uint8Array,
+    snapshot = "",
+  ): Promise<void> {
+    if (
+      !this.available ||
+      !eligible(key, this.persistHashtreeChunks) ||
+      bytes.length > this.limit
+    )
+      return;
+    const id = this.contentId(hash);
+    this.pendingWrites.set(id, {
+      id,
+      hash,
+      snapshot,
+      key,
+      bytes,
+      used: Date.now(),
+    });
+    this.scheduleDrain();
+  }
+
+  async get(snapshot: string, b: Block) {
+    const pinned = await this.pins.get(snapshot, b).catch(() => undefined);
+    if (pinned) return pinned;
+    if (!eligible(b.key, this.persistHashtreeChunks)) return;
+    const id = this.contentId(b.hash);
+    const buffered = this.pendingWrites.get(id) ?? this.inFlightWrites.get(id);
+    if (buffered) {
+      buffered.used = Date.now();
+      return buffered.bytes;
+    }
+    const legacy = this.legacyId(snapshot, b);
+    const hit = await this.safe(async (db) => {
+      const store = db.transaction("data", "readonly").objectStore("data");
+      const contentBytes = await request<Uint8Array | undefined>(store.get(id));
+      if (contentBytes) return { id, bytes: contentBytes };
+      const legacyBytes = await request<Uint8Array | undefined>(
+        store.get(legacy),
+      );
+      if (legacyBytes) return { id: legacy, bytes: legacyBytes };
+      return undefined;
+    });
+    if (hit) {
+      this.scheduleTouch(hit.id);
+      return hit.bytes;
+    }
+    return undefined;
   }
 
   private scheduleTouch(id: string) {
@@ -389,23 +468,9 @@ export class BrowserBlockStore implements BlockStore {
     this.queue = job.catch(() => {});
   }
 
-  /** Enqueue a non-blocking write-behind persistence operation. */
+  /** Enqueue a non-blocking content-addressed write-behind persistence operation. */
   async put(snapshot: string, b: Block, bytes: Uint8Array) {
-    if (
-      !this.available ||
-      !eligible(b.key, this.persistHashtreeChunks) ||
-      bytes.length > this.limit
-    )
-      return;
-    const id = this.id(snapshot, b);
-    this.pendingWrites.set(id, {
-      id,
-      snapshot,
-      key: b.key,
-      bytes,
-      used: Date.now(),
-    });
-    this.scheduleDrain();
+    return this.putByHash(b.hash, b.key, bytes, snapshot);
   }
 
   private scheduleDrain() {
@@ -483,7 +548,8 @@ export class BrowserBlockStore implements BlockStore {
                   const pk = cursor.primaryKey;
                   metaStore.delete(pk);
                   dataStore.delete(pk);
-                  nextTotal -= typeof entry.bytes === "number" ? entry.bytes : 0;
+                  nextTotal -=
+                    typeof entry.bytes === "number" ? entry.bytes : 0;
                 }
                 cursor.continue();
               };
@@ -495,6 +561,7 @@ export class BrowserBlockStore implements BlockStore {
             metaStore.put(
               {
                 id: entry.id,
+                hash: entry.hash,
                 snapshot: entry.snapshot,
                 key: entry.key,
                 bytes: entry.bytes.length,

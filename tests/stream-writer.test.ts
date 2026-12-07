@@ -4,7 +4,7 @@ import { StreamWriter } from "../packages/cli/src/stream-writer";
 import { AtlasReader, FileSource } from "../packages/format/src/reader";
 import {
   FORMAT_VERSION,
-  HEADER_FLAG_GZIP_INDEX,
+  HEADER_FLAG_ZSTD_INDEX,
   HEADER_SIZE,
   type Manifest,
 } from "../packages/format/src/index";
@@ -52,11 +52,11 @@ test("single-pass v3 writer preserves all blocks across multiple leaves without 
       new FileSource(Bun.file(dir + "/map.atlas")),
     ).open();
     expect(r.index.header.version).toBe(FORMAT_VERSION);
-    expect(r.index.header.flags).toBe(HEADER_FLAG_GZIP_INDEX);
+    expect(r.index.header.flags).toBe(HEADER_FLAG_ZSTD_INDEX);
     expect(r.index.header.fileLength).toBe(finalSize);
     expect(r.index.pages.length).toBe(2);
     const lastPage = r.index.pages.at(-1)!;
-    expect(r.index.header.indexOffset).toBe(
+    expect(r.index.header.indexOffset).toBeGreaterThanOrEqual(
       HEADER_SIZE + lastPage.offset + lastPage.length,
     );
     expect((await r.allBlocks()).length).toBe(64);

@@ -16,11 +16,24 @@ import {
   tileLayer,
   validateBlocks,
   type Block,
+  type BlockCodec,
+  type DataFamilyV4,
   type IndexPage,
   type MapLayer,
   type PackageIndex,
   type Peak,
 } from "./index";
+import {
+  computePag1ContentHash,
+  decodeFam1,
+  decodePag1,
+  decompressDirectoryBlob,
+  verifyFam1MerkleRoot,
+  type Fam1Root,
+  type Pag1Page,
+} from "./merkle";
+import { extractTpk1Tile } from "./tiles";
+import { zstdDecompress } from "./zstd";
 
 export type DataPurpose =
   | "map"
@@ -38,11 +51,18 @@ export type TransferPurpose =
   | "streetNames"
   | "pois";
 export function purposeOf(key: string): TransferPurpose {
-  if (key === "header" || key === "index" || key.startsWith("index/"))
+  if (
+    key === "header" ||
+    key === "index" ||
+    key.startsWith("index/") ||
+    key.startsWith("fam1/") ||
+    key.startsWith("pag1/")
+  )
     return "directory";
   if (
     key.startsWith("tile/") ||
     key.startsWith("raster/") ||
+    key.startsWith("dem/") ||
     key.startsWith("boundary-display/")
   )
     return "map";
@@ -64,9 +84,11 @@ export function purposeOf(key: string): TransferPurpose {
         ? "pois"
         : "labels";
   if (key.startsWith("ai-scene/")) return "ai-scene";
-  if (key.startsWith("routing/")) return "routing";
+  if (key.startsWith("routing/") || key.startsWith("transit/"))
+    return "routing";
   if (key.startsWith("search/")) return "search";
-  if (key.startsWith("query/")) return "queries";
+  if (key.startsWith("query/") || key.startsWith("poi/") || key.startsWith("knowledge/"))
+    return "queries";
   return "source";
 }
 export interface ReadEvent {
@@ -154,6 +176,7 @@ export class AtlasReader {
   requests = 0;
   cacheHits = 0;
   readonly cache: DecodedCache;
+  private readonly sharedCache: boolean;
   private disposed = false;
   private abort = new AbortController();
   private active() {
@@ -163,7 +186,7 @@ export class AtlasReader {
   dispose() {
     this.disposed = true;
     this.abort.abort();
-    this.cache.clear();
+    if (!this.sharedCache) this.cache.clear();
     this.pages.clear();
     this.byKey.clear();
   }
@@ -179,6 +202,8 @@ export class AtlasReader {
       purposes?: readonly DataPurpose[];
       store?: BlockStore;
       sourceId?: string;
+      /** Optional shared content-addressed `DecodedCache` reused across revisions. */
+      decodedCache?: DecodedCache;
       cacheBudgets?: Partial<typeof DEFAULT_DECODED_BUDGETS>;
       /** Estimated retained descriptor bytes, excluding the immutable root. */
       directoryBudget?: number;
@@ -192,7 +217,8 @@ export class AtlasReader {
       isReadVerified?: (block: Block, fromStore: boolean) => boolean;
     } = {},
   ) {
-    this.cache = new DecodedCache(options.cacheBudgets);
+    this.sharedCache = !!options.decodedCache;
+    this.cache = options.decodedCache ?? new DecodedCache(options.cacheBudgets);
     this.pages = new BudgetCache(
       options.directoryBudget ?? 16 * 1024 * 1024,
       (blocks) =>
@@ -223,7 +249,9 @@ export class AtlasReader {
       for (const b of blocks) reader.byKey.set(b.key, b);
       reader.pages.set(key, blocks);
     }
-    for (const [key, bytes] of this.cache) reader.cache.set(key, bytes);
+    if (!options.decodedCache && !this.sharedCache) {
+      for (const [key, bytes] of this.cache) reader.cache.set(key, bytes);
+    }
     reader.offline = this.offline;
     return reader;
   }
@@ -233,6 +261,18 @@ export class AtlasReader {
   /** O(1) lookup for root or currently-loaded spatial block descriptors. */
   blockDescriptor(key: string): Block | undefined {
     return this.byKey.get(key);
+  }
+  /** Look up a v4 family descriptor by ID (e.g. `"tile:roads"`). */
+  family(id: string): DataFamilyV4 | undefined {
+    return this.index?.families.find((f) => f.id === id);
+  }
+  /** Pack granularity (`4` or `8`) for a display tile layer (defaults to `4`). */
+  tilePackSize(layer: MapLayer): 4 | 8 {
+    return (
+      this.family(`tile:${layer}`)?.tilePack?.packSize ??
+      this.index?.manifest.tilePack?.packSize ??
+      4
+    );
   }
   async open() {
     this.active();
@@ -277,6 +317,86 @@ export class AtlasReader {
     this.onRead?.(event);
     this.options.onTransfer?.(event);
     return bytes;
+  }
+  /** Read and cryptographically verify a v4 family's `FAM1` Merkle root blob. */
+  async readFamilyRoot(familyId: string): Promise<Fam1Root> {
+    this.active();
+    const fam = this.family(familyId);
+    if (!fam) throw new Error(`Family not present in archive: ${familyId}`);
+    const key = `fam1/${familyId}`;
+    const start = HEADER_SIZE + fam.directoryRootOffset;
+    const end = start + fam.directoryRootLength;
+    const stored =
+      (await this.options.store?.getByHash?.(fam.directoryRootHash)) ??
+      (await this.readRange(key, start, end));
+    if ((await sha256(stored)) !== fam.directoryRootHash)
+      throw new Error(`FAM1 integrity check failed: ${familyId}`);
+    const raw = await decompressDirectoryBlob(stored, fam.directoryRootCodec);
+    const root = decodeFam1(raw);
+    if (
+      root.familyId !== fam.id ||
+      !(await verifyFam1MerkleRoot(root, fam.merkleRoot))
+    )
+      throw new Error(`FAM1 Merkle root verification failed: ${familyId}`);
+    await this.options.store?.putByHash?.(
+      fam.directoryRootHash,
+      key,
+      stored,
+      this.index.manifest.snapshot,
+    );
+    return root;
+  }
+  /** Read and cryptographically verify a v4 `PAG1` leaf directory blob from a family. */
+  async readFamilyPage(
+    familyId: string,
+    pageIndexOrKey: number | string,
+    cachedRoot?: Fam1Root,
+  ): Promise<Pag1Page> {
+    this.active();
+    const fam = this.family(familyId);
+    if (!fam) throw new Error(`Family not present in archive: ${familyId}`);
+    const root = cachedRoot ?? (await this.readFamilyRoot(familyId));
+    const idx =
+      typeof pageIndexOrKey === "number"
+        ? pageIndexOrKey
+        : root.pages.findIndex((p) => p.pageKey === pageIndexOrKey);
+    const ref = root.pages[idx];
+    if (!ref)
+      throw new Error(`PAG1 page not found in ${familyId}: ${pageIndexOrKey}`);
+    const totalPagBytes = root.pages.reduce(
+      (sum, p) => sum + p.pageBlobLength,
+      0,
+    );
+    let offsetInPag = 0;
+    for (let i = 0; i < idx; i++) offsetInPag += root.pages[i]!.pageBlobLength;
+    const relOffset = fam.directoryRootOffset - totalPagBytes + offsetInPag;
+    if (relOffset < 0) throw new Error("Invalid PAG1 offset layout");
+    const key = `pag1/${ref.pageKey}`;
+    const start = HEADER_SIZE + relOffset;
+    const end = start + ref.pageBlobLength;
+    const stored =
+      (await this.options.store?.getByHash?.(ref.pageBlobHash)) ??
+      (await this.readRange(key, start, end));
+    if ((await sha256(stored)) !== ref.pageBlobHash)
+      throw new Error(`PAG1 integrity check failed: ${ref.pageKey}`);
+    const raw = await decompressDirectoryBlob(
+      stored,
+      ref.pageCodec,
+      ref.pageRawLength,
+      true,
+    );
+    const page = decodePag1(raw);
+    if (page.pageKey !== ref.pageKey)
+      throw new Error(`PAG1 pageKey mismatch: ${ref.pageKey}`);
+    if ((await computePag1ContentHash(page)) !== ref.pageContentHash)
+      throw new Error(`PAG1 Merkle hash mismatch: ${ref.pageKey}`);
+    await this.options.store?.putByHash?.(
+      ref.pageBlobHash,
+      key,
+      stored,
+      this.index.manifest.snapshot,
+    );
+    return page;
   }
   private pagesFor(
     prefix: string,
@@ -336,7 +456,7 @@ export class AtlasReader {
       this.active();
       for (const b of blocks) this.byKey.set(b.key, b);
       this.pages.set(page.key, blocks);
-      this.cache.delete(page.key); // Retain parsed descriptors, not a duplicate JSON buffer.
+      this.cache.delete(page.key, page.hash); // Retain parsed descriptors, not a duplicate JSON buffer.
       return blocks;
     })();
     this.pageRequests.set(page.key, task);
@@ -361,14 +481,31 @@ export class AtlasReader {
     layers: readonly MapLayer[] = MAP_LAYERS,
   ) {
     const prefixes = this.tilePrefixes(layers);
-    return {
-      complete: prefixes.every((prefix) =>
-        this.pagesFor(prefix, z, xmin, xmax, ymin, ymax).every(
-          (p) => this.pages.get(p.key) !== undefined,
-        ),
+    let complete = prefixes.every((prefix) =>
+      this.pagesFor(prefix, z, xmin, xmax, ymin, ymax).every(
+        (p) => this.pages.get(p.key) !== undefined,
       ),
-      blocks: this.spatialCached(prefixes, z, xmin, xmax, ymin, ymax),
-    };
+    );
+    const blocks = this.spatialCached(prefixes, z, xmin, xmax, ymin, ymax);
+    for (const prefix of prefixes) {
+      const packedPrefix = `${prefix}/p`;
+      if (!this.pageIndex.has(`${packedPrefix}\0${z}`)) continue;
+      const s = this.tilePackSize(prefix.slice(5) as MapLayer);
+      const px0 = Math.floor(xmin / s);
+      const px1 = Math.floor(xmax / s);
+      const py0 = Math.floor(ymin / s);
+      const py1 = Math.floor(ymax / s);
+      if (
+        !this.pagesFor(packedPrefix, z, px0, px1, py0, py1).every(
+          (p) => this.pages.get(p.key) !== undefined,
+        )
+      ) {
+        complete = false;
+      }
+      blocks.push(...this.spatialCached([packedPrefix], z, px0, px1, py0, py1));
+    }
+    blocks.sort((a, b) => a.offset - b.offset);
+    return { complete, blocks };
   }
   /** Read-only view of known tile descriptors and directory gaps for the cache overlay. */
   inspectCachedTiles(
@@ -408,7 +545,23 @@ export class AtlasReader {
     ymax: number,
     layers: readonly MapLayer[] = MAP_LAYERS,
   ) {
-    return this.query(this.tilePrefixes(layers), z, xmin, xmax, ymin, ymax);
+    const prefixes = this.tilePrefixes(layers);
+    const result = await this.query(prefixes, z, xmin, xmax, ymin, ymax);
+    for (const prefix of prefixes) {
+      const packedPrefix = `${prefix}/p`;
+      if (!this.pageIndex.has(`${packedPrefix}\0${z}`)) continue;
+      const s = this.tilePackSize(prefix.slice(5) as MapLayer);
+      const packed = await this.query(
+        [packedPrefix],
+        z,
+        Math.floor(xmin / s),
+        Math.floor(xmax / s),
+        Math.floor(ymin / s),
+        Math.floor(ymax / s),
+      );
+      result.push(...packed);
+    }
+    return result.sort((a, b) => a.offset - b.offset);
   }
   async spatial(
     prefix: string,
@@ -470,12 +623,18 @@ export class AtlasReader {
   ) {
     const result: Block[] = [];
     if ((xmax - xmin + 1) * (ymax - ymin + 1) * prefixes.length <= 65536) {
-      for (const prefix of prefixes)
+      for (const prefix of prefixes) {
+        const isPacked = prefix.endsWith("/p");
+        const base = isPacked ? prefix.slice(0, -2) : prefix;
         for (let x = xmin; x <= xmax; x++)
           for (let y = ymin; y <= ymax; y++) {
-            const b = this.byKey.get(`${prefix}/${z}/${x}/${y}`);
+            const key = isPacked
+              ? `${base}/${z}/p/${x}/${y}`
+              : `${prefix}/${z}/${x}/${y}`;
+            const b = this.byKey.get(key);
             if (b) result.push(b);
           }
+      }
     } else {
       for (const b of this.byKey.values()) {
         const a = spatialAddress(b.key);
@@ -526,7 +685,8 @@ export class AtlasReader {
       throw new Error(`Data purpose not enabled: ${purpose}`);
     // A verified decoded block remains usable even after its directory page was
     // evicted. In particular, cache-only mode must not refetch that page.
-    if (!this.byKey.has(key)) {
+    // Never bypass expected-hash verification when using a cross-revision shared cache.
+    if (!this.byKey.has(key) && !this.sharedCache) {
       const bytes = this.cache.get(key);
       if (bytes) {
         this.cacheHits++;
@@ -542,6 +702,35 @@ export class AtlasReader {
         (b) => b.key === key,
       );
     }
+    // Transparent TPK1 fallback when an individual tile key lives inside a 4x4 / 8x8 tile-pack.
+    if (
+      !block &&
+      address &&
+      !address.packed &&
+      address.prefix.startsWith("tile/")
+    ) {
+      const layer = tileLayer(key);
+      if (layer && this.pageIndex.has(`tile/${layer}/p\0${address.z}`)) {
+        const s = this.tilePackSize(layer);
+        const px = Math.floor(address.x / s);
+        const py = Math.floor(address.y / s);
+        const packKey = `tile/${layer}/${address.z}/p/${px}/${py}`;
+        const packBlock =
+          this.byKey.get(packKey) ??
+          (
+            await this.spatial(`tile/${layer}/p`, address.z, px, px, py, py)
+          ).find((b) => b.key === packKey);
+        if (packBlock) {
+          const packBytes = await this.readBlock(packBlock);
+          const tileBytes = extractTpk1Tile(
+            packBytes,
+            address.x - px * s,
+            address.y - py * s,
+          );
+          if (tileBytes) return tileBytes;
+        }
+      }
+    }
     if (!block) throw new Error(`Block not present in this package: ${key}`);
     return this.readBlock(block);
   }
@@ -550,7 +739,7 @@ export class AtlasReader {
     this.options.beforeBlock?.(block);
     const key = block.key;
     const start = HEADER_SIZE + block.offset;
-    const cached = this.cache.get(key);
+    const cached = this.cache.get(key, block.hash);
     if (cached) {
       this.cacheHits++;
       this.onRead?.({
@@ -591,8 +780,8 @@ export class AtlasReader {
       if (!skipHash && (await sha256(bytes)) !== block.hash)
         throw new Error(`Integrity check failed: ${key}`);
       const decoded =
-        block.codec === "gzip"
-          ? await decompress(bytes, block.rawLength!)
+        block.codec === "gzip" || block.codec === "zstd"
+          ? await decompress(bytes, block.rawLength!, block.codec)
           : bytes;
       this.active();
       if (!stored)
@@ -602,7 +791,7 @@ export class AtlasReader {
           bytes,
         );
       this.active();
-      this.cache.set(key, decoded);
+      this.cache.set(key, decoded, block.hash);
       return decoded;
     })();
     this.pending.set(key, request);
@@ -631,13 +820,17 @@ export class AtlasReader {
   }
 }
 
-/** Enforce the declared decoded size while streaming, before caching the result. */
+/** Enforce the declared decoded size while decompressing (gzip or zstd), before caching the result. */
 export async function decompress(
   bytes: Uint8Array,
   length: number,
+  codec: BlockCodec = "gzip",
 ): Promise<Uint8Array> {
   if (!Number.isSafeInteger(length) || length < 0 || length > 768 * 1024 * 1024)
     throw new Error("Invalid decoded block size");
+  if (codec === "zstd") {
+    return zstdDecompress(bytes, length, true);
+  }
   const stream = new Blob([bytes as Uint8Array<ArrayBuffer>])
     .stream()
     .pipeThrough(new DecompressionStream("gzip"))

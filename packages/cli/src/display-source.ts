@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import type { Feature } from "geojson";
 import { runCompiler } from "../../provisioning/src/process";
+import { isZstdFrame, zstdDecompress } from "../../format/src/zstd";
 
 export const DISPLAY_GEOMETRY_BYTES = 32 * 1024 ** 2;
 const MAX_SOURCE_BYTES = 128 * 1024 ** 2;
@@ -10,7 +11,9 @@ const MAX_SOURCE_BYTES = 128 * 1024 ** 2;
 /** Bound decompression as well as the geometry passed into the JS tile worker. */
 export function inflateDisplaySource(data: Uint8Array, id: string) {
   try {
-    return gunzipSync(data, { maxOutputLength: MAX_SOURCE_BYTES });
+    return isZstdFrame(data)
+      ? zstdDecompress(data, MAX_SOURCE_BYTES)
+      : gunzipSync(data, { maxOutputLength: MAX_SOURCE_BYTES });
   } catch (error) {
     throw new Error(
       `Cannot decode display geometry ${id} (128 MiB source limit): ${error}`,

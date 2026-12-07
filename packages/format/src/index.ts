@@ -7,15 +7,35 @@ import {
   MEMBER_CHUNK_BYTES,
   type ArchiveComposition,
 } from "./composition-schema";
-import { validateFamilies, type DataFamily } from "./families";
+import {
+  validateFamilies,
+  validateFamiliesV4,
+  type DataFamily,
+  type DataFamilyV4,
+} from "./families";
 import { validateRasters, type RasterLayer } from "./raster";
+import {
+  registerSha256Hex,
+  type BlockCodec,
+  type TilePackDescriptor,
+} from "./merkle";
+import { zstdDecompress } from "./zstd";
 
-/** ATLAS v3: single-pass compressed footer package with independently addressed blocks. */
+export type { BlockCodec, TilePackDescriptor } from "./merkle";
+export type { DataFamily, DataFamilyV4 } from "./families";
+
+/** ATLAS v4: single-pass compressed footer package with family-rooted Merkle trees and zstd/gzip codecs. */
 export const MAGIC = "ATLAS001";
-export const FORMAT_VERSION = 3 as const;
+export const FORMAT_VERSION = 4 as const;
+export const LEGACY_FORMAT_VERSION = 3 as const;
+export type FormatVersion = typeof LEGACY_FORMAT_VERSION | typeof FORMAT_VERSION;
 export const HEADER_SIZE = 32;
 /** Header flag bit 0: root index footer is gzip-compressed. */
 export const HEADER_FLAG_GZIP_INDEX = 1;
+/** Header flag bit 1: root index footer is zstd-compressed (v4 default, mutually exclusive with bit 0). */
+export const HEADER_FLAG_ZSTD_INDEX = 2;
+export const HEADER_KNOWN_FLAGS =
+  HEADER_FLAG_GZIP_INDEX | HEADER_FLAG_ZSTD_INDEX;
 export const TILE_EXTENT = 65535;
 export const MAP_LAYERS = [
   "land",
@@ -58,6 +78,13 @@ export function isTilePrefix(prefix: string) {
   return (
     prefix.startsWith("tile/") &&
     MAP_LAYERS.includes(prefix.slice(5) as MapLayer)
+  );
+}
+export function isPackedTilePrefix(prefix: string) {
+  return (
+    prefix.startsWith("tile/") &&
+    prefix.endsWith("/p") &&
+    MAP_LAYERS.includes(prefix.slice(5, -2) as MapLayer)
   );
 }
 export const MAX_METADATA = 64 * 1024 * 1024;
@@ -158,7 +185,13 @@ export interface Manifest {
     | "objects"
   )[];
   tileLayers?: MapLayer[];
+  tilePack?: TilePackDescriptor;
+  /** Optional canonical z5 grid shard ID (e.g. "z5/17/11"). */
+  shard?: string;
   rasters?: RasterLayer[];
+  dem?: unknown;
+  transit?: unknown;
+  knowledge?: unknown;
   families?: DataFamily[];
   composition?: ArchiveComposition;
   buildingHeights?: {
@@ -197,7 +230,7 @@ export interface Block {
   length: number;
   hash: string;
   features: number;
-  codec?: "gzip";
+  codec?: BlockCodec;
   rawLength?: number;
   z?: number;
   x?: number;
@@ -238,7 +271,27 @@ export function fixedPrefixZoom(prefix: string): number | undefined {
     : undefined;
 }
 
-export function spatialAddress(key: string) {
+export interface SpatialAddress {
+  prefix: string;
+  z: number;
+  x: number;
+  y: number;
+  packed?: true;
+}
+
+export function spatialAddress(key: string): SpatialAddress | null {
+  const packedTile =
+    /^tile\/(land|water|buildings|roads|railways|peaks)\/(\d+)\/p\/(\d+)\/(\d+)$/.exec(
+      key,
+    );
+  if (packedTile)
+    return {
+      prefix: `tile/${packedTile[1]}/p`,
+      z: Number(packedTile[2]),
+      x: Number(packedTile[3]),
+      y: Number(packedTile[4]),
+      packed: true,
+    };
   const label =
     /^labels\/(\d+)\/(\d+)\/(\d+)\/(roads|pois)\/(13|14|15|16|17)$/.exec(key);
   if (label)
@@ -265,9 +318,11 @@ export interface IndexPage extends Block {
   x: number;
   y: number;
   count: number;
+  /** Content-only Merkle digest (`pageContentHash`) excluding file offsets (v4). */
+  merkleHash?: string;
 }
 export interface Header {
-  version: typeof FORMAT_VERSION;
+  version: FormatVersion;
   flags: number;
   indexOffset: number;
   fileLength: number;
@@ -275,6 +330,8 @@ export interface Header {
 export interface PackageIndex {
   header: Header;
   manifest: Manifest;
+  /** Authoritative v4 family descriptors with deterministic Merkle roots & FAM1 locations (empty for v3). */
+  families: DataFamilyV4[];
   /** Root non-spatial block descriptors. Use reader.tiles() or reader.allBlocks() for spatial blocks. */
   blocks: Block[];
   pages: IndexPage[];
@@ -288,21 +345,30 @@ const encoder = new TextEncoder();
 export function encodeHeader(
   indexOffset: number,
   fileLength: number,
-  flags = HEADER_FLAG_GZIP_INDEX,
+  flags = HEADER_FLAG_ZSTD_INDEX,
+  version: FormatVersion = FORMAT_VERSION,
 ): Uint8Array<ArrayBuffer> {
+  if (version !== LEGACY_FORMAT_VERSION && version !== FORMAT_VERSION)
+    throw new Error("Unsupported ATLAS version");
+  if (
+    (flags & ~HEADER_KNOWN_FLAGS) !== 0 ||
+    (flags & HEADER_KNOWN_FLAGS) === HEADER_KNOWN_FLAGS ||
+    (version === LEGACY_FORMAT_VERSION &&
+      (flags & HEADER_FLAG_ZSTD_INDEX) !== 0)
+  )
+    throw new Error("Unsupported ATLAS header flags");
   if (
     !Number.isSafeInteger(indexOffset) ||
     !Number.isSafeInteger(fileLength) ||
     indexOffset < HEADER_SIZE ||
     fileLength <= indexOffset ||
-    fileLength - indexOffset > MAX_METADATA ||
-    (flags & ~HEADER_FLAG_GZIP_INDEX) !== 0
+    fileLength - indexOffset > MAX_METADATA
   )
     throw new Error("Invalid ATLAS header bounds");
   const header = new Uint8Array(HEADER_SIZE);
   const view = new DataView(header.buffer);
   header.set(encoder.encode(MAGIC), 0);
-  view.setUint32(8, FORMAT_VERSION, true);
+  view.setUint32(8, version, true);
   view.setUint32(12, flags, true);
   view.setBigUint64(16, BigInt(indexOffset), true);
   view.setBigUint64(24, BigInt(fileLength), true);
@@ -317,9 +383,15 @@ export function parseHeader(bytes: Uint8Array): Header {
     throw new Error("Not an ATLAS package");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const version = view.getUint32(8, true);
-  if (version !== FORMAT_VERSION) throw new Error("Unsupported ATLAS version");
+  if (version !== LEGACY_FORMAT_VERSION && version !== FORMAT_VERSION)
+    throw new Error("Unsupported ATLAS version");
   const flags = view.getUint32(12, true);
-  if ((flags & ~HEADER_FLAG_GZIP_INDEX) !== 0)
+  if (
+    (flags & ~HEADER_KNOWN_FLAGS) !== 0 ||
+    (flags & HEADER_KNOWN_FLAGS) === HEADER_KNOWN_FLAGS ||
+    (version === LEGACY_FORMAT_VERSION &&
+      (flags & HEADER_FLAG_ZSTD_INDEX) !== 0)
+  )
     throw new Error("Unsupported ATLAS header flags");
   const indexOffset = Number(view.getBigUint64(16, true));
   const fileLength = Number(view.getBigUint64(24, true));
@@ -332,20 +404,24 @@ export function parseHeader(bytes: Uint8Array): Header {
   )
     throw new Error("Invalid ATLAS header bounds");
   return {
-    version: FORMAT_VERSION,
+    version,
     flags,
     indexOffset,
     fileLength,
   };
 }
 
-/** Decompress a v3 root index footer when HEADER_FLAG_GZIP_INDEX is set, enforcing MAX_METADATA. */
+/** Decompress a v3/v4 root index footer (zstd or gzip), enforcing MAX_METADATA. */
 export async function decodeIndex(
   header: Header,
   bytes: Uint8Array,
 ): Promise<PackageIndex> {
   if (bytes.byteLength !== header.fileLength - header.indexOffset)
     throw new Error("Truncated ATLAS index");
+  if ((header.flags & HEADER_FLAG_ZSTD_INDEX) !== 0) {
+    const raw = zstdDecompress(bytes, MAX_METADATA);
+    return parseIndex(header, raw);
+  }
   if ((header.flags & HEADER_FLAG_GZIP_INDEX) === 0)
     return parseIndex(header, bytes);
   const stream = new Blob([bytes as Uint8Array<ArrayBuffer>])
@@ -376,12 +452,15 @@ export async function decodeIndex(
   return parseIndex(header, raw);
 }
 
-/** Parse uncompressed root index JSON bytes ({ manifest, blocks, pages }). */
+/** Parse uncompressed root index JSON bytes ({ manifest, families?, blocks, pages }). */
 export function parseIndex(header: Header, bytes: Uint8Array): PackageIndex {
-  if (header.version !== FORMAT_VERSION)
+  if (
+    header.version !== LEGACY_FORMAT_VERSION &&
+    header.version !== FORMAT_VERSION
+  )
     throw new Error("Unsupported ATLAS version");
   if (
-    (header.flags & HEADER_FLAG_GZIP_INDEX) === 0 &&
+    (header.flags & HEADER_KNOWN_FLAGS) === 0 &&
     bytes.byteLength !== header.fileLength - header.indexOffset
   )
     throw new Error("Truncated ATLAS index");
@@ -389,6 +468,7 @@ export function parseIndex(header: Header, bytes: Uint8Array): PackageIndex {
     throw new Error("Invalid ATLAS index bounds");
   const root = JSON.parse(decoder.decode(bytes)) as {
     manifest?: Manifest;
+    families?: DataFamilyV4[];
     blocks?: Block[];
     pages?: IndexPage[];
   };
@@ -577,27 +657,34 @@ export function parseIndex(header: Header, bytes: Uint8Array): PackageIndex {
         ? p.z >= manifest.minZoom &&
           p.z <= manifest.maxZoom &&
           !!manifest.tileLayers?.includes(p.prefix.slice(5) as MapLayer)
-        : p.prefix.startsWith("raster/")
-          ? !!manifest.rasters?.some(
-              (r) =>
-                p.prefix === `raster/${r.id}` &&
-                p.z >= r.minZoom &&
-                p.z <= r.maxZoom,
-            )
-          : p.prefix.startsWith("members/")
-            ? p.z === 26 &&
-              !!manifest.composition?.members.some(
-                (m) => p.prefix === `members/${m.id}`,
+        : isPackedTilePrefix(p.prefix)
+          ? p.z >= manifest.minZoom &&
+            p.z <= manifest.maxZoom &&
+            !!manifest.tileLayers?.includes(p.prefix.slice(5, -2) as MapLayer)
+          : p.prefix.startsWith("raster/")
+            ? !!manifest.rasters?.some(
+                (r) =>
+                  p.prefix === `raster/${r.id}` &&
+                  p.z >= r.minZoom &&
+                  p.z <= r.maxZoom,
               )
-            : isRoutingCell(`${p.prefix}/`)
-              ? routingZoomValid(manifest, p.prefix, p.z)
-              : /^labels\/(roads|pois)\/(13|14|15|16|17)$/.test(p.prefix)
-                ? p.z === manifest.labelZoom
-                : fixedPrefixZoom(p.prefix) !== undefined
-                  ? p.z === fixedPrefixZoom(p.prefix)
-                  : /^features\/(buildings|water|railways|roads|land)$/.test(
-                      p.prefix,
-                    ) && p.z === manifest.featureZoom);
+            : p.prefix.startsWith("members/")
+              ? p.z === 26 &&
+                !!manifest.composition?.members.some(
+                  (m) => p.prefix === `members/${m.id}`,
+                )
+              : isRoutingCell(`${p.prefix}/`)
+                ? routingZoomValid(manifest, p.prefix, p.z)
+                : /^labels\/(roads|pois)\/(13|14|15|16|17)$/.test(p.prefix)
+                  ? p.z === manifest.labelZoom
+                  : fixedPrefixZoom(p.prefix) !== undefined
+                    ? p.z === fixedPrefixZoom(p.prefix)
+                    : /^features\/(buildings|water|railways|roads|land)$/.test(
+                        p.prefix,
+                      ) && p.z === manifest.featureZoom);
+    const validPageCodec =
+      p.codec === "gzip" ||
+      (header.version === FORMAT_VERSION && p.codec === "zstd");
     if (
       ![p.z, p.x, p.y, p.count].every(Number.isInteger) ||
       !validPrefixZoom ||
@@ -608,12 +695,27 @@ export function parseIndex(header: Header, bytes: Uint8Array): PackageIndex {
       p.count < 1 ||
       p.count > INDEX_PAGE_SIZE ** 2 ||
       p.rawLength! > MAX_METADATA ||
-      p.codec !== "gzip" ||
+      !validPageCodec ||
+      (p.merkleHash !== undefined && !/^[a-f0-9]{64}$/.test(p.merkleHash)) ||
       p.key !== pageKey(p.prefix, p.z, p.x, p.y) ||
       pageKeys.has(p.key)
     )
       throw new Error("Invalid ATLAS directory page");
     pageKeys.add(p.key);
+  }
+  const pagesEnd = pages.length
+    ? pages[pages.length - 1]!.offset + pages[pages.length - 1]!.length
+    : blocks.length
+      ? blocks[blocks.length - 1]!.offset + blocks[blocks.length - 1]!.length
+      : 0;
+  let families: DataFamilyV4[] = [];
+  if (header.version === FORMAT_VERSION && root.families !== undefined) {
+    validateFamiliesV4(
+      root.families,
+      pagesEnd,
+      header.indexOffset - HEADER_SIZE,
+    );
+    families = root.families;
   }
   const payloadBound = pages[0]?.offset ?? header.indexOffset - HEADER_SIZE;
   if (
@@ -634,11 +736,12 @@ export function parseIndex(header: Header, bytes: Uint8Array): PackageIndex {
       throw new Error("Transport cell directory mismatch");
   }
   const tileCount = pages
-    .filter((p) => isTilePrefix(p.prefix))
+    .filter((p) => isTilePrefix(p.prefix) || isPackedTilePrefix(p.prefix))
     .reduce((n, p) => n + p.count, 0);
   return {
     header,
     manifest,
+    families,
     blocks,
     pages,
     tileCount,
@@ -656,9 +759,13 @@ export function validateBlocks(
   const keys = new Set<string>();
   let end = 0;
   for (const block of blocks) {
+    const validCodec =
+      block.codec === undefined ||
+      block.codec === "gzip" ||
+      (header.version === FORMAT_VERSION && block.codec === "zstd");
     if (
-      (block.codec !== undefined && block.codec !== "gzip") ||
-      (block.codec === "gzip" &&
+      !validCodec ||
+      (block.codec !== undefined &&
         (!Number.isSafeInteger(block.rawLength) ||
           block.rawLength! < 0 ||
           block.rawLength! > 768 * 1024 * 1024)) ||
@@ -826,17 +933,23 @@ export function validateBlocks(
     }
     if (block.key.startsWith("tile/")) {
       const layer = tileLayer(block.key);
+      const addr = spatialAddress(block.key);
+      const isPacked = !!addr?.packed;
+      const maxCoord = isPacked ? Math.ceil(2 ** block.z! / 4) : 2 ** block.z!;
+      const expectedKey = isPacked
+        ? `tile/${layer}/${block.z}/p/${block.x}/${block.y}`
+        : `tile/${layer}/${block.z}/${block.x}/${block.y}`;
       if (
         ![block.z, block.x, block.y].every(Number.isInteger) ||
         block.z! < manifest.minZoom ||
         block.z! > manifest.maxZoom ||
         block.x! < 0 ||
         block.y! < 0 ||
-        block.x! >= 2 ** block.z! ||
-        block.y! >= 2 ** block.z! ||
+        block.x! >= maxCoord ||
+        block.y! >= maxCoord ||
         !layer ||
         !manifest.tileLayers?.includes(layer) ||
-        block.key !== `tile/${layer}/${block.z}/${block.x}/${block.y}`
+        block.key !== expectedKey
       )
         throw new Error("Invalid tile address");
     }
@@ -961,6 +1074,7 @@ export async function sha256(bytes: Uint8Array): Promise<string> {
   }
   return sha256Fallback(bytes);
 }
+registerSha256Hex(sha256);
 export function project(lon: number, lat: number): [number, number] {
   const radians =
     (Math.max(-85.05112878, Math.min(85.05112878, lat)) * Math.PI) / 180;

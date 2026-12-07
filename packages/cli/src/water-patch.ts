@@ -3,6 +3,7 @@ import { open, rm, rename, mkdtemp, type FileHandle } from "node:fs/promises";
 import { AtlasReader } from "../../format/src/reader";
 import {
   FORMAT_VERSION,
+  LEGACY_FORMAT_VERSION,
   HEADER_SIZE,
   INDEX_PAGE_SIZE,
   spatialAddress,
@@ -18,7 +19,12 @@ import {
   encodeFooter,
   type InputBlock,
 } from "../../format/src/writer";
-import { tileRecords } from "../../format/src/tiles";
+import {
+  tileMagic,
+  tileRecords,
+  transcodeTil3ToTil2,
+} from "../../format/src/tiles";
+import { DEFAULT_ZSTD_LEVEL, zstdCompress, zstdDecompress } from "../../format/src/zstd";
 const decoder = new TextDecoder(),
   encoder = new TextEncoder();
 async function write(file: FileHandle, bytes: Uint8Array, at: number) {
@@ -61,9 +67,11 @@ export class WaterPatchWriter {
   }
   private async entries(page: IndexPage) {
     const bytes = await this.stored(page);
-    const entries = JSON.parse(
-      decoder.decode(Bun.gunzipSync(bytes as Uint8Array<ArrayBuffer>)),
-    ) as Block[];
+    const inflated =
+      page.codec === "zstd"
+        ? zstdDecompress(bytes, page.rawLength!, true)
+        : Bun.gunzipSync(bytes as Uint8Array<ArrayBuffer>);
+    const entries = JSON.parse(decoder.decode(inflated)) as Block[];
     validateBlocks(
       this.reader.index.header,
       this.reader.index.manifest,
@@ -87,7 +95,11 @@ export class WaterPatchWriter {
   }
   async open() {
     const { header, manifest, pages } = this.reader.index;
-    if (header.version !== FORMAT_VERSION || !manifest.tileLayers?.includes("water"))
+    if (
+      (header.version !== FORMAT_VERSION &&
+        header.version !== LEGACY_FORMAT_VERSION) ||
+      !manifest.tileLayers?.includes("water")
+    )
       throw Error(
         "Ocean patch needs a paged archive with an independent water layer",
       );
@@ -191,11 +203,19 @@ export class WaterPatchWriter {
     if (original) {
       const stored = await this.stored(original);
       originalBytes =
-        original.codec === "gzip"
-          ? Bun.gunzipSync(stored as Uint8Array<ArrayBuffer>)
-          : stored;
+        original.codec === "zstd"
+          ? zstdDecompress(
+              stored,
+              original.rawLength ?? 64 * 1024 ** 2,
+              original.rawLength !== undefined,
+            )
+          : original.codec === "gzip"
+            ? Bun.gunzipSync(stored as Uint8Array<ArrayBuffer>)
+            : stored;
     }
-    const parts = [bytes, ...(originalBytes ? [originalBytes] : [])];
+    const parts = [bytes, ...(originalBytes ? [originalBytes] : [])].map(
+      (part) => (tileMagic(part) === "TIL3" ? transcodeTil3ToTil2(part) : part),
+    );
     let points = 0,
       length = 8;
     for (const part of parts)
@@ -264,17 +284,21 @@ export class WaterPatchWriter {
       await write(this.file, bytes, HEADER_SIZE + this.length);
       this.length += bytes.length;
     };
+    const isV4 = this.reader.index.header.version === FORMAT_VERSION;
     const leaf = async (key: string, blocks: Block[]) => {
       if (!blocks.length || blocks.length > INDEX_PAGE_SIZE ** 2)
         throw Error("Invalid water leaf size");
       blocks.sort((a, b) => a.offset - b.offset);
       const a = spatialAddress(blocks[0]!.key)!;
-      const raw = encoder.encode(JSON.stringify(blocks)),
-        bytes = Bun.gzipSync(raw);
+      const raw = encoder.encode(JSON.stringify(blocks));
+      const codec = isV4 ? ("zstd" as const) : ("gzip" as const);
+      const bytes = isV4
+        ? zstdCompress(raw, DEFAULT_ZSTD_LEVEL)
+        : Bun.gzipSync(raw);
       await append(
         {
           ...(await describeBlock(
-            { key, bytes, codec: "gzip", rawLength: raw.length },
+            { key, bytes, codec, rawLength: raw.length },
             0,
           )),
           z: a.z,
@@ -325,6 +349,7 @@ export class WaterPatchWriter {
       ],
       pages,
       this.length,
+      { version: this.reader.index.header.version },
     );
     if (footer.fileLength > this.maxBytes)
       throw Error("Water patch exceeds output budget");

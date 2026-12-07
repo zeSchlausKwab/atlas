@@ -7,7 +7,7 @@ import { PreparationStore, type PreparationRecipe } from "./preparation-store";
 
 /** Explicit semantic schema version for source-store SQLite cache keys.
  * Bump only when SQLite schema or semantic extraction changes, not on binary rebuilds. */
-export const PREPARED_SOURCE_SCHEMA_VERSION = "atlas-source-store-v4";
+export const PREPARED_SOURCE_SCHEMA_VERSION = "atlas-source-sqlite-v5";
 export const PREPARED_SOURCE_IMPLEMENTATION = new Bun.CryptoHasher("sha256")
   .update(PREPARED_SOURCE_SCHEMA_VERSION)
   .digest("hex");
@@ -46,7 +46,7 @@ export async function preparedSource(o: {
       ...(o.worldProfile ? { worldProfile: { ...o.worldProfile } } : {}),
     },
     retention: {
-      schema: "atlas-source-sqlite-v4",
+      schema: "atlas-source-sqlite-v5",
       input: JSON.parse(JSON.stringify(o.scope ?? { kind: "provided-pbf" })),
       geometry: o.worldProfile
         ? "compact-world-v1 generalized geometry; selected admin levels, major places and water; small water polygons omitted; no precise analytical geometry"

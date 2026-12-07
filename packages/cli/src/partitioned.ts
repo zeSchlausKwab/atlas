@@ -38,6 +38,7 @@ import { addPartitionedTransport } from "./transport-partitioned";
 import { ensureNativeBinary } from "../../provisioning/src/native-binary";
 import { fileHash } from "./source";
 import { AtlasReader, FileSource } from "../../format/src/reader";
+import { isZstdFrame } from "../../format/src/zstd";
 import {
   project,
   type Manifest,
@@ -364,6 +365,12 @@ export async function compilePartitioned(o: PartitionedOptions) {
       );
     if (state.completed["transport.atlas"]) {
       for (const name of [
+        "routing-v4-needed.bits",
+        "routing-v4-coordinates.bin",
+        "routing-v4-coordinates.bin.fences",
+        "routing-v4.sqlite",
+        "routing-v4.sqlite-wal",
+        "routing-v4.sqlite-shm",
         "routing-v3-needed.bits",
         "routing-v3-coordinates.bin",
         "routing-v3-coordinates.bin.fences",
@@ -694,7 +701,9 @@ export async function compilePartitioned(o: PartitionedOptions) {
                   signal.throwIfAborted();
                   let bytes: Uint8Array;
                   try {
-                    bytes = Bun.gunzipSync(data as Uint8Array<ArrayBuffer>);
+                    bytes = isZstdFrame(data)
+                      ? Bun.zstdDecompressSync(data as Uint8Array<ArrayBuffer>)
+                      : Bun.gunzipSync(data as Uint8Array<ArrayBuffer>);
                   } catch (error) {
                     throw new Error(
                       `Failed to decompress source feature ${id ?? "<unknown>"} (rowid ${rowid}): ${error instanceof Error ? error.message : String(error)}`,

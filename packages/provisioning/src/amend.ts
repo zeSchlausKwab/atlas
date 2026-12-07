@@ -7,6 +7,7 @@ import { geomDifference } from "../../spatial/src/geom";
 import { link, open, rm } from "node:fs/promises";
 import { StreamWriter } from "../../cli/src/stream-writer";
 import { AtlasReader, FileSource } from "../../format/src/reader";
+import { zstdDecompress } from "../../format/src/zstd";
 import {
   HEADER_SIZE,
   sha256,
@@ -306,9 +307,15 @@ export async function amendRouting(
         throw new Error(`Amendment source checksum mismatch: ${b.key}`);
       if (mode) {
         const raw =
-          b.codec === "gzip"
-            ? Bun.gunzipSync(bytes as Uint8Array<ArrayBuffer>)
-            : bytes;
+          b.codec === "zstd"
+            ? zstdDecompress(
+                bytes,
+                b.rawLength ?? 768 * 1024 * 1024,
+                b.rawLength !== undefined,
+              )
+            : b.codec === "gzip"
+              ? Bun.gunzipSync(bytes as Uint8Array<ArrayBuffer>)
+              : bytes;
         const magic = new TextDecoder().decode(raw.subarray(0, 4)),
           v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength),
           profile = profiles[mode]!,
