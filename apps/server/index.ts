@@ -314,15 +314,19 @@ const server = Bun.serve<DiscoveryPeerData>({
       !(embedClient && (pathname === "/api/chat" || pathname.startsWith("/api/chat/")))
     ) {
       const limit =
-        pathname === "/admin/views"
-          ? 160 * 1024
-          : /^\/admin\/maps\/[^/]+\/access(?:\/|$)/.test(pathname)
-            ? 64 * 1024
-            : /(?:^|\/)api\/(?:members\/m[0-9]{1,3}\/)?chat_tools$/.test(
-                  pathname,
-                )
-              ? 2 * 1024 * 1024
-              : 16384;
+        pathname === "/admin/fips/root-manifest" ||
+        pathname === "/admin/root-manifests" ||
+        pathname === "/admin/fips/merkle-sync-plan"
+          ? 512 * 1024
+          : pathname === "/admin/views"
+            ? 160 * 1024
+            : /^\/admin\/maps\/[^/]+\/access(?:\/|$)/.test(pathname)
+              ? 64 * 1024
+              : /(?:^|\/)api\/(?:members\/m[0-9]{1,3}\/)?chat_tools$/.test(
+                    pathname,
+                  )
+                ? 2 * 1024 * 1024
+                : 16384;
       try {
         request = new Request(request, {
           body: await limitedBody(request, limit),

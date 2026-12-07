@@ -18,6 +18,7 @@ import {
 } from "./admin-access";
 import type {
   MapDiscovery,
+  MerkleDeltaSyncPlanRequest,
   PublishRootManifestOptions,
 } from "./discovery";
 import type { MapAccessStore } from "./map-access";
@@ -256,32 +257,84 @@ export class FipsHosting {
       discovery: {
         pubkey: this.discovery.pubkey,
         relays: this.settings.relayUrls,
-        rootManifests: this.discovery.publishedRootManifests().map((e) => ({
-          id: e.id,
-          d: e.tags.find((t) => t[0] === "d")?.[1],
-          collection: e.tags.find((t) => t[0] === "collection")?.[1],
-          revision: e.tags.find((t) => t[0] === "revision")?.[1],
-          createdAt: e.created_at,
-        })),
+        v4IndexStats: this.discovery.v4BlobIndexStats(),
+        rootManifests: this.discovery.publishedRootManifests().map((e) => {
+          let shardCount = 0;
+          let familyCount = 0;
+          let shards: string[] = [];
+          let baseWorldRoot: string | undefined;
+          try {
+            const parsed = JSON.parse(e.content) as {
+              baseWorldRoot?: string;
+              shards?: Record<string, Record<string, unknown>>;
+            };
+            shards = Object.keys(parsed.shards ?? {});
+            shardCount = shards.length;
+            for (const fams of Object.values(parsed.shards ?? {})) {
+              familyCount += Object.keys(fams ?? {}).length;
+            }
+            if (typeof parsed.baseWorldRoot === "string") {
+              baseWorldRoot = parsed.baseWorldRoot;
+            }
+          } catch {
+            // Keep metadata optional if content parsing fails.
+          }
+          return {
+            id: e.id,
+            d: e.tags.find((t) => t[0] === "d")?.[1],
+            collection: e.tags.find((t) => t[0] === "collection")?.[1],
+            revision: e.tags.find((t) => t[0] === "revision")?.[1],
+            createdAt: e.created_at,
+            shardCount,
+            familyCount,
+            shards,
+            ...(baseWorldRoot ? { baseWorldRoot } : {}),
+          };
+        }),
       },
       maps: this.discovery.publishedOffers().map((m) => {
         const job = this.discovery.jobs.get(m.id);
+        const transitFeeds = Array.isArray(
+          (m.manifest.transit as { feeds?: unknown[] } | undefined)?.feeds,
+        )
+          ? ((m.manifest.transit as { feeds: Array<{ validFrom?: string; validUntil?: string }> }).feeds)
+          : [];
         return {
           id: m.id,
           name: m.manifest.name,
           root: m.hashtree!.root,
           bytes: m.bytes,
           fips: m.hashtree!.fips,
+          formatVersion: job?.families?.length ? 4 : 3,
+          directNativeFips: this.discovery.hasV4Index(m.id),
           ...(m.manifest.shard ? { shard: m.manifest.shard } : {}),
           ...(job?.families?.length
             ? {
-                families: job.families.map((f) => ({
-                  id: f.id,
-                  merkleRoot: f.merkleRoot,
-                  directoryRootHash: f.directoryRootHash,
-                  bytes: f.bytes,
-                  blockCount: f.blockCount,
-                })),
+                families: job.families.map((f) => {
+                  const prov = f.provenance as
+                    | { validFrom?: string; validUntil?: string }
+                    | undefined;
+                  const validFrom =
+                    prov?.validFrom ??
+                    (f.id.startsWith("transit:")
+                      ? transitFeeds[0]?.validFrom
+                      : undefined);
+                  const validUntil =
+                    prov?.validUntil ??
+                    (f.id.startsWith("transit:")
+                      ? transitFeeds[0]?.validUntil
+                      : undefined);
+                  return {
+                    id: f.id,
+                    merkleRoot: f.merkleRoot,
+                    directoryRootHash: f.directoryRootHash,
+                    bytes: f.bytes,
+                    blockCount: f.blockCount,
+                    ...(f.tilePack ? { tilePack: f.tilePack } : {}),
+                    ...(validFrom ? { validFrom } : {}),
+                    ...(validUntil ? { validUntil } : {}),
+                  };
+                }),
               }
             : {}),
           publication: job?.message,
@@ -320,6 +373,32 @@ export class FipsHosting {
           { event: verified.event, manifest: verified.manifest },
           { status: 201 },
         );
+      } catch (error) {
+        return Response.json({ error: String(error) }, { status: 400 });
+      }
+    }
+    if (path === "/admin/fips/merkle-sync-plan") {
+      if (!this.access(request, peer))
+        return unauthorizedResponse(this.access, request, peer, ADMIN_DENIED, true);
+      if (
+        request.method !== "POST" ||
+        !isSameOriginMutation(this.access, request) ||
+        request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !==
+          "application/json"
+      )
+        return Response.json(
+          { error: "Same-origin JSON request required" },
+          { status: 403 },
+        );
+      try {
+        const raw = await request.text();
+        if (raw.length > 512 * 1024)
+          throw new Error("Merkle sync plan request is too large");
+        const body = JSON.parse(raw) as MerkleDeltaSyncPlanRequest;
+        const plan = await this.discovery.planMerkleDeltaSync(body);
+        return Response.json(plan, {
+          headers: { "Cache-Control": "no-store" },
+        });
       } catch (error) {
         return Response.json({ error: String(error) }, { status: 400 });
       }

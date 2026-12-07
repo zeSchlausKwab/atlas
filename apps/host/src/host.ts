@@ -11,6 +11,12 @@ import { startImports } from "./host-imports";
 import { startImagery } from "./host-imagery";
 import { startDiscovery } from "./host-discovery";
 import { startFips } from "./host-fips";
+import { startRootManifests } from "./host-v4-root-manifests";
+import { startV4Importers } from "./host-v4-importers";
+import {
+  installCopyCommandHandler,
+  installValidationAriaSync,
+} from "./host-v4-helpers";
 import { startSources } from "./host-sources";
 import {
   closeAccessDrawer,
@@ -74,25 +80,42 @@ function summarizeCapabilities(caps: Set<string>): {
   if (!caps.size) {
     return {
       headline: "Ready to build",
-      detail: "Vector · Routing · Search · AI · Imagery",
+      detail: "TIL3 · Routing · Search · Terrain · POI · Transit · Imagery",
     };
   }
   const tags: string[] = [];
   if (
-    [...caps].some((c) => c.startsWith("tile:") || c === "labels")
+    [...caps].some(
+      (c) => c.startsWith("tile:") || c === "labels" || c === "vector-rendering",
+    )
   ) {
-    tags.push("Tiles");
+    tags.push("TIL3");
   }
-  if ([...caps].some((c) => c.startsWith("routing:"))) tags.push("Routing");
-  if (caps.has("search") || caps.has("reverse") || caps.has("addresses"))
+  if (
+    [...caps].some((c) => c.startsWith("routing:") || c === "transport-routing")
+  )
+    tags.push("Routing");
+  if (
+    caps.has("search") ||
+    caps.has("location-search") ||
+    caps.has("reverse") ||
+    caps.has("reverse-street") ||
+    caps.has("addresses")
+  )
     tags.push("Search");
+  if ([...caps].some((c) => c.startsWith("dem:") || c.includes("elevation") || c.includes("terrain")))
+    tags.push("DEM1");
+  if (caps.has("poi-meta") || caps.has("knowledge") || caps.has("poi-metadata"))
+    tags.push("POI1");
+  if (caps.has("transit-routing") || [...caps].some((c) => c.startsWith("transit:")))
+    tags.push("GTF1");
   if (caps.has("peak-query") || caps.has("query")) tags.push("Peaks");
   if (caps.has("ai-scene")) tags.push("AI Scene");
-  if ([...caps].some((c) => c.startsWith("raster:") || c === "imagery"))
+  if ([...caps].some((c) => c.startsWith("raster:") || c === "imagery" || c === "raster-imagery"))
     tags.push("Imagery");
   return {
     headline: `${caps.size} active`,
-    detail: tags.length ? tags.join(" · ") : "Single .atlas v3 archives",
+    detail: tags.length ? tags.join(" · ") : "Single .atlas v4 & v3 archives",
   };
 }
 
@@ -358,7 +381,7 @@ async function refreshOverview(authenticated = false) {
       );
       setText(
         document.getElementById("overview-maps-detail"),
-        `${storageSize(totalBytes)} served${privateSuffix} · .atlas v3`,
+        `${storageSize(totalBytes)} served${privateSuffix} · .atlas v4 / v3`,
       );
     } else if (health?.baseMap) {
       setText(document.getElementById("overview-maps-count"), "1 base map");
@@ -550,7 +573,7 @@ function setWorkbenchDisabled(disabled: boolean) {
   for (const input of document.querySelectorAll<
     HTMLInputElement | HTMLButtonElement | HTMLSelectElement | HTMLTextAreaElement
   >(
-    "#prepare input, #prepare select, #prepare button, #sources button, #sources select, #contribute-section input, #contribute-section select, #contribute-section button, #host-access-drawer input, #host-access-drawer textarea, #host-access-drawer select, #host-access-drawer button, #host-refresh",
+    "#prepare input, #prepare select, #prepare button, #sources button, #sources select, #contribute-section input, #contribute-section select, #contribute-section button, #host-access-drawer input, #host-access-drawer textarea, #host-access-drawer select, #host-access-drawer button, #root-manifests input, #root-manifests select, #root-manifests textarea, #root-manifests button, #host-refresh",
   )) {
     if (disabled) {
       if (!input.disabled) {
@@ -609,6 +632,7 @@ async function activateTab(tabId: string, hashId = "") {
   switch (tabId) {
     case "library":
       void runOnce("imports", () => startImports());
+      void runOnce("v4-importers", () => startV4Importers());
       break;
     case "prepare":
       void ensureBuilderPreview();
@@ -621,6 +645,7 @@ async function activateTab(tabId: string, hashId = "") {
       break;
     case "fips":
       void runOnce("fips", () => startFips());
+      void runOnce("root-manifests", () => startRootManifests());
       void runOnce("discovery", () => startDiscovery());
       void runOnce("views", () => mountDeliveryViews());
       break;
@@ -753,6 +778,8 @@ function setupAuthUi(modeLabel: string) {
 }
 
 async function start() {
+  installCopyCommandHandler();
+  installValidationAriaSync();
   setupOrientationGuide();
   setupContributeBudgetChips();
   setupOverviewPubkeyCopy();

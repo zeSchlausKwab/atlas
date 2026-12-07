@@ -62,7 +62,24 @@ import type { FeatureKind } from "../../../packages/features/src/index";
 import type { PbfPlan } from "../../../packages/provisioning/src/global-source";
 import type { SelectionScope } from "../../../packages/provisioning/src/selection";
 import type { PackageSelection } from "../../../packages/provisioning/src/selection";
-import type { PreparationJob } from "../../server/preparations";
+import type {
+  ArchiveV4FamilySummary,
+  PreparationJob,
+} from "../../server/preparations";
+import {
+  CANONICAL_Z5_QUICK_PRESETS,
+  V4_CAPABILITY_PROFILES,
+  createCopyControl,
+  describeCanonicalZ5Shard,
+  formatArchiveBadge,
+  formatDirectFipsStatus,
+  formatTilePackBadge,
+  formatValidityBadge,
+  matchV4CapabilityProfile,
+  nextCopyTargetId,
+  shortHash,
+  v4CapabilityProfile,
+} from "./host-v4-helpers";
 
 const el = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(`prepare-${id}`) as T;
@@ -87,6 +104,7 @@ let installedScope: SelectionScope | null = null,
   sourcePlan: PbfPlan | undefined;
 let storage: StorageInfo | undefined;
 let lastAutoName = "";
+let activeShard: string | undefined;
 
 type CachedChoice = {
   id: string;
@@ -443,22 +461,166 @@ function update() {
         ? "Your preserved polygon extends outside this Atlas map’s bounds. Switch back to a PBF source or draw a new area inside the blue dashed extent."
         : !closed
           ? global()
-            ? "Draw an area or use the Britain rectangle, then choose its capabilities."
+            ? "Draw an area, pick a canonical z5 shard, or use the Britain rectangle, then choose its capabilities."
             : "Draw an area inside the selected Atlas map, then choose its capabilities."
-          : `${cached() ? cachedSource()!.name : remotePbf() ? (sourcePlan?.region.name ?? "Geofabrik") : (selectedManifest()?.name ?? "Atlas")} → ${s.name || "Untitled map"} · z${s.minZoom}–${s.maxZoom} · ${s.layers.length} geometry layers · ${s.profiles.length ? s.profiles.join(" / ") + " routing" : "routing off"} · ${queries.length ? queries.join(" / ") : "search & queries off"} · ${s.featureKinds.length} selectable feature types.`;
+          : `${cached() ? cachedSource()!.name : remotePbf() ? (sourcePlan?.region.name ?? "Geofabrik") : (selectedManifest()?.name ?? "Atlas")} → ${s.name || "Untitled map"}${activeShard ? ` · shard ${activeShard}` : ""} · z${s.minZoom}–${s.maxZoom} · ${s.layers.length} geometry layers · ${s.profiles.length ? s.profiles.join(" / ") + " routing" : "routing off"} · ${queries.length ? queries.join(" / ") : "search & queries off"} · ${s.featureKinds.length} selectable feature types.`;
+    syncV4ProfileChips();
+  }
+  const shardPreviewEl = document.getElementById("prepare-shard-preview");
+  const shardClearBtn = document.getElementById(
+    "prepare-shard-clear",
+  ) as HTMLButtonElement | null;
+  const padSelect = el<HTMLSelectElement>("padding");
+  if (activeShard) {
+    const info = describeCanonicalZ5Shard(activeShard);
+    if (info && shardPreviewEl) {
+      shardPreviewEl.hidden = false;
+      shardPreviewEl.dataset.active = "true";
+      setText(
+        shardPreviewEl,
+        `Active shard ${info.shard}${info.preset ? ` (${info.preset.title})` : ""} · Bounds: ${info.boundsText} · ${info.contractText}`,
+      );
+    }
+    if (shardClearBtn) shardClearBtn.hidden = false;
+    if (padSelect.value !== "1") padSelect.value = "1";
+    padSelect.disabled = true;
+  } else {
+    padSelect.disabled = false;
+    if (shardClearBtn) shardClearBtn.hidden = true;
+    const typed = (
+      document.getElementById("prepare-shard-input") as HTMLInputElement | null
+    )?.value.trim();
+    const typedInfo = typed ? describeCanonicalZ5Shard(typed) : null;
+    if (shardPreviewEl) {
+      if (typedInfo) {
+        shardPreviewEl.hidden = false;
+        shardPreviewEl.dataset.active = "false";
+        setText(
+          shardPreviewEl,
+          `Preview ${typedInfo.shard}${typedInfo.preset ? ` (${typedInfo.preset.title})` : ""} · Bounds: ${typedInfo.boundsText} · Click Apply z5 shard to lock polygon & paddingCells: 1.`,
+        );
+      } else {
+        shardPreviewEl.hidden = true;
+        shardPreviewEl.dataset.active = "false";
+        setText(shardPreviewEl, "");
+      }
+    }
+  }
+  for (const chip of document.querySelectorAll<HTMLButtonElement>(
+    "#prepare-shard-presets button[data-shard]",
+  )) {
+    chip.setAttribute("aria-pressed", String(chip.dataset.shard === activeShard));
   }
   el("area").textContent = closed
     ? outOfBounds
       ? `${points.length} corners · outside selected Atlas bounds`
-      : `${points.length} corners · area ready`
+      : activeShard
+        ? `Canonical shard ${activeShard} · exact z5 grid cell ready (paddingCells: 1)`
+        : `${points.length} corners · area ready`
     : mode === "rect"
       ? `Click ${points.length ? "the opposite" : "the first"} corner of your rectangle.`
       : mode === "polygon"
         ? `${points.length} corners · click to add, then Finish polygon.`
-        : "Choose Rectangle or Polygon to draw an area.";
+        : "Choose Rectangle, Polygon, or a Canonical z5 Shard to define an area.";
   renderStorage();
   for (const k of ["rect", "polygon"])
     el(k).setAttribute("aria-pressed", String(mode === k));
+}
+
+function syncV4ProfileChips() {
+  const container = document.getElementById("prepare-v4-profiles");
+  if (!container) return;
+  const enabledKeys = new Set<string>();
+  const checkedKeys = new Set<string>();
+  for (const [k, input] of fields) {
+    if (!input.disabled) {
+      enabledKeys.add(k);
+      if (input.checked) checkedKeys.add(k);
+    }
+  }
+  const matched = matchV4CapabilityProfile(checkedKeys, enabledKeys);
+  for (const btn of container.querySelectorAll<HTMLButtonElement>(
+    "button[data-v4-profile]",
+  )) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.v4Profile === matched));
+  }
+}
+
+function applyV4CapabilityProfile(profileId: string) {
+  const profile = v4CapabilityProfile(profileId);
+  if (!profile) return;
+  for (const [key, input] of fields) {
+    input.checked =
+      !input.disabled &&
+      (profile.fields === "all" || profile.fields.includes(key));
+  }
+  const current = scope();
+  const minZoom = activeShard
+    ? Math.max(current.minZoom, 5)
+    : current.minZoom;
+  el<HTMLInputElement>("min").value = String(minZoom);
+  el<HTMLInputElement>("max").value = String(
+    Math.max(minZoom, Math.min(current.maxZoom, profile.maxZoom)),
+  );
+  el<HTMLSelectElement>("padding").value = String(profile.paddingCells);
+  el<HTMLInputElement>("compact-world").checked = false;
+  el<HTMLSelectElement>("boundary-depth").value = "";
+  el<HTMLSelectElement>("preset").value = profile.presetFallback;
+  el("message").textContent =
+    `Applied ${profile.label} profile. ${profile.subtitle}.`;
+  update();
+}
+
+function applyCanonicalZ5Shard(rawShard: string): boolean {
+  const info = describeCanonicalZ5Shard(rawShard);
+  if (!info) {
+    const msg =
+      "Enter a valid canonical z5 shard ID (for example z5/17/11, with x and y from 0 to 31).";
+    el("message").textContent = msg;
+    reportHostError(msg, "Canonical z5 shard");
+    return false;
+  }
+  activeShard = info.shard;
+  points = structuredClone(info.polygon);
+  closed = true;
+  mode = null;
+  const shardInput = document.getElementById(
+    "prepare-shard-input",
+  ) as HTMLInputElement | null;
+  if (shardInput) {
+    shardInput.value = info.shard;
+    shardInput.setAttribute("aria-invalid", "false");
+  }
+  const current = scope();
+  const minInput = el<HTMLInputElement>("min");
+  const maxInput = el<HTMLInputElement>("max");
+  minInput.value = String(
+    Math.max(current.minZoom, Math.min(current.maxZoom, info.minZoom)),
+  );
+  maxInput.value = String(
+    Math.max(Number(minInput.value), Math.min(current.maxZoom, info.maxZoom)),
+  );
+  el<HTMLSelectElement>("padding").value = String(info.paddingCells);
+
+  const nameInput = el<HTMLInputElement>("name");
+  const currentName = nameInput.value.trim();
+  const nextShardName = info.preset
+    ? `Shard ${info.shard} · ${info.preset.title}`
+    : `Shard ${info.shard}`;
+  if (
+    !currentName ||
+    currentName === lastAutoName ||
+    currentName.startsWith("Shard z5/")
+  ) {
+    nameInput.value = nextShardName;
+    lastAutoName = nextShardName;
+  }
+
+  preview?.fitArea(info.bounds);
+  el("message").textContent =
+    `Selected canonical shard ${info.shard} (${info.boundsText}) with deterministic paddingCells: ${info.paddingCells}.`;
+  update();
+  return true;
 }
 
 function finish() {
@@ -483,12 +645,17 @@ function finish() {
 }
 
 function clear() {
+  activeShard = undefined;
+  const shardInput = document.getElementById(
+    "prepare-shard-input",
+  ) as HTMLInputElement | null;
+  if (shardInput) shardInput.value = "";
   points = [];
   mode = null;
   closed = false;
   update();
   el("message").textContent = global()
-    ? "Draw an area or use the Britain rectangle. Choose capabilities before starting."
+    ? "Draw an area, pick a canonical z5 shard, or use the Britain rectangle. Choose capabilities before starting."
     : "Draw an area within this Atlas map. Only its available data can be included.";
 }
 
@@ -703,6 +870,12 @@ function createLibraryCard(item: JobCardState): HTMLElement {
     text("span", "", "state-badge"),
   );
   heading.append(text("h3", ""), badges);
+  const v4Strip = text("div", "", "card-v4-strip");
+  const formatBadge = text("span", "", "v4-format-badge");
+  const shardBadge = text("span", "", "v4-shard-badge");
+  shardBadge.hidden = true;
+  const fipsBadge = text("span", "", "v4-fips-badge");
+  v4Strip.append(formatBadge, shardBadge, fipsBadge);
   const workspaceNote = text("p", "", "quiet card-workspace-note");
   const sourceNote = text("p", "", "quiet card-source-note");
   const stats = text("p", "", "card-stats");
@@ -712,8 +885,15 @@ function createLibraryCard(item: JobCardState): HTMLElement {
   const retentionHost = text("div", "", "card-retention-host");
   const capHost = text("div", "", "card-capability-host");
 
+  const familyDetails = document.createElement("details");
+  familyDetails.className = "card-families-details v4-accordion";
+  familyDetails.hidden = true;
+  const familySummary = text("summary", "Family Merkle Roots");
+  const familyList = text("div", "", "v4-family-list");
+  familyDetails.append(familySummary, familyList);
+
   const details = document.createElement("details");
-  details.className = "card-manifest-details";
+  details.className = "card-manifest-details v4-accordion";
   const manifestPre = text("pre", "");
   details.append(text("summary", "Package manifest"), manifestPre);
 
@@ -739,6 +919,7 @@ function createLibraryCard(item: JobCardState): HTMLElement {
 
   card.append(
     heading,
+    v4Strip,
     workspaceNote,
     sourceNote,
     stats,
@@ -747,11 +928,64 @@ function createLibraryCard(item: JobCardState): HTMLElement {
     links,
     retentionHost,
     capHost,
+    familyDetails,
     details,
     select,
     actions,
   );
   return card;
+}
+
+function renderFamilyMerkleList(
+  container: HTMLElement,
+  jobId: string,
+  families: readonly ArchiveV4FamilySummary[],
+) {
+  container.replaceChildren();
+  for (const fam of families) {
+    const row = text("div", "", "v4-family-row");
+    const header = text("div", "", "v4-family-row-head");
+    const idTag = text("code", fam.id, "v4-family-id");
+    const metrics = text(
+      "span",
+      `${bytes(fam.bytes)} · ${fam.blockCount.toLocaleString()} ${fam.blockCount === 1 ? "block" : "blocks"}`,
+      "v4-family-metrics",
+    );
+    header.append(idTag, metrics);
+
+    const rootLine = text("div", "", "v4-family-root-line");
+    const rootLabel = text("span", "merkleRoot", "v4-family-root-label");
+    const hashId = nextCopyTargetId(`fam-root-${jobId.slice(0, 8)}`);
+    const hashCode = text("code", shortHash(fam.merkleRoot, 12, 8), "v4-family-hash");
+    hashCode.id = hashId;
+    hashCode.title = fam.merkleRoot;
+    hashCode.dataset.copyValue = fam.merkleRoot;
+    const copyControl = createCopyControl(
+      hashId,
+      `Copy ${fam.id} Merkle root`,
+    );
+    rootLine.append(rootLabel, hashCode, copyControl);
+
+    const pills = text("div", "", "v4-family-pills");
+    const packLabel = formatTilePackBadge(fam.tilePack);
+    if (packLabel) {
+      const tp = text("span", `TPK1 ${packLabel}`, "v4-meta-chip v4-chip-pack");
+      pills.append(tp);
+    }
+    const validity = formatValidityBadge(fam.validUntil);
+    if (validity) {
+      const vp = text("span", validity.text, "v4-meta-chip v4-chip-validity");
+      vp.dataset.validity = validity.state;
+      pills.append(vp);
+    }
+    if (fam.encoding) {
+      pills.append(text("span", fam.encoding, "v4-meta-chip v4-chip-codec"));
+    }
+
+    row.append(header, rootLine);
+    if (pills.childElementCount > 0) row.append(pills);
+    container.append(row);
+  }
 }
 
 function updateLibraryCard(card: HTMLElement, item: JobCardState) {
@@ -769,6 +1003,62 @@ function updateLibraryCard(card: HTMLElement, item: JobCardState) {
       accessBadge.dataset.visibility = info.visibility;
     }
     setText(accessBadge, info.text);
+  }
+
+  const archiveMeta = job.archiveMeta;
+  const fmtBadge = card.querySelector<HTMLElement>(".v4-format-badge");
+  if (fmtBadge) {
+    const fmt = formatArchiveBadge(archiveMeta, m);
+    fmtBadge.dataset.format = fmt.isV4 ? "v4" : "v3";
+    fmtBadge.title = fmt.detail;
+    setText(fmtBadge, fmt.text);
+  }
+  const shardId = archiveMeta?.shard ?? m.shard ?? job.shard;
+  const shardBadge = card.querySelector<HTMLElement>(".v4-shard-badge");
+  if (shardBadge) {
+    shardBadge.hidden = !shardId;
+    if (shardId) {
+      shardBadge.title = `Canonical z5 grid shard ${shardId}`;
+      setText(shardBadge, shardId);
+    }
+  }
+  const fipsBadge = card.querySelector<HTMLElement>(".v4-fips-badge");
+  if (fipsBadge) {
+    const fipsInfo = formatDirectFipsStatus(archiveMeta, job.served !== false);
+    fipsBadge.dataset.tone = fipsInfo.tone;
+    setText(fipsBadge, fipsInfo.text);
+  }
+
+  const familyDetails = card.querySelector<HTMLDetailsElement>(
+    ".card-families-details",
+  );
+  if (familyDetails) {
+    const families = archiveMeta?.families ?? [];
+    familyDetails.hidden = families.length === 0;
+    if (families.length > 0) {
+      setText(
+        familyDetails.querySelector("summary"),
+        `Family Merkle Roots · ${families.length} ${families.length === 1 ? "family" : "families"}`,
+      );
+      const famSig = JSON.stringify(
+        families.map((f) => [
+          f.id,
+          f.merkleRoot,
+          f.bytes,
+          f.blockCount,
+          f.tilePack,
+          f.validUntil,
+        ]),
+      );
+      if (familyDetails.dataset.sig !== famSig) {
+        familyDetails.dataset.sig = famSig;
+        renderFamilyMerkleList(
+          familyDetails.querySelector<HTMLElement>(".v4-family-list")!,
+          job.id,
+          families,
+        );
+      }
+    }
   }
 
   const wsNote = card.querySelector<HTMLElement>(".card-workspace-note")!;
@@ -1654,6 +1944,77 @@ export async function startBuilder(options: { lazyPreview?: boolean } = {}) {
     presetSelect.append(groupEl);
   }
   presetSelect.append(new Option("Custom selection", "custom"));
+  const v4ProfilesHost = document.getElementById("prepare-v4-profiles");
+  if (v4ProfilesHost) {
+    v4ProfilesHost.replaceChildren();
+    for (const profile of V4_CAPABILITY_PROFILES) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "v4-profile-chip";
+      btn.dataset.v4Profile = profile.id;
+      btn.setAttribute("aria-pressed", "false");
+      btn.title = profile.subtitle;
+      const titleSpan = text("strong", profile.label);
+      const subSpan = text("small", profile.subtitle);
+      btn.append(titleSpan, subSpan);
+      btn.onclick = () => applyV4CapabilityProfile(profile.id);
+      v4ProfilesHost.append(btn);
+    }
+  }
+
+  const shardPresetsHost = document.getElementById("prepare-shard-presets");
+  if (shardPresetsHost) {
+    shardPresetsHost.replaceChildren();
+    for (const preset of CANONICAL_Z5_QUICK_PRESETS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "shard-preset-chip";
+      btn.dataset.shard = preset.shard;
+      btn.setAttribute("aria-pressed", "false");
+      btn.title = preset.regionNote;
+      const code = text("code", preset.shard);
+      const name = text("span", preset.title);
+      btn.append(code, name);
+      btn.onclick = () => applyCanonicalZ5Shard(preset.shard);
+      shardPresetsHost.append(btn);
+    }
+  }
+
+  const shardInput = document.getElementById(
+    "prepare-shard-input",
+  ) as HTMLInputElement | null;
+  const shardApply = document.getElementById(
+    "prepare-shard-apply",
+  ) as HTMLButtonElement | null;
+  const shardClear = document.getElementById(
+    "prepare-shard-clear",
+  ) as HTMLButtonElement | null;
+  if (shardInput) {
+    shardInput.addEventListener("input", () => {
+      if (activeShard && shardInput.value.trim() !== activeShard) {
+        activeShard = undefined;
+      }
+      update();
+    });
+    shardInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        applyCanonicalZ5Shard(shardInput.value);
+      }
+    });
+  }
+  if (shardApply && shardInput) {
+    shardApply.onclick = () => applyCanonicalZ5Shard(shardInput.value);
+  }
+  if (shardClear) {
+    shardClear.onclick = () => {
+      activeShard = undefined;
+      if (shardInput) shardInput.value = "";
+      el("message").textContent =
+        "Cleared canonical z5 shard lock. Draw or adjust a custom polygon above.";
+      update();
+    };
+  }
   initialized = true;
   configureSource(false);
   setupDeletion();
@@ -1673,6 +2034,7 @@ export async function startBuilder(options: { lazyPreview?: boolean } = {}) {
       if (previewLoaded) await switchPreview();
     };
   el("britain").onclick = () => {
+    activeShard = undefined;
     points = [
       [-8.5, 49.75],
       [2, 49.75],
@@ -1689,6 +2051,7 @@ export async function startBuilder(options: { lazyPreview?: boolean } = {}) {
   };
   for (const k of ["rect", "polygon"] as const)
     el(k).onclick = () => {
+      activeShard = undefined;
       mode = k;
       points = [];
       closed = false;
@@ -1718,6 +2081,7 @@ export async function startBuilder(options: { lazyPreview?: boolean } = {}) {
       reportHostError(msg, "Area drawing");
       return;
     }
+    activeShard = undefined;
     points = [
       [w, south],
       [e, south],
@@ -1734,6 +2098,7 @@ export async function startBuilder(options: { lazyPreview?: boolean } = {}) {
       return;
     }
     if (preset.world) {
+      activeShard = undefined;
       const planet = cachedSources.find((s) => s.kind === "planet");
       if (planet) {
         document.querySelector<HTMLInputElement>(
@@ -1784,6 +2149,7 @@ export async function startBuilder(options: { lazyPreview?: boolean } = {}) {
     try {
       await request("/admin/preparations", {
         ...selection(),
+        ...(activeShard ? { shard: activeShard } : {}),
         ...(atlasSource() ? { sourceAtlasId: atlasSource()!.id } : {}),
         ...(cached()
           ? {
@@ -1886,6 +2252,7 @@ export async function startBuilder(options: { lazyPreview?: boolean } = {}) {
         if (oceanField && !oceanField.disabled) oceanField.checked = true;
       }
 
+      activeShard = undefined;
       points = structuredClone(req.polygon);
       closed = true;
       mode = null;

@@ -45,8 +45,8 @@
           <h1>From source to served map.</h1>
         </div>
         <p>
-          Build single-file .atlas v3 packages, manage public or private
-          delivery, and coordinate multi-chunk coverage.
+          Build single-file .atlas v4 packages (dual-read v3 compatible), manage
+          public or private delivery, and coordinate canonical z5 shards.
         </p>
       </div>
       <nav class="host-section-nav" aria-label="Host console sections">
@@ -158,7 +158,7 @@
             <span class="overview-stat-label">Capabilities</span>
             <strong id="overview-caps-summary">—</strong>
             <span id="overview-caps-detail" class="overview-stat-sub"
-              >Single .atlas v3 archives</span
+              >Single .atlas v4 &amp; v3 archives</span
             >
           </div>
           <div class="overview-cta">
@@ -211,12 +211,13 @@
                 </svg>
               </div>
               <div>
-                <h2>Single <code>.atlas</code> v3 Files</h2>
+                <h2>Single <code>.atlas</code> v4 Files</h2>
                 <p>
-                  Self-verifying archives bundle vector tiles, MLD routing &amp;
-                  matrix graphs, search, reverse, peaks, AI scenes, and raster
-                  imagery in one portable file. NVMe/NAS checkpoints safely
-                  resume multi-hour builds.
+                  Self-verifying <code>zstd</code> archives with family-rooted
+                  Merkle trees, <code>TIL3</code>/<code>TPK1</code> tiles, MLD
+                  routing, search, plus optional <code>DEM1</code> terrain,
+                  <code>POI1</code> knowledge, WebP/AVIF COG imagery, and
+                  <code>GTF1</code> transit. Dual-read compatible with v3.
                 </p>
               </div>
             </article>
@@ -242,9 +243,10 @@
                 <h2>Public or Private Sovereignty</h2>
                 <p>
                   Serve openly or restrict per-map access at the transport layer
-                  without encrypting <code>.atlas</code> v3. Deliver over
-                  DNS-less FIPS mesh, direct HTTPS, and local/offline Blossom
-                  mirrors with spatial Nostr discovery.
+                  without encrypting <code>.atlas</code> v4. Deliver exact
+                  SHA-256 blocks directly over native FIPS (no Hashtree DB),
+                  direct HTTPS, or Blossom with signed <code>kind:30065</code>
+                  root manifests.
                 </p>
               </div>
             </article>
@@ -270,10 +272,10 @@
               <div>
                 <h2>Community Patchwork &amp; Contribution</h2>
                 <p>
-                  Multi-chunk federation stitches adjacent regional maps across
-                  independent hosts. Dedicate spare disk space in the Volunteer
-                  Planner to mirror fragile 1-host chunks or build
-                  <code>z11</code>-aligned gap regions.
+                  Canonical <code>z5</code> shards produce identical family
+                  Merkle roots across independent builders for trustless peer
+                  striping and Merkle delta-sync mirroring. Dedicate spare disk
+                  space in the Volunteer Planner to strengthen coverage.
                 </p>
               </div>
             </article>
@@ -406,10 +408,12 @@
         </p>
         <div class="host-import-guide">
           <div data-accent="cobalt">
-            <h3>Existing .atlas v3</h3>
+            <h3>Existing .atlas v4 / v3</h3>
             <p>
-              Vector tiles, routing, matrix, search, peaks, AI scenes, and
-              imagery stay intact. Verified before serving.
+              Vector tiles (<code>TIL3</code>/<code>TPK1</code>), routing,
+              search, <code>DEM1</code> terrain, <code>POI1</code> knowledge,
+              WebP COG imagery, and <code>GTF1</code> transit stay intact and
+              verify before serving.
             </p>
           </div>
           <div data-accent="cyan">
@@ -451,6 +455,26 @@
           <a href="#builds">Builds &amp; checkpoints</a>. Your original files
           remain on your computer.
         </p>
+
+        <section
+          id="v4-importers"
+          class="v4-importers"
+          aria-labelledby="v4-importers-title"
+        >
+          <div class="host-list-heading">
+            <h3 id="v4-importers-title">Optional ATLAS v4 family builders</h3>
+            <span class="eyebrow">INDEPENDENT MERKLE-ROOTED FAMILIES</span>
+          </div>
+          <p class="quiet v4-importers-lead">
+            Every optional v4 family compiles into its own standalone
+            <code>.atlas</code> v4 archive with an independent
+            <code>FAM1</code> Merkle root. Build any family below and upload the
+            resulting <code>.atlas</code> in Quick Import above — clients
+            compose it dynamically over your OSM shards with zero monolithic
+            rebuilds.
+          </p>
+          <div id="v4-importers-grid" class="v4-importers-grid"></div>
+        </section>
       </section>
 
       <!-- TAB 2 SECTIONS: Prepare from PBF, Imagery, and PBF Source Cache -->
@@ -592,8 +616,72 @@
               ><button id="prepare-view" type="button">Use visible area</button>
             </div>
             <p id="prepare-area" role="status">
-              Choose Rectangle or Polygon to draw an area.
+              Choose Rectangle, Polygon, or a Canonical z5 Shard to define an
+              area.
             </p>
+            <section
+              id="prepare-shard-panel"
+              class="prepare-shard-panel"
+              aria-labelledby="prepare-shard-title"
+            >
+              <div class="prepare-shard-head">
+                <span class="eyebrow">CANONICAL z5 GRID SHARD</span>
+                <h3 id="prepare-shard-title">
+                  Deterministic <code>z5/x/y</code> cell
+                </h3>
+              </div>
+              <p class="quiet">
+                Pick a canonical <code>z5</code> shard alongside custom polygons
+                so independent builders produce identical family Merkle roots
+                with deterministic <code>paddingCells: 1</code> routing seams.
+              </p>
+              <div class="prepare-shard-input-row">
+                <div class="host-field prepare-shard-field">
+                  <label for="prepare-shard-input">Canonical z5 shard ID</label>
+                  <span id="prepare-shard-hint" class="field-hint"
+                    >Format: z5/x/y (0–31), e.g. z5/17/11</span
+                  >
+                  <input
+                    id="prepare-shard-input"
+                    type="text"
+                    placeholder="z5/17/11"
+                    pattern="^z5\/([0-9]|[12][0-9]|3[01])\/([0-9]|[12][0-9]|3[01])$"
+                    aria-describedby="prepare-shard-hint"
+                    data-error="prepare-shard-error"
+                    spellcheck="false"
+                    autocomplete="off"
+                  />
+                  <div id="prepare-shard-error" class="field-error">
+                    Error: Enter a canonical shard ID in the format z5/x/y where
+                    x and y are integers from 0 to 31 (for example z5/17/11).
+                  </div>
+                </div>
+                <div class="prepare-shard-btns">
+                  <button
+                    id="prepare-shard-apply"
+                    type="button"
+                    class="host-primary-inline"
+                  >
+                    Apply z5 shard
+                  </button>
+                  <button id="prepare-shard-clear" type="button" hidden>
+                    Use custom polygon
+                  </button>
+                </div>
+              </div>
+              <div
+                id="prepare-shard-presets"
+                class="prepare-shard-presets"
+                role="group"
+                aria-label="Quick Central Europe z5 shard presets"
+              ></div>
+              <p
+                id="prepare-shard-preview"
+                class="prepare-shard-preview"
+                role="status"
+                hidden
+              ></p>
+            </section>
             <p class="quiet">
               Pan and zoom to your area. Rectangle: click two opposite corners.
               Polygon: click corners, then Finish polygon or Enter. Escape stops
@@ -631,6 +719,15 @@
             <label class="host-field"
               >Map name<input id="prepare-name" required maxlength="80"
             /></label>
+            <div class="v4-profile-picker">
+              <span class="v4-profile-label">Quick v4 capability profiles</span>
+              <div
+                id="prepare-v4-profiles"
+                class="v4-profile-chips"
+                role="group"
+                aria-label="ATLAS v4 capability profiles"
+              ></div>
+            </div>
             <label class="host-field"
               >Start with a preset<select
                 id="prepare-preset"
@@ -1513,6 +1610,225 @@
         </p>
       </section>
 
+      <section
+        id="root-manifests"
+        class="v4-root-manifests"
+        aria-labelledby="root-manifests-title"
+      >
+        <div class="host-list-heading">
+          <div>
+            <p class="eyebrow">KIND 30065 · TRUSTED AUTHORITY + TRUSTLESS STRIPING</p>
+            <h2 id="root-manifests-title">
+              Snapshot Root Manifests &amp; Merkle Delta-Sync
+            </h2>
+          </div>
+          <div class="host-actions">
+            <a href="/root-manifests" target="_blank" rel="noopener"
+              >GET /root-manifests ↗</a
+            >
+            <button id="rm-refresh" type="button">Refresh manifests</button>
+          </div>
+        </div>
+        <p class="quiet">
+          Sign replaceable <code>kind:30065</code> Snapshot Root Manifests to
+          pin canonical <code>z5</code> family Merkle roots. Clients verify
+          roots against trusted manifests and stripe verified blocks from any
+          FIPS peer announcing matching <code>family-root</code> tags.
+        </p>
+
+        <div class="v4-rm-grid">
+          <article class="fips-card v4-rm-card">
+            <h3>Publish Root Manifest (<code>kind:30065</code>)</h3>
+            <form id="rm-publish-form" class="v4-rm-form" novalidate>
+              <div class="host-field">
+                <label for="rm-collection">Collection name</label>
+                <span id="rm-collection-hint" class="field-hint"
+                  >Lowercase slug (a–z, 0–9, ._-), e.g. europe or dach</span
+                >
+                <input
+                  id="rm-collection"
+                  type="text"
+                  required
+                  value="europe"
+                  pattern="^[a-z0-9][a-z0-9._-]{0,63}$"
+                  aria-describedby="rm-collection-hint"
+                  data-error="rm-collection-error"
+                  spellcheck="false"
+                  autocomplete="off"
+                />
+                <div id="rm-collection-error" class="field-error">
+                  Error: Enter a lowercase collection slug starting with a
+                  letter or digit (e.g. europe, dach, austria).
+                </div>
+              </div>
+
+              <div class="host-field">
+                <label for="rm-revision">Snapshot revision</label>
+                <span id="rm-revision-hint" class="field-hint"
+                  >Release tag (letters, digits, ._-), e.g. 2026-12</span
+                >
+                <input
+                  id="rm-revision"
+                  type="text"
+                  required
+                  pattern="^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
+                  aria-describedby="rm-revision-hint"
+                  data-error="rm-revision-error"
+                  spellcheck="false"
+                  autocomplete="off"
+                />
+                <div id="rm-revision-error" class="field-error">
+                  Error: Enter a revision tag such as 2026-12 or 2026-12-07.
+                </div>
+              </div>
+
+              <div class="host-field">
+                <label for="rm-base-world">Compact World base root (optional)</label>
+                <span id="rm-base-world-hint" class="field-hint"
+                  >Optional 64-character lowercase hex SHA-256 of baseWorldRoot</span
+                >
+                <input
+                  id="rm-base-world"
+                  type="text"
+                  placeholder="64 lowercase hex characters (optional)"
+                  pattern="^[a-f0-9]{64}$"
+                  aria-describedby="rm-base-world-hint"
+                  data-error="rm-base-world-error"
+                  spellcheck="false"
+                  autocomplete="off"
+                />
+                <div id="rm-base-world-error" class="field-error">
+                  Error: Enter exactly 64 lowercase hexadecimal characters, or
+                  leave blank.
+                </div>
+              </div>
+
+              <fieldset class="v4-rm-shard-fieldset">
+                <legend>Hosted v4 canonical z5 shards</legend>
+                <div id="rm-shard-choices" class="v4-rm-shard-choices">
+                  <p class="quiet">Loading hosted v4 shards…</p>
+                </div>
+              </fieldset>
+
+              <div class="host-actions">
+                <button
+                  id="rm-publish-btn"
+                  type="submit"
+                  class="host-primary-inline"
+                  disabled
+                >
+                  Sign &amp; publish kind:30065 manifest ↗
+                </button>
+              </div>
+              <p id="rm-publish-status" class="quiet" role="status"></p>
+            </form>
+          </article>
+
+          <div class="v4-rm-right-col">
+            <article class="fips-card v4-rm-card">
+              <h3>Published Snapshot Root Manifests</h3>
+              <div id="rm-published-list" class="v4-rm-published-list">
+                <p class="quiet">Loading signed root manifests…</p>
+              </div>
+            </article>
+
+            <article class="fips-card v4-rm-card">
+              <h3>Active <code>family-root</code> Ads (<code>kind:30064</code>)</h3>
+              <div id="rm-family-ads" class="v4-rm-family-ads">
+                <p class="quiet">Checking advertised family roots…</p>
+              </div>
+            </article>
+          </div>
+        </div>
+
+        <article id="merkle-sync-card" class="fips-card v4-merkle-sync-card">
+          <div class="v4-ms-head">
+            <div>
+              <p class="eyebrow">BLOCK-LEVEL ZERO-COPY MIRRORING</p>
+              <h3>Merkle Delta-Sync Status &amp; Planner</h3>
+            </div>
+          </div>
+          <p id="ms-stats" class="v4-ms-stats" role="status">
+            Checking local v4 SHA-256 block index…
+          </p>
+          <p class="quiet">
+            Compare any local <code>.atlas</code> v4 archive against a signed
+            <code>kind:30065</code> Root Manifest shard via
+            <code>packages/acquisition/src/merkle-sync.ts</code>. Unchanged
+            families copy locally with zero network transfer; modified families
+            reuse ~85–95% of unchanged <code>sha256</code> blocks across monthly
+            OSM updates while static <code>DEM1</code>/imagery families stay
+            100% reused.
+          </p>
+          <form id="ms-plan-form" class="v4-ms-form" novalidate>
+            <div class="v4-ms-grid">
+              <label class="host-field" for="ms-local-map"
+                ><span>Local v4 archive (previous revision)</span>
+                <select id="ms-local-map"></select>
+              </label>
+              <label class="host-field" for="ms-target-manifest"
+                ><span>Target signed kind:30065 manifest</span>
+                <select id="ms-target-manifest"></select>
+              </label>
+              <div class="host-field">
+                <label for="ms-target-shard">Target z5 shard</label>
+                <span id="ms-shard-hint" class="field-hint"
+                  >Format: z5/x/y (0–31)</span
+                >
+                <input
+                  id="ms-target-shard"
+                  type="text"
+                  list="ms-shard-suggestions"
+                  placeholder="z5/17/11"
+                  required
+                  pattern="^z5\/([0-9]|[12][0-9]|3[01])\/([0-9]|[12][0-9]|3[01])$"
+                  aria-describedby="ms-shard-hint"
+                  data-error="ms-shard-error"
+                  spellcheck="false"
+                  autocomplete="off"
+                />
+                <div id="ms-shard-error" class="field-error">
+                  Error: Enter a canonical shard ID in the format z5/x/y (0–31).
+                </div>
+                <datalist id="ms-shard-suggestions"></datalist>
+              </div>
+            </div>
+            <div id="ms-remote-json-wrap" class="host-field" hidden>
+              <label for="ms-remote-json"
+                >Remote signed kind:30065 Nostr event JSON</label
+              >
+              <textarea
+                id="ms-remote-json"
+                rows="4"
+                spellcheck="false"
+                placeholder='{"kind":30065,"pubkey":"...","tags":[...],"content":"...","sig":"..."}'
+              ></textarea>
+            </div>
+            <div class="host-actions">
+              <button
+                id="ms-plan-btn"
+                type="submit"
+                class="host-primary-inline"
+              >
+                Analyze Merkle delta ↗
+              </button>
+            </div>
+          </form>
+          <div id="ms-plan-result" class="v4-ms-result" aria-live="polite"></div>
+          <details class="v4-accordion v4-ms-guide">
+            <summary>Host-to-host Merkle delta-sync workflow (merkleSyncArchive)</summary>
+            <p class="quiet">
+              Mirroring scripts call
+              <code>merkleSyncArchive({ previousPath, outputPath, manifest, families: remoteTargetsFromRootManifest(verified, shard), fetchBlob })</code>
+              from <code>packages/acquisition/src/merkle-sync.ts</code>. Every
+              <code>FAM1</code>, <code>PAG1</code>, and payload block is
+              verified by SHA-256 and <code>merkleRoot</code> before atomic
+              rename.
+            </p>
+          </details>
+        </article>
+      </section>
+
       <section id="discovery" class="host-discovery-card">
         <div class="host-list-heading">
           <h2>Nostr discovery &amp; Hashtree publication</h2>
@@ -1715,6 +2031,9 @@
           <a href="/catalog" target="_blank" rel="noopener">GET /catalog ↗</a>
           <a href="/discovery" target="_blank" rel="noopener"
             >GET /discovery ↗</a
+          >
+          <a href="/root-manifests" target="_blank" rel="noopener"
+            >GET /root-manifests ↗</a
           >
           <a href="/fips-status.json" target="_blank" rel="noopener"
             >GET /fips-status.json ↗</a

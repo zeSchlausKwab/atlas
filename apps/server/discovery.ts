@@ -51,6 +51,7 @@ import {
 } from "../../packages/provisioning/src/shards";
 import {
   openV4ArchiveBlobIndex,
+  remoteTargetsFromRootManifest,
   type V4ArchiveBlobIndex,
 } from "../../packages/acquisition/src/merkle-sync";
 import { parseViewRecipe } from "../../packages/views/src/index";
@@ -107,6 +108,55 @@ export interface PublishRootManifestOptions {
   expiration?: number;
   /** Whether to publish to configured external discovery relays (default: true). */
   publish?: boolean;
+}
+
+export interface MerkleDeltaSyncPlanRequest {
+  /** Optional local hosted v4 map ID to reuse SHA-256 blocks from. */
+  previousMapId?: string;
+  /** Published root manifest key `"<collection>/<revision>"` on this host. */
+  manifestKey?: string;
+  /** Optional signed `kind:30065` event object (used when comparing against a remote manifest). */
+  manifestEvent?: unknown;
+  /** Canonical `z5/<x>/<y>` shard ID inside the root manifest to compare. */
+  shard: string;
+  /** Optional subset of family IDs; defaults to all families in the shard. */
+  families?: string[];
+}
+
+export interface MerkleDeltaSyncPlanFamily {
+  familyId: string;
+  status: "unchanged" | "delta" | "new";
+  remoteMerkleRoot: string;
+  localMerkleRoot: string | null;
+  remoteDirectoryRootHash: string;
+  remoteBytes: number;
+  remoteBlockCount: number;
+  localBytes: number | null;
+  localBlockCount: number | null;
+  tilePack?: { minZoom: number; packSize: 4 | 8 };
+  validFrom?: string;
+  validUntil?: string;
+}
+
+export interface MerkleDeltaSyncPlanResult {
+  collection: string;
+  revision: string;
+  publisherPubkey: string;
+  shard: string;
+  previousMapId: string | null;
+  previousMapName: string | null;
+  localBlobCount: number;
+  summary: {
+    totalFamilies: number;
+    unchangedFamilies: number;
+    deltaFamilies: number;
+    newFamilies: number;
+    totalRemoteBytes: number;
+    guaranteedZeroTransferBytes: number;
+    unchangedBlocks: number;
+    totalRemoteBlocks: number;
+  };
+  families: MerkleDeltaSyncPlanFamily[];
 }
 
 interface Publication {
@@ -1107,6 +1157,14 @@ export class MapDiscovery {
     this.onChange?.("view", true);
     return event;
   }
+  hasV4Index(id: string): boolean {
+    return this.v4Indexes.has(id);
+  }
+  v4BlobIndexStats(): { indexedMaps: number; totalBlobs: number } {
+    let totalBlobs = 0;
+    for (const idx of this.v4Indexes.values()) totalBlobs += idx.blobCount;
+    return { indexedMaps: this.v4Indexes.size, totalBlobs };
+  }
   publishedRootManifests(): Event[] {
     return [...this.rootManifests.values()];
   }
@@ -1115,8 +1173,11 @@ export class MapDiscovery {
   }
   v4ShardPublications(): Array<{
     id: string;
+    name: string;
     shard?: string;
     snapshot: string;
+    bytes: number;
+    directNativeFips: boolean;
     families: DataFamilyV4[];
   }> {
     return [...this.jobs.values()]
@@ -1129,10 +1190,150 @@ export class MapDiscovery {
       )
       .map((j) => ({
         id: j.id,
+        name: j.offer!.manifest.name,
         ...(j.offer!.manifest.shard ? { shard: j.offer!.manifest.shard } : {}),
         snapshot: j.offer!.manifest.snapshot,
+        bytes: j.offer!.bytes,
+        directNativeFips: this.v4Indexes.has(j.id),
         families: j.families!,
       }));
+  }
+  /** Compare a local hosted `.atlas` v4 archive against a signed `kind:30065` Root Manifest shard using `merkle-sync` primitives. */
+  async planMerkleDeltaSync(
+    req: MerkleDeltaSyncPlanRequest,
+  ): Promise<MerkleDeltaSyncPlanResult> {
+    if (!req || typeof req !== "object") {
+      throw new Error("Invalid Merkle delta-sync plan request");
+    }
+    if (typeof req.shard !== "string" || !isCanonicalZ5ShardId(req.shard)) {
+      throw new Error("Choose a valid canonical z5/<x>/<y> shard to compare");
+    }
+    let verified: VerifiedRootManifest;
+    if (req.manifestEvent !== undefined && req.manifestEvent !== null) {
+      verified = verifyRootManifestEvent(req.manifestEvent, {
+        ignoreExpiration: true,
+      });
+    } else if (typeof req.manifestKey === "string" && req.manifestKey.trim()) {
+      const ev = this.rootManifests.get(req.manifestKey.trim());
+      if (!ev) {
+        throw new Error(`Published root manifest not found: ${req.manifestKey}`);
+      }
+      verified = verifyRootManifestEvent(ev, {
+        trustedPubkeys: [this.pubkey],
+        ignoreExpiration: true,
+      });
+    } else {
+      throw new Error(
+        "Provide a published manifestKey or a signed kind:30065 manifestEvent",
+      );
+    }
+
+    const targets = remoteTargetsFromRootManifest(
+      verified,
+      req.shard,
+      Array.isArray(req.families) && req.families.length
+        ? req.families
+        : undefined,
+    );
+    const shardEntries = verified.manifest.shards[req.shard]!;
+
+    let localIndex: V4ArchiveBlobIndex | undefined;
+    let ownsLocalIndex = false;
+    let previousMapName: string | null = null;
+    const previousMapId =
+      typeof req.previousMapId === "string" && req.previousMapId.trim()
+        ? req.previousMapId.trim()
+        : null;
+
+    if (previousMapId) {
+      const liveMap = this.maps().find((m) => m.id === previousMapId);
+      if (!liveMap) {
+        throw new Error(`Local map not found: ${previousMapId}`);
+      }
+      previousMapName = liveMap.offer.manifest.name;
+      localIndex = this.v4Indexes.get(previousMapId);
+      if (!localIndex) {
+        localIndex = await openV4ArchiveBlobIndex(liveMap.path);
+        ownsLocalIndex = true;
+      }
+    }
+
+    try {
+      const families: MerkleDeltaSyncPlanFamily[] = [];
+      let unchangedFamilies = 0;
+      let deltaFamilies = 0;
+      let newFamilies = 0;
+      let totalRemoteBytes = 0;
+      let guaranteedZeroTransferBytes = 0;
+      let unchangedBlocks = 0;
+      let totalRemoteBlocks = 0;
+
+      for (const target of targets) {
+        const entry = shardEntries[target.familyId]!;
+        const localFam = localIndex?.familiesById.get(target.familyId);
+        const exactMatch =
+          !!localFam &&
+          localFam.merkleRoot === target.merkleRoot &&
+          localFam.directoryRootHash === target.directoryRootHash;
+        const status: "unchanged" | "delta" | "new" = exactMatch
+          ? "unchanged"
+          : localFam
+            ? "delta"
+            : "new";
+
+        totalRemoteBytes += entry.bytes;
+        totalRemoteBlocks += entry.blockCount;
+        if (status === "unchanged") {
+          unchangedFamilies++;
+          guaranteedZeroTransferBytes += entry.bytes;
+          unchangedBlocks += entry.blockCount;
+        } else if (status === "delta") {
+          deltaFamilies++;
+        } else {
+          newFamilies++;
+        }
+
+        families.push({
+          familyId: target.familyId,
+          status,
+          remoteMerkleRoot: target.merkleRoot,
+          localMerkleRoot: localFam?.merkleRoot ?? null,
+          remoteDirectoryRootHash: target.directoryRootHash,
+          remoteBytes: entry.bytes,
+          remoteBlockCount: entry.blockCount,
+          localBytes: localFam?.bytes ?? null,
+          localBlockCount: localFam?.blockCount ?? null,
+          ...(entry.tilePack ? { tilePack: { ...entry.tilePack } } : {}),
+          ...(entry.validFrom ? { validFrom: entry.validFrom } : {}),
+          ...(entry.validUntil ? { validUntil: entry.validUntil } : {}),
+        });
+      }
+
+      return {
+        collection: verified.manifest.collection,
+        revision: verified.manifest.revision,
+        publisherPubkey: verified.pubkey,
+        shard: req.shard,
+        previousMapId,
+        previousMapName,
+        localBlobCount: localIndex?.blobCount ?? 0,
+        summary: {
+          totalFamilies: families.length,
+          unchangedFamilies,
+          deltaFamilies,
+          newFamilies,
+          totalRemoteBytes,
+          guaranteedZeroTransferBytes,
+          unchangedBlocks,
+          totalRemoteBlocks,
+        },
+        families,
+      };
+    } finally {
+      if (ownsLocalIndex && localIndex) {
+        await localIndex.close().catch(() => {});
+      }
+    }
   }
   /** Sign, persist, broadcast, and optionally relay a `kind:30065` v4 Snapshot Root Manifest. */
   async publishRootManifest(
@@ -1620,7 +1821,11 @@ export class MapDiscovery {
     if (request.method === "GET")
       return Response.json({
         pubkey: this.pubkey,
-        jobs: [...this.jobs.values()],
+        v4IndexStats: this.v4BlobIndexStats(),
+        jobs: [...this.jobs.values()].map((j) => ({
+          ...j,
+          v4NativeFips: this.v4Indexes.has(j.id),
+        })),
       });
     if (
       request.method !== "POST" ||

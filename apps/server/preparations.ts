@@ -64,9 +64,23 @@ import {
 } from "./admin-access";
 import type { AdminEventBus } from "./admin-events";
 import { readStorage } from "./storage";
-import { mkdir, readdir, rename, rm, link, stat } from "node:fs/promises";
+import { mkdir, open, readdir, rename, rm, link, stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import type { Manifest } from "../../packages/format/src/index";
+import {
+  FORMAT_VERSION,
+  HEADER_FLAG_ZSTD_INDEX,
+  HEADER_SIZE,
+  decodeIndex,
+  parseHeader,
+  type DataFamilyV4,
+  type Manifest,
+  type TilePackDescriptor,
+} from "../../packages/format/src/index";
+import { compareUtf8 } from "../../packages/format/src/merkle";
+import {
+  CANONICAL_ROUTING_PADDING_CELLS,
+  isCanonicalZ5ShardId,
+} from "../../packages/provisioning/src/shards";
 import {
   availability,
   validateSelection,
@@ -81,6 +95,151 @@ import {
 } from "../../packages/provisioning/src/global-source";
 import { validateImportSize } from "../../packages/provisioning/src/import-pbf";
 import { PbfSources } from "./pbf-sources";
+
+export interface ArchiveV4FamilySummary {
+  id: string;
+  merkleRoot: string;
+  directoryRootHash: string;
+  directoryRootLength: number;
+  directoryRootCodec: "zstd" | "gzip";
+  bytes: number;
+  blockCount: number;
+  encoding: string;
+  tilePack?: TilePackDescriptor;
+  validFrom?: string;
+  validUntil?: string;
+}
+
+export interface ArchiveV4Metadata {
+  formatVersion: 3 | 4;
+  indexCodec: "zstd" | "gzip";
+  tileCodec?: "til3" | "til2";
+  hasTilePack: boolean;
+  tilePack?: TilePackDescriptor;
+  shard?: string;
+  directNativeFips: boolean;
+  families: ArchiveV4FamilySummary[];
+}
+
+function extractFamilyValidity(
+  family: DataFamilyV4,
+  manifest?: Manifest,
+): { validFrom?: string; validUntil?: string } {
+  const prov = family.provenance as
+    | { validFrom?: unknown; validUntil?: unknown }
+    | undefined;
+  let validFrom =
+    typeof prov?.validFrom === "string" && prov.validFrom
+      ? prov.validFrom
+      : undefined;
+  let validUntil =
+    typeof prov?.validUntil === "string" && prov.validUntil
+      ? prov.validUntil
+      : undefined;
+  if ((!validFrom || !validUntil) && family.id.startsWith("transit:")) {
+    const transit = manifest?.transit as
+      | { feeds?: Array<{ validFrom?: unknown; validUntil?: unknown }> }
+      | undefined;
+    const feeds = Array.isArray(transit?.feeds) ? transit.feeds : [];
+    for (const feed of feeds) {
+      if (typeof feed?.validFrom === "string" && feed.validFrom) {
+        if (!validFrom || feed.validFrom < validFrom) validFrom = feed.validFrom;
+      }
+      if (typeof feed?.validUntil === "string" && feed.validUntil) {
+        if (!validUntil || feed.validUntil < validUntil) {
+          validUntil = feed.validUntil;
+        }
+      }
+    }
+  }
+  return {
+    ...(validFrom ? { validFrom } : {}),
+    ...(validUntil ? { validUntil } : {}),
+  };
+}
+
+/** Inspect an `.atlas` file header & root index footer for v4 metadata (format version, zstd, TPK1, family Merkle roots). */
+export async function inspectArchiveMeta(
+  filePath: string,
+  fallbackManifest?: Manifest,
+  fallbackShard?: string,
+): Promise<ArchiveV4Metadata | undefined> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(filePath, "r");
+    const st = await handle.stat();
+    if (!st.isFile() || st.size < HEADER_SIZE) return undefined;
+    const headerBuf = new Uint8Array(HEADER_SIZE);
+    let read = 0;
+    while (read < HEADER_SIZE) {
+      const { bytesRead } = await handle.read(
+        headerBuf,
+        read,
+        HEADER_SIZE - read,
+        read,
+      );
+      if (!bytesRead) return undefined;
+      read += bytesRead;
+    }
+    const header = parseHeader(headerBuf);
+    if (header.fileLength !== st.size) return undefined;
+    const footerLen = header.fileLength - header.indexOffset;
+    const footerBuf = new Uint8Array(footerLen);
+    let at = 0;
+    while (at < footerLen) {
+      const { bytesRead } = await handle.read(
+        footerBuf,
+        at,
+        footerLen - at,
+        header.indexOffset + at,
+      );
+      if (!bytesRead) return undefined;
+      at += bytesRead;
+    }
+    const index = await decodeIndex(header, footerBuf);
+    const indexCodec: "zstd" | "gzip" =
+      (header.flags & HEADER_FLAG_ZSTD_INDEX) !== 0 ? "zstd" : "gzip";
+    const isV4 = header.version === FORMAT_VERSION;
+    const families: ArchiveV4FamilySummary[] = isV4
+      ? [...index.families]
+          .sort((a, b) => compareUtf8(a.id, b.id))
+          .map((f) => ({
+            id: f.id,
+            merkleRoot: f.merkleRoot,
+            directoryRootHash: f.directoryRootHash,
+            directoryRootLength: f.directoryRootLength,
+            directoryRootCodec: f.directoryRootCodec,
+            bytes: f.bytes,
+            blockCount: f.blockCount,
+            encoding: f.encoding,
+            ...(f.tilePack ? { tilePack: { ...f.tilePack } } : {}),
+            ...extractFamilyValidity(f, index.manifest),
+          }))
+      : [];
+    const tilePack =
+      index.manifest.tilePack ?? families.find((f) => f.tilePack)?.tilePack;
+    const hasTiles = Boolean(
+      index.manifest.tileLayers?.length ||
+        families.some((f) => f.id.startsWith("tile:")),
+    );
+    const shard =
+      index.manifest.shard ?? fallbackManifest?.shard ?? fallbackShard;
+    return {
+      formatVersion: isV4 ? 4 : 3,
+      indexCodec,
+      ...(hasTiles ? { tileCodec: isV4 ? "til3" : "til2" } : {}),
+      hasTilePack: Boolean(tilePack),
+      ...(tilePack ? { tilePack: { ...tilePack } } : {}),
+      ...(shard ? { shard } : {}),
+      directNativeFips: isV4 && families.length > 0,
+      families,
+    };
+  } catch {
+    return undefined;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
 
 export interface HostedAmendment extends RoutingAmendment {
   targetId: string;
@@ -99,6 +258,8 @@ export interface PreparationJob {
     | "ready"
     | "deleting";
   lane?: PreparationLane;
+  /** Optional canonical z5 grid shard ID (e.g. `"z5/17/11"`). */
+  shard?: string;
   selection: PackageSelection;
   resumeCheckpoint?: boolean;
   checkpointParking?: ParkingState;
@@ -121,6 +282,8 @@ export interface PreparationJob {
   error?: string;
   size?: number;
   manifest?: Manifest;
+  /** Enriched at read time for ready archives (v4 format/codec/family Merkle metadata). */
+  archiveMeta?: ArchiveV4Metadata;
 }
 export interface CompositionExport {
   name: string;
@@ -260,6 +423,10 @@ export class Preparations {
   private lastPersistedMeta = new Map<
     string,
     { state: string; phase: string; stage?: string }
+  >();
+  private archiveMetaCache = new Map<
+    string,
+    { key: string; meta: ArchiveV4Metadata | undefined }
   >();
   private dispatching?: Promise<void>;
   private closing = false;
@@ -1065,6 +1232,7 @@ export class Preparations {
     if (this.closing)
       throw new Error("Server is stopping; try again after restart.");
     const extra = value as {
+      shard?: string;
       sourcePlanId?: string;
       cachedSourceId?: string;
       maxSourceBytes?: number;
@@ -1076,6 +1244,16 @@ export class Preparations {
       naturalEarth?: boolean;
       allowStorageRisk?: boolean;
     } | null;
+    const rawShard = previous?.shard ?? extra?.shard;
+    let shard: string | undefined;
+    if (rawShard !== undefined) {
+      if (typeof rawShard !== "string" || !isCanonicalZ5ShardId(rawShard)) {
+        throw new Error(
+          "Canonical shard ID must use strict z5/<x>/<y> format (0..31).",
+        );
+      }
+      shard = rawShard;
+    }
     if (
       extra?.allowStorageRisk !== undefined &&
       typeof extra.allowStorageRisk !== "boolean"
@@ -1307,6 +1485,18 @@ export class Preparations {
       imageImport || archiveImport
         ? previous!.selection
         : (value as PackageSelection);
+    if (
+      shard &&
+      !imageImport &&
+      !archiveImport &&
+      !compositionExport &&
+      !naturalEarth &&
+      selection.paddingCells !== CANONICAL_ROUTING_PADDING_CELLS
+    ) {
+      throw new Error(
+        `Canonical z5 shards require paddingCells=${CANONICAL_ROUTING_PADDING_CELLS} for cross-shard routing federation.`,
+      );
+    }
     // Check the same estimate at submission and dispatch. Acceptance is scoped to the saved job.
     const partitioned = !!cached && !!planCachedBuild(selection).partitioned;
     const extractedBytes =
@@ -1396,6 +1586,7 @@ export class Preparations {
         createdAt: previous?.createdAt ?? new Date().toISOString(),
         state: "queued",
         lane,
+        ...(shard ? { shard } : {}),
         selection: structuredClone(selection),
         sourcePlan: plan,
         cachedSource: cached,
@@ -1451,6 +1642,7 @@ export class Preparations {
         createdAt: previous?.createdAt ?? new Date().toISOString(),
         state: "running",
         lane,
+        ...(shard ? { shard } : {}),
         allowStorageRisk,
         selection: structuredClone(selection),
         sourcePlan: plan,
@@ -1529,7 +1721,13 @@ export class Preparations {
           job.error = cancelled ? "Preparation cancelled." : data.error;
           if (finalState === "ready") {
             job.size = data.size;
-            job.manifest = data.manifest;
+            if (data.manifest?.shard && !job.shard) {
+              job.shard = data.manifest.shard;
+            }
+            job.manifest =
+              data.manifest && job.shard && !data.manifest.shard
+                ? { ...data.manifest, shard: job.shard }
+                : data.manifest;
             if (archiveImport && data.manifest) {
               job.name = data.manifest.name;
               job.selection = familySelection(
@@ -1783,10 +1981,26 @@ export class Preparations {
     await this.cleanup(id);
     this.clearPersistTimer(id);
     this.lastPersistedMeta.delete(id);
+    this.archiveMetaCache.delete(id);
     await rm(resolve(this.directory, `${id}.json`), { force: true });
     this.jobs.delete(id);
     this.onChange?.("deleted", true, id);
     return { deleted: id };
+  }
+  private async readArchiveMeta(
+    job: PreparationJob,
+  ): Promise<ArchiveV4Metadata | undefined> {
+    if (job.state !== "ready" || !job.manifest) return undefined;
+    const cacheKey = `${job.manifest.snapshot}:${job.size ?? 0}:${job.shard ?? ""}`;
+    const cached = this.archiveMetaCache.get(job.id);
+    if (cached && cached.key === cacheKey) return cached.meta;
+    const meta = await inspectArchiveMeta(
+      this.path(job.id),
+      job.manifest,
+      job.shard,
+    );
+    this.archiveMetaCache.set(job.id, { key: cacheKey, meta });
+    return meta;
   }
   catalog() {
     return [...this.jobs.values()]
@@ -1797,7 +2011,10 @@ export class Preparations {
         bytes: j.size,
         url: `/maps/${j.id}.atlas`,
         api: `/maps/${j.id}/api`,
-        manifest: j.manifest,
+        manifest:
+          j.shard && j.manifest && !j.manifest.shard
+            ? { ...j.manifest, shard: j.shard }
+            : j.manifest,
       }));
   }
   async handle(request: Request, remoteAddress?: string) {
@@ -1857,12 +2074,17 @@ export class Preparations {
         jobs: await Promise.all(
           [...this.jobs.values()]
             .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-            .map(async (job) => ({
-              ...job,
-              checkpointParking: await readParking(
-                resolve(this.directory, `${job.id}.work`),
-              ),
-            })),
+            .map(async (job) => {
+              const [checkpointParking, archiveMeta] = await Promise.all([
+                readParking(resolve(this.directory, `${job.id}.work`)),
+                this.readArchiveMeta(job),
+              ]);
+              return {
+                ...job,
+                checkpointParking,
+                ...(archiveMeta ? { archiveMeta } : {}),
+              };
+            }),
         ),
       });
     if (request.method !== "POST") return json({ error: "Use POST" }, 405);

@@ -4,6 +4,11 @@ import { updateClientDiscovery } from "./client-link";
 import { patchKeyedList, setText } from "./host-dom";
 import { reportHostError } from "./host-toast";
 import { activeHostTab } from "./host-workbench";
+import {
+  formatTilePackBadge,
+  formatValidityBadge,
+  shortHash,
+} from "./host-v4-helpers";
 interface FipsStatus {
   version: 2;
   state: "connected" | "connecting" | "stopped" | "failed";
@@ -25,12 +30,38 @@ interface FipsStatus {
     rpcRequests: number;
     websocket: Record<string, number>;
   };
-  discovery: { pubkey: string; relays: string[] };
+  discovery: {
+    pubkey: string;
+    relays: string[];
+    v4IndexStats?: { indexedMaps: number; totalBlobs: number };
+    rootManifests?: Array<{
+      id: string;
+      d?: string;
+      collection?: string;
+      revision?: string;
+      createdAt: number;
+      shardCount?: number;
+      familyCount?: number;
+    }>;
+  };
   maps: Array<{
     id: string;
     name: string;
     root: string;
     bytes: number;
+    formatVersion?: 3 | 4;
+    directNativeFips?: boolean;
+    shard?: string;
+    families?: Array<{
+      id: string;
+      merkleRoot: string;
+      directoryRootHash: string;
+      bytes: number;
+      blockCount: number;
+      tilePack?: { minZoom: number; packSize: 4 | 8 };
+      validFrom?: string;
+      validUntil?: string;
+    }>;
     publication?: string;
     relayErrors: string[];
   }>;
@@ -83,13 +114,27 @@ export function startFips() {
       "uptime",
       `${Math.max(0, Math.floor((Date.parse(s.updatedAt) - Date.parse(s.startedAt)) / 60_000))} min`,
     );
+    const v4Maps = s.maps.filter((m) => m.formatVersion === 4 || (m.families?.length ?? 0) > 0);
+    const totalFamilyRoots = v4Maps.reduce(
+      (sum, m) => sum + (m.families?.length ?? 0),
+      0,
+    );
+    const rmCount = s.discovery.rootManifests?.length ?? 0;
     text(
       "map",
-      `${s.maps.length} published maps · ${byteSize(s.maps.reduce((n, m) => n + m.bytes, 0))}`,
+      `${s.maps.length} published maps · ${byteSize(s.maps.reduce((n, m) => n + m.bytes, 0))}${v4Maps.length ? ` · ${v4Maps.length} ATLAS v4` : ""}${rmCount ? ` · ${rmCount} kind:30065 ${rmCount === 1 ? "manifest" : "manifests"}` : ""}`,
     );
-    text("root", `${s.maps.length} independently verified Hashtree roots`);
+    text(
+      "root",
+      v4Maps.length
+        ? `${totalFamilyRoots} deterministic v4 family Merkle roots (direct SHA-256) · ${s.maps.length} legacy Hashtree roots`
+        : `${s.maps.length} independently verified Hashtree roots`,
+    );
     text("identity", s.peerId ?? "No active FIPS identity");
-    text("blocks", "64 KiB typical blocks · data 39018 · operations 39019");
+    text(
+      "blocks",
+      "v4 exact SHA-256 blocks (port 39020 · no Hashtree DB) · v3 64 KiB Hashtree (39018) · RPC 39019",
+    );
     text("seeds", s.settings.seedUrls.join("\n"));
     text(
       "traffic",
@@ -119,19 +164,47 @@ export function startFips() {
         const item = document.createElement("details"),
           summary = document.createElement("summary"),
           info = document.createElement("p"),
-          root = document.createElement("code");
-        item.append(summary, info, root);
+          root = document.createElement("code"),
+          famBox = document.createElement("div");
+        item.className = "v4-accordion";
+        famBox.className = "fips-map-families";
+        item.append(summary, info, root, famBox);
         return item;
       },
       update: (item, map) => {
-        setText(item.querySelector("summary"), `${map.name} · ${byteSize(map.bytes)}`);
+        const isV4 = map.formatVersion === 4 || (map.families?.length ?? 0) > 0;
+        const summaryParts = [
+          map.name,
+          byteSize(map.bytes),
+          isV4 ? "v4" : "v3",
+          ...(map.shard ? [map.shard] : []),
+          ...(map.directNativeFips ? ["native FIPS"] : []),
+        ];
+        setText(item.querySelector("summary"), summaryParts.join(" · "));
         setText(
           item.querySelector("p"),
           map.relayErrors.length
             ? `Discovery relay delivery pending: ${map.relayErrors.join("; ")}`
             : (map.publication ?? "Published"),
         );
-        setText(item.querySelector("code"), map.root);
+        setText(item.querySelector("code"), `Hashtree root: ${map.root}`);
+        const famBox = item.querySelector<HTMLElement>(".fips-map-families");
+        if (famBox) {
+          const fams = map.families ?? [];
+          const sig = JSON.stringify(fams);
+          if (famBox.dataset.sig !== sig) {
+            famBox.dataset.sig = sig;
+            famBox.replaceChildren();
+            for (const f of fams) {
+              const line = document.createElement("p");
+              line.className = "quiet fips-family-line";
+              const tp = formatTilePackBadge(f.tilePack);
+              const val = formatValidityBadge(f.validUntil);
+              line.textContent = `${f.id} · merkle ${shortHash(f.merkleRoot, 10, 6)} · ${byteSize(f.bytes)} · ${f.blockCount} blocks${tp ? ` · TPK1 ${tp}` : ""}${val ? ` · ${val.text}` : ""}`;
+              famBox.append(line);
+            }
+          }
+        }
       },
     });
     text(

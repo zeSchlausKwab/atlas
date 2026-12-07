@@ -91,7 +91,16 @@ export async function startDiscovery() {
           if (job.offer) {
             const tree = job.offer.hashtree;
             const parts = [
-              `Root ${tree.root}`,
+              ...(Array.isArray(job.families) && job.families.length
+                ? [
+                    `ATLAS v4 · ${job.families.length} family-root ${job.families.length === 1 ? "ad" : "ads"}`,
+                  ]
+                : []),
+              ...(job.v4NativeFips ? ["Direct native FIPS (SHA-256)"] : []),
+              ...(job.offer.manifest?.shard
+                ? [`Shard ${job.offer.manifest.shard}`]
+                : []),
+              `Hashtree ${tree.root.slice(0, 12)}…`,
               `${(tree.chunkBytes / 1024).toFixed(0)} KiB blocks`,
             ];
             if (typeof tree.fileHash === "string" && tree.fileHash) {
