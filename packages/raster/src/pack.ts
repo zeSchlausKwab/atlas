@@ -7,7 +7,22 @@ import {
   rasterTile,
   type RasterLayer,
 } from "../../format/src/raster";
-/** Import a local XYZ PNG/JPEG pyramid; no external tile service remains necessary. */
+/** Import a local XYZ PNG/JPEG/WebP/AVIF pyramid; no external tile service remains necessary. */
+function extensionMatchesEncoding(
+  ext: string,
+  encoding: RasterLayer["encoding"],
+): boolean {
+  switch (encoding) {
+    case "png":
+      return ext === "png";
+    case "jpeg":
+      return ext === "jpg" || ext === "jpeg";
+    case "webp":
+      return ext === "webp";
+    case "avif":
+      return ext === "avif";
+  }
+}
 export async function packRaster(
   directory: string,
   layer: RasterLayer,
@@ -32,11 +47,8 @@ export async function packRaster(
         for (const file of (
           await readdir(join(directory, String(z), x))
         ).sort()) {
-          const match = /^(0|[1-9]\d*)\.(png|jpg|jpeg)$/.exec(file);
-          if (
-            !match ||
-            (layer.encoding === "png" ? match[2] !== "png" : match[2] === "png")
-          )
+          const match = /^(0|[1-9]\d*)\.(png|jpg|jpeg|webp|avif)$/.exec(file);
+          if (!match || !extensionMatchesEncoding(match[2]!, layer.encoding))
             continue;
           const y = Number(match[1]);
           if (y >= 2 ** z) throw new Error("Invalid XYZ tile");

@@ -77,14 +77,20 @@ function plan(
   }
   if (JSON.stringify(metadata).length > 1024 ** 2)
     throw new Error("MBTiles metadata exceeds its limit");
-  const encoding = ["jpg", "jpeg", "image/jpeg"].includes(metadata.format)
-    ? "jpeg"
-    : ["png", "image/png"].includes(metadata.format)
-      ? "png"
-      : undefined;
+  const fmt = metadata.format?.toLowerCase();
+  const encoding: RasterLayer["encoding"] | undefined =
+    fmt && ["jpg", "jpeg", "image/jpeg"].includes(fmt)
+      ? "jpeg"
+      : fmt && ["png", "image/png"].includes(fmt)
+        ? "png"
+        : fmt && ["webp", "image/webp"].includes(fmt)
+          ? "webp"
+          : fmt && ["avif", "image/avif"].includes(fmt)
+            ? "avif"
+            : undefined;
   if (!encoding)
     throw new Error(
-      `Unsupported MBTiles format '${metadata.format ?? "missing"}'; use JPEG or PNG raster tiles`,
+      `Unsupported MBTiles format '${metadata.format ?? "missing"}'; use JPEG, PNG, WebP, or AVIF raster tiles`,
     );
   const scheme = metadata.scheme ?? "tms";
   if (scheme !== "tms" && scheme !== "xyz")
