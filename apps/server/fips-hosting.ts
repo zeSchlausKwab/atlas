@@ -16,7 +16,10 @@ import {
   unauthorizedResponse,
   type AdminAccess,
 } from "./admin-access";
-import type { MapDiscovery } from "./discovery";
+import type {
+  MapDiscovery,
+  PublishRootManifestOptions,
+} from "./discovery";
 import type { MapAccessStore } from "./map-access";
 
 export interface FipsHostingSettings {
@@ -222,6 +225,11 @@ export class FipsHosting {
       blossomUrls: settings.blossomUrls ?? [],
     });
   }
+  /** Publish a signed `kind:30065` v4 Snapshot Root Manifest for served shards via discovery. */
+  async publishRootManifest(options: PublishRootManifestOptions) {
+    if (this.closed) throw new Error("FIPS hosting is closed");
+    return this.discovery.publishRootManifest(options);
+  }
   status() {
     const runtime = this.runtime?.status();
     return {
@@ -248,17 +256,39 @@ export class FipsHosting {
       discovery: {
         pubkey: this.discovery.pubkey,
         relays: this.settings.relayUrls,
+        rootManifests: this.discovery.publishedRootManifests().map((e) => ({
+          id: e.id,
+          d: e.tags.find((t) => t[0] === "d")?.[1],
+          collection: e.tags.find((t) => t[0] === "collection")?.[1],
+          revision: e.tags.find((t) => t[0] === "revision")?.[1],
+          createdAt: e.created_at,
+        })),
       },
-      maps: this.discovery.publishedOffers().map((m) => ({
-        id: m.id,
-        name: m.manifest.name,
-        root: m.hashtree!.root,
-        bytes: m.bytes,
-        fips: m.hashtree!.fips,
-        publication: this.discovery.jobs.get(m.id)?.message,
-        relayPending: this.discovery.jobs.get(m.id)?.relayPending ?? false,
-        relayErrors: this.discovery.jobs.get(m.id)?.relayErrors ?? [],
-      })),
+      maps: this.discovery.publishedOffers().map((m) => {
+        const job = this.discovery.jobs.get(m.id);
+        return {
+          id: m.id,
+          name: m.manifest.name,
+          root: m.hashtree!.root,
+          bytes: m.bytes,
+          fips: m.hashtree!.fips,
+          ...(m.manifest.shard ? { shard: m.manifest.shard } : {}),
+          ...(job?.families?.length
+            ? {
+                families: job.families.map((f) => ({
+                  id: f.id,
+                  merkleRoot: f.merkleRoot,
+                  directoryRootHash: f.directoryRootHash,
+                  bytes: f.bytes,
+                  blockCount: f.blockCount,
+                })),
+              }
+            : {}),
+          publication: job?.message,
+          relayPending: job?.relayPending ?? false,
+          relayErrors: job?.relayErrors ?? [],
+        };
+      }),
     };
   }
   async handle(request: Request, peer?: string): Promise<Response | undefined> {
@@ -267,6 +297,33 @@ export class FipsHosting {
       return Response.json(this.status(), {
         headers: { "Cache-Control": "no-store" },
       });
+    if (path === "/admin/fips/root-manifest") {
+      if (!this.access(request, peer))
+        return unauthorizedResponse(this.access, request, peer, ADMIN_DENIED, true);
+      if (
+        request.method !== "POST" ||
+        !isSameOriginMutation(this.access, request) ||
+        request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !==
+          "application/json"
+      )
+        return Response.json(
+          { error: "Same-origin JSON request required" },
+          { status: 403 },
+        );
+      try {
+        const raw = await request.text();
+        if (raw.length > 512 * 1024)
+          throw new Error("Root manifest request is too large");
+        const body = JSON.parse(raw) as PublishRootManifestOptions;
+        const verified = await this.publishRootManifest(body);
+        return Response.json(
+          { event: verified.event, manifest: verified.manifest },
+          { status: 201 },
+        );
+      } catch (error) {
+        return Response.json({ error: String(error) }, { status: 400 });
+      }
+    }
     if (path !== "/admin/fips") return;
     if (!this.access(request, peer))
       return unauthorizedResponse(this.access, request, peer, ADMIN_DENIED, true);

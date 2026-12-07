@@ -1,6 +1,7 @@
 import type { ServerWebSocket } from "bun";
 import {
   mkdir,
+  open,
   readFile,
   readdir,
   rename,
@@ -22,10 +23,36 @@ import {
 } from "../../packages/hashtree/src/build";
 import {
   mapAnnouncement,
+  parseAnnouncement,
   publishAnnouncement,
   MAP_KIND,
 } from "../../packages/hashtree/src/discovery";
 import { parseCatalog, type MapOffer } from "../../packages/format/src/catalog";
+import {
+  FORMAT_VERSION,
+  HEADER_SIZE,
+  decodeIndex,
+  parseHeader,
+  type DataFamilyV4,
+} from "../../packages/format/src/index";
+import { compareUtf8 } from "../../packages/format/src/merkle";
+import {
+  familyV4ToManifestEntry,
+  signRootManifest,
+  validateRootManifestContent,
+  verifyRootManifestEvent,
+  type RootManifestContent,
+  type RootManifestFamilyEntry,
+  type VerifiedRootManifest,
+} from "../../packages/format/src/root-manifest";
+import {
+  isCanonicalZ5ShardId,
+  shardIdToNostrTag,
+} from "../../packages/provisioning/src/shards";
+import {
+  openV4ArchiveBlobIndex,
+  type V4ArchiveBlobIndex,
+} from "../../packages/acquisition/src/merkle-sync";
 import { parseViewRecipe } from "../../packages/views/src/index";
 import {
   viewAnnouncement,
@@ -63,6 +90,25 @@ export interface DiscoveryRateLimitOptions {
   messageWindowMs?: number;
 }
 
+export interface PublishRootManifestOptions {
+  collection: string;
+  revision: string;
+  /** Optional Compact World base archive root digest (64 lowercase hex). */
+  baseWorldRoot?: string;
+  /** Explicit served map IDs to include; defaults to all live public v4 shard maps. */
+  mapIds?: readonly string[];
+  /** Optional explicit shard->family map (merged with or used instead of served maps). */
+  shards?: RootManifestContent["shards"];
+  /** Optional per-family validity windows (`{ [familyId]: { validFrom?, validUntil? } }`). */
+  validity?: Record<string, { validFrom?: string; validUntil?: string }>;
+  /** Optional unix timestamp in seconds for `createdAt` (defaults to monotonic now). */
+  createdAt?: number;
+  /** Optional NIP-40 expiration unix timestamp in seconds. */
+  expiration?: number;
+  /** Whether to publish to configured external discovery relays (default: true). */
+  publish?: boolean;
+}
+
 interface Publication {
   id: string;
   state: "indexing" | "ready" | "failed";
@@ -71,6 +117,8 @@ interface Publication {
   message: string;
   event?: Event;
   offer?: MapOffer;
+  /** ATLAS v4 family Merkle descriptors (`FAM1` roots) when the served archive is v4. */
+  families?: DataFamilyV4[];
   lastEventAt?: number;
   relayErrors?: string[];
   relayPending?: boolean;
@@ -92,6 +140,89 @@ function parseLimit(raw: string | undefined, fallback: number): number {
   if (!raw) return fallback;
   const n = Number(raw);
   return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+async function inspectArchiveV4Families(
+  filePath: string,
+): Promise<DataFamilyV4[]> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(filePath, "r");
+    const st = await handle.stat();
+    if (!st.isFile() || st.size < HEADER_SIZE) return [];
+    const headerBuf = new Uint8Array(HEADER_SIZE);
+    let read = 0;
+    while (read < HEADER_SIZE) {
+      const { bytesRead } = await handle.read(
+        headerBuf,
+        read,
+        HEADER_SIZE - read,
+        read,
+      );
+      if (!bytesRead) return [];
+      read += bytesRead;
+    }
+    const header = parseHeader(headerBuf);
+    if (header.version !== FORMAT_VERSION || header.fileLength !== st.size) {
+      return [];
+    }
+    const footerLen = header.fileLength - header.indexOffset;
+    const footerBuf = new Uint8Array(footerLen);
+    let at = 0;
+    while (at < footerLen) {
+      const { bytesRead } = await handle.read(
+        footerBuf,
+        at,
+        footerLen - at,
+        header.indexOffset + at,
+      );
+      if (!bytesRead) return [];
+      at += bytesRead;
+    }
+    const index = await decodeIndex(header, footerBuf);
+    return [...index.families].sort((a, b) => compareUtf8(a.id, b.id));
+  } catch {
+    return [];
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+/** Sign a `kind:30064` map offer, attaching deterministic v4 `family-root` tags when present. */
+function signOfferWithV4Families(
+  offer: MapOffer,
+  secret: Uint8Array,
+  time: number,
+  families?: readonly DataFamilyV4[],
+): Event {
+  const base = mapAnnouncement(offer, secret, time);
+  if (!families?.length) return base;
+  const tags = base.tags.map((t) => [...t]);
+  if (offer.manifest.shard && isCanonicalZ5ShardId(offer.manifest.shard)) {
+    const shardTag = shardIdToNostrTag(offer.manifest.shard);
+    if (!tags.some((t) => t[0] === "t" && t[1] === shardTag)) {
+      tags.push(["t", shardTag]);
+    }
+  }
+  const sorted = [...families].sort((a, b) => compareUtf8(a.id, b.id));
+  const seen = new Set<string>();
+  for (const fam of sorted) {
+    const key = `${fam.id}\0${fam.merkleRoot}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tags.push(["family-root", fam.id, fam.merkleRoot, fam.directoryRootHash]);
+  }
+  const event = finalizeEvent(
+    {
+      kind: base.kind,
+      created_at: base.created_at,
+      tags,
+      content: base.content,
+    },
+    secret,
+  );
+  parseAnnouncement(event, time);
+  return event;
 }
 
 /** Run `buildTreeIndex` off the main HTTP event loop in a dedicated Worker thread. */
@@ -164,11 +295,14 @@ function buildTreeIndexOffThread(
 export class MapDiscovery {
   readonly jobs = new Map<string, Publication>();
   readonly views = new Map<string, Event>();
+  readonly rootManifests = new Map<string, Event>();
   onChange?: (reason: string, immediate?: boolean) => void;
   private viewRevisions = new Map<string, Event>();
   private defaultView?: string;
   private viewWrites: Promise<unknown> = Promise.resolve();
+  private rootManifestWrites: Promise<unknown> = Promise.resolve();
   private indexes = new Map<string, IndexedTree>();
+  private v4Indexes = new Map<string, V4ArchiveBlobIndex>();
   private peers = new Set<DiscoveryPeer>();
   private connectionsByIp = new Map<string, number>();
   private messageRatesByIp = new Map<
@@ -189,6 +323,7 @@ export class MapDiscovery {
   private announcementWrites: Promise<unknown> = Promise.resolve();
   private pendingWithdrawals = new Set<string>();
   private pendingViews = new Set<string>();
+  private pendingRootManifests = new Set<string>();
   private relayWork = new Map<string, RelayWork>();
   private relayActive = new Map<RelayWork, Promise<void>>();
   private updateAnnouncements<T>(work: () => Promise<T>): Promise<T> {
@@ -218,14 +353,14 @@ export class MapDiscovery {
   /** Every data transport uses the same current served-map allow-list. */
   async getBlob(hash: string, peerId?: string): Promise<Uint8Array | null> {
     if (!/^[a-f0-9]{64}$/.test(hash)) return null;
+    const authorizedJobs = [...this.jobs.values()].filter((j) => {
+      if (!this.isLive(j)) return false;
+      if (!this.isPrivate(j.id)) return !!j.event;
+      if (!peerId || !this.mapAccess) return false;
+      return this.mapAccess.canAccess(j.id, { fipsPeerId: peerId });
+    });
     const roots = new Set(
-      [...this.jobs.values()]
-        .filter((j) => {
-          if (!this.isLive(j)) return false;
-          if (!this.isPrivate(j.id)) return !!j.event;
-          if (!peerId || !this.mapAccess) return false;
-          return this.mapAccess.canAccess(j.id, { fipsPeerId: peerId });
-        })
+      authorizedJobs
         .map((j) => j.offer?.hashtree?.root)
         .filter((r): r is string => !!r),
     );
@@ -233,6 +368,12 @@ export class MapDiscovery {
       const index = this.indexes.get(root);
       if (!index) continue;
       const bytes = await index.get(hash);
+      if (bytes) return bytes;
+    }
+    for (const job of authorizedJobs) {
+      const v4 = this.v4Indexes.get(job.id);
+      if (!v4 || !v4.has(hash)) continue;
+      const bytes = await v4.readBlob(hash);
       if (bytes) return bytes;
     }
     return null;
@@ -355,7 +496,12 @@ export class MapDiscovery {
         const offer = this.offerFor(job, origin);
         if (offer) {
           job.offer = offer;
-          job.event = mapAnnouncement(offer, this.key, this.timestamp(job));
+          job.event = signOfferWithV4Families(
+            offer,
+            this.key,
+            this.timestamp(job),
+            job.families,
+          );
           job.lastEventAt = job.event.created_at;
           this.withdrawals.delete(job.id);
           this.pendingWithdrawals.delete(job.id);
@@ -481,6 +627,13 @@ export class MapDiscovery {
       if (!errors.length) this.pendingViews.delete(id);
     });
   }
+  private announceRootManifest(key: string, event: Event) {
+    this.pendingRootManifests.add(key);
+    this.queueRelay(`root-manifest:${key}`, event, async (errors) => {
+      if (this.rootManifests.get(key)?.id !== event.id) return;
+      if (!errors.length) this.pendingRootManifests.delete(key);
+    });
+  }
   private offerFor(job: Publication, origin: string): MapOffer | undefined {
     const live = this.maps().find((m) => m.id === job.id);
     const tree = job.offer?.hashtree;
@@ -598,7 +751,12 @@ export class MapDiscovery {
       }
       if (force || !job.event || now - job.event.created_at >= 86400) {
         job.offer = offer;
-        job.event = mapAnnouncement(offer, this.key, this.timestamp(job));
+        job.event = signOfferWithV4Families(
+          offer,
+          this.key,
+          this.timestamp(job),
+          job.families,
+        );
         job.lastEventAt = job.event.created_at;
         this.withdrawals.delete(job.id);
         this.pendingWithdrawals.delete(job.id);
@@ -614,12 +772,19 @@ export class MapDiscovery {
     if (force) {
       await this.saveWithdrawals();
       for (const event of this.views.values()) this.announceView(event);
+      for (const [key, event] of this.rootManifests)
+        this.announceRootManifest(key, event);
     }
-    if (retry && !force)
+    if (retry && !force) {
       for (const id of this.pendingViews) {
         const event = this.views.get(id);
         if (event) this.announceView(event);
       }
+      for (const key of this.pendingRootManifests) {
+        const event = this.rootManifests.get(key);
+        if (event) this.announceRootManifest(key, event);
+      }
+    }
     if (force || retry) {
       for (const [id, event] of this.withdrawals) {
         if (!force && !this.pendingWithdrawals.has(id)) continue;
@@ -732,6 +897,16 @@ export class MapDiscovery {
             throw e;
           }
           d.indexes.set(index.info.root, index);
+          const v4Families = await inspectArchiveV4Families(m.path);
+          if (v4Families.length > 0) {
+            job.families = v4Families;
+            const v4Index = await openV4ArchiveBlobIndex(m.path).catch(
+              () => undefined,
+            );
+            if (v4Index) d.v4Indexes.set(job.id, v4Index);
+          } else {
+            job.families = undefined;
+          }
           if (
             job.offer.hashtree &&
             !job.offer.hashtree.fileHash &&
@@ -752,13 +927,14 @@ export class MapDiscovery {
                 "Private map; withdrawn from public discovery relays.";
               await d.save(job);
             } else {
-              job.event = mapAnnouncement(
+              job.event = signOfferWithV4Families(
                 job.offer,
                 key,
                 Math.max(
                   Math.floor(Date.now() / 1000),
                   (job.lastEventAt ?? job.event.created_at) + 1,
                 ),
+                job.families,
               );
               job.lastEventAt = job.event.created_at;
             }
@@ -804,6 +980,22 @@ export class MapDiscovery {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT")
         console.error("Saved withdrawals unavailable:", error);
+    }
+    try {
+      const saved = JSON.parse(
+        await readFile(join(directory, "root-manifests.json"), "utf8"),
+      );
+      for (const event of saved.manifests ?? []) {
+        const verified = verifyRootManifestEvent(event, {
+          trustedPubkeys: [d.pubkey],
+          ignoreExpiration: true,
+        });
+        const key = `${verified.manifest.collection}/${verified.manifest.revision}`;
+        d.rootManifests.set(key, verified.event);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+        console.error("Saved root manifests unavailable:", error);
     }
     if (d.defaultView) {
       const event = d.views.get(d.defaultView)!;
@@ -915,6 +1107,162 @@ export class MapDiscovery {
     this.onChange?.("view", true);
     return event;
   }
+  publishedRootManifests(): Event[] {
+    return [...this.rootManifests.values()];
+  }
+  rootManifest(collection: string, revision: string): Event | undefined {
+    return this.rootManifests.get(`${collection}/${revision}`);
+  }
+  v4ShardPublications(): Array<{
+    id: string;
+    shard?: string;
+    snapshot: string;
+    families: DataFamilyV4[];
+  }> {
+    return [...this.jobs.values()]
+      .filter(
+        (j) =>
+          this.isLive(j) &&
+          !this.isPrivate(j.id) &&
+          j.offer &&
+          (j.families?.length ?? 0) > 0,
+      )
+      .map((j) => ({
+        id: j.id,
+        ...(j.offer!.manifest.shard ? { shard: j.offer!.manifest.shard } : {}),
+        snapshot: j.offer!.manifest.snapshot,
+        families: j.families!,
+      }));
+  }
+  /** Sign, persist, broadcast, and optionally relay a `kind:30065` v4 Snapshot Root Manifest. */
+  async publishRootManifest(
+    options: PublishRootManifestOptions,
+  ): Promise<VerifiedRootManifest> {
+    const run = async (): Promise<VerifiedRootManifest> => {
+      if (this.abort.signal.aborted) {
+        throw new Error("Discovery host is closed");
+      }
+      const shards: Record<string, Record<string, RootManifestFamilyEntry>> = {};
+      const mergeShardFamilies = (
+        shard: string,
+        families: readonly DataFamilyV4[],
+      ) => {
+        if (!isCanonicalZ5ShardId(shard)) {
+          throw new Error(`Invalid canonical z5 shard ID: ${shard}`);
+        }
+        const bucket = (shards[shard] ??= {});
+        for (const fam of families) {
+          const entry = familyV4ToManifestEntry(fam, options.validity?.[fam.id]);
+          const existing = bucket[fam.id];
+          if (
+            existing &&
+            (existing.merkleRoot !== entry.merkleRoot ||
+              existing.directoryRootHash !== entry.directoryRootHash)
+          ) {
+            throw new Error(
+              `Conflicting family root for ${shard} / ${fam.id}`,
+            );
+          }
+          bucket[fam.id] = entry;
+        }
+      };
+
+      if (options.shards) {
+        for (const [shard, famMap] of Object.entries(options.shards)) {
+          shards[shard] = { ...famMap };
+        }
+      }
+
+      if (options.mapIds !== undefined) {
+        for (const mapId of options.mapIds) {
+          if (this.isPrivate(mapId)) {
+            throw new Error(
+              `Private maps cannot be included in public root manifests (${mapId})`,
+            );
+          }
+          const job = this.jobs.get(mapId);
+          if (!job || !this.isLive(job) || !job.offer) {
+            throw new Error(`Map is not live and published: ${mapId}`);
+          }
+          if (!job.families?.length) {
+            throw new Error(
+              `Map ${mapId} is not an ATLAS v4 archive with family Merkle roots`,
+            );
+          }
+          const shard = job.offer.manifest.shard;
+          if (!shard || !isCanonicalZ5ShardId(shard)) {
+            throw new Error(
+              `Map ${mapId} does not declare a canonical z5 shard ID`,
+            );
+          }
+          mergeShardFamilies(shard, job.families);
+        }
+      } else if (!options.shards) {
+        for (const job of this.jobs.values()) {
+          if (
+            !this.isLive(job) ||
+            this.isPrivate(job.id) ||
+            !job.offer ||
+            !job.families?.length
+          ) {
+            continue;
+          }
+          const shard = job.offer.manifest.shard;
+          if (!shard || !isCanonicalZ5ShardId(shard)) continue;
+          mergeShardFamilies(shard, job.families);
+        }
+      }
+
+      if (Object.keys(shards).length === 0) {
+        throw new Error(
+          "No served ATLAS v4 z5 shards are available to publish in a root manifest",
+        );
+      }
+
+      const key = `${options.collection}/${options.revision}`;
+      const previous = this.rootManifests.get(key);
+      const createdAt =
+        options.createdAt ??
+        Math.max(Math.floor(Date.now() / 1000), (previous?.created_at ?? 0) + 1);
+      const content = validateRootManifestContent({
+        version: 4,
+        collection: options.collection,
+        revision: options.revision,
+        createdAt,
+        ...(options.baseWorldRoot !== undefined
+          ? { baseWorldRoot: options.baseWorldRoot }
+          : {}),
+        shards,
+      });
+      const event = signRootManifest(content, this.key, {
+        createdAt,
+        expiration: options.expiration,
+      });
+      const verified = verifyRootManifestEvent(event, {
+        trustedPubkeys: [this.pubkey],
+        now: createdAt,
+        ignoreExpiration: true,
+      });
+
+      const nextManifests = new Map(this.rootManifests).set(key, event);
+      const path = join(this.directory, "root-manifests.json");
+      await writeFile(
+        path + ".tmp",
+        JSON.stringify({ manifests: [...nextManifests.values()] }),
+      );
+      await rename(path + ".tmp", path);
+      this.rootManifests.set(key, event);
+      this.broadcast(event);
+      if (options.publish !== false) {
+        this.announceRootManifest(key, event);
+      }
+      this.onChange?.("root-manifest", true);
+      return verified;
+    };
+    const write = this.rootManifestWrites.then(run);
+    this.rootManifestWrites = write.catch(() => {});
+    return write;
+  }
   offer(id: string) {
     const job = this.jobs.get(id);
     return job && this.isLive(job) && !this.isPrivate(job.id) && job.event
@@ -952,10 +1300,19 @@ export class MapDiscovery {
             this.onChange?.("publish-progress", false);
           },
         });
+        const v4Families = await inspectArchiveV4Families(m.path);
+        const v4Index =
+          v4Families.length > 0
+            ? await openV4ArchiveBlobIndex(m.path).catch(() => undefined)
+            : undefined;
         await this.updateAnnouncements(async () => {
           const index = IndexedTree.open(path);
           this.indexes.get(info.root)?.close();
           this.indexes.set(info.root, index);
+          await this.v4Indexes.get(id)?.close().catch(() => {});
+          if (v4Index) this.v4Indexes.set(id, v4Index);
+          else this.v4Indexes.delete(id);
+          job.families = v4Families.length > 0 ? v4Families : undefined;
           job.offer = {
             ...m.offer,
             hashtree: {
@@ -980,7 +1337,12 @@ export class MapDiscovery {
               : "Indexed; enable a delivery transport to publish.";
           } else if (offer) {
             job.offer = offer;
-            job.event = mapAnnouncement(offer, this.key, this.timestamp(job));
+            job.event = signOfferWithV4Families(
+              offer,
+              this.key,
+              this.timestamp(job),
+              job.families,
+            );
             job.lastEventAt = job.event.created_at;
             this.withdrawals.delete(job.id);
             await this.saveWithdrawals();
@@ -1013,6 +1375,8 @@ export class MapDiscovery {
       const removed = this.jobs.get(id);
       if (removed) await this.withdraw(removed);
       this.jobs.delete(id);
+      await this.v4Indexes.get(id)?.close().catch(() => {});
+      this.v4Indexes.delete(id);
       if (
         root &&
         ![...this.jobs.values()].some((j) => j.offer?.hashtree?.root === root)
@@ -1071,10 +1435,49 @@ export class MapDiscovery {
         profile: "atlas-map-v1",
         relays: this.relayUrls,
         ...this.viewCatalog(),
+        rootManifests: [...this.rootManifests.values()],
         publications: [...this.jobs.values()]
           .filter((j) => this.isLive(j) && !this.isPrivate(j.id) && j.event)
           .map((j) => j.event),
       });
+    if (u.pathname === "/root-manifests" && request.method === "GET")
+      return Response.json({
+        pubkey: this.pubkey,
+        manifests: [...this.rootManifests.values()],
+      });
+    if (u.pathname === "/admin/root-manifests") {
+      if (!this.access(request, peer))
+        return unauthorizedResponse(this.access, request, peer, ADMIN_DENIED, true);
+      if (request.method === "GET")
+        return Response.json({
+          pubkey: this.pubkey,
+          manifests: [...this.rootManifests.values()],
+          shards: this.v4ShardPublications(),
+        });
+      if (
+        request.method !== "POST" ||
+        !isSameOriginMutation(this.access, request) ||
+        request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !==
+          "application/json"
+      )
+        return Response.json(
+          { error: "Same-origin JSON request required" },
+          { status: 403 },
+        );
+      try {
+        const raw = await request.text();
+        if (raw.length > 512 * 1024)
+          throw new Error("Root manifest request is too large");
+        const body = JSON.parse(raw) as PublishRootManifestOptions;
+        const verified = await this.publishRootManifest(body);
+        return Response.json(
+          { event: verified.event, manifest: verified.manifest },
+          { status: 201 },
+        );
+      } catch (error) {
+        return Response.json({ error: String(error) }, { status: 400 });
+      }
+    }
     if (u.pathname === "/views" && request.method === "GET")
       return Response.json(this.viewCatalog());
     const revision = u.pathname.match(/^\/views\/([a-f0-9]{64})$/);
@@ -1361,6 +1764,8 @@ export class MapDiscovery {
             this.send(ws, sub, filters, job.event);
         for (const event of this.views.values())
           this.send(ws, sub, filters, event);
+        for (const event of this.rootManifests.values())
+          this.send(ws, sub, filters, event);
         for (const event of this.withdrawals.values())
           this.send(ws, sub, filters, event);
         ws.send(JSON.stringify(["EOSE", sub]));
@@ -1377,10 +1782,13 @@ export class MapDiscovery {
     await Promise.allSettled(this.relayActive.values());
     await this.pending;
     await this.viewWrites;
+    await this.rootManifestWrites;
     await this.announcementWrites;
     for (const p of this.peers) p.close();
     this.peers.clear();
     this.connectionsByIp.clear();
     for (const i of this.indexes.values()) i.close();
+    for (const v4 of this.v4Indexes.values()) await v4.close().catch(() => {});
+    this.v4Indexes.clear();
   }
 }
