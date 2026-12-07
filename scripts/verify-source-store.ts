@@ -5,6 +5,7 @@ import type { Feature } from "geojson";
 import { PagedSearchBuilder } from "../packages/geocoding/src/paged-build";
 import { SourceGeocoding } from "../packages/geocoding/src/source-build";
 import { buildGeocoding } from "../packages/geocoding/src/compile";
+import { inflateDisplaySource } from "../packages/cli/src/display-source";
 const input = process.argv[2] ?? "data/liechtenstein.osm.pbf",
   dir = await mkdtemp("/tmp/atlas-source-parity-");
 async function run(cmd: string[]) {
@@ -38,7 +39,7 @@ try {
     .query<{ data: Uint8Array }, []>("SELECT data FROM features ORDER BY rowid")
     .iterate()) {
     const f = JSON.parse(
-      new TextDecoder().decode(Bun.gunzipSync(data as Uint8Array<ArrayBuffer>)),
+      new TextDecoder().decode(inflateDisplaySource(data, `feature#${i}`)),
     );
     assert.deepEqual(f, ref.geojson.features[i++]);
   }

@@ -250,7 +250,7 @@ export class AtlasReader {
       reader.pages.set(key, blocks);
     }
     if (!options.decodedCache && !this.sharedCache) {
-      for (const [key, bytes] of this.cache) reader.cache.set(key, bytes);
+      this.cache.copyTo(reader.cache);
     }
     reader.offline = this.offline;
     return reader;

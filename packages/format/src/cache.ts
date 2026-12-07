@@ -271,6 +271,21 @@ export class DecodedCache {
     this.keyToStore.clear();
     this.storeToKeys.clear();
   }
+  copyTo(target: DecodedCache) {
+    for (const [d, c] of Object.entries(this.groups) as [
+      CacheDomain,
+      BudgetCache<string, Uint8Array>,
+    ][]) {
+      for (const [storeKey, bytes] of c) {
+        target.groups[d].set(storeKey, bytes);
+      }
+    }
+    for (const [logicalKey, { domain: d, storeKey }] of this.keyToStore) {
+      if (target.groups[d].has(storeKey)) {
+        target.linkKey(d, logicalKey, storeKey);
+      }
+    }
+  }
   *[Symbol.iterator](): IterableIterator<[string, Uint8Array]> {
     const yielded = new Set<string>();
     for (const [logicalKey, { domain: d, storeKey }] of this.keyToStore) {

@@ -16,6 +16,7 @@ import {
 import { estimatePreparation } from "../packages/provisioning/src/estimate";
 import { preparationPreset } from "../packages/provisioning/src/presets";
 import { compilePartitioned } from "../packages/cli/src/partitioned";
+import { inflateDisplaySource } from "../packages/cli/src/display-source";
 import { AtlasReader, FileSource } from "../packages/format/src/reader";
 import { findBoundary } from "../packages/boundaries/src/index";
 import type { VerifiedBuildSource } from "../packages/provisioning/src/cached-build";
@@ -226,7 +227,7 @@ test.skipIf(!native)(
       expect(rows.map((r) => r.id)).toEqual(["relation/21"]);
       const feature = JSON.parse(
         new TextDecoder().decode(
-          Bun.gunzipSync(rows[0]!.data as Uint8Array<ArrayBuffer>),
+          inflateDisplaySource(rows[0]!.data, rows[0]!.id),
         ),
       );
       expect(feature.geometry.coordinates[0]).toHaveLength(2);

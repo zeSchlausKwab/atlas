@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { Database } from "bun:sqlite";
 import { compilePartitioned } from "../packages/cli/src/partitioned";
+import { inflateDisplaySource } from "../packages/cli/src/display-source";
 import { AtlasReader, FileSource } from "../packages/format/src/reader";
 import {
   boundaryCatalog,
@@ -42,10 +43,10 @@ try {
         []
       >("SELECT data FROM features WHERE class=9 ORDER BY id")
       .iterate(),
-  ].map((r) =>
+  ].map((r, idx) =>
     JSON.parse(
       new TextDecoder().decode(
-        Bun.gunzipSync(r.data as Uint8Array<ArrayBuffer>),
+        inflateDisplaySource(r.data, `boundary#${idx}`),
       ),
     ),
   );

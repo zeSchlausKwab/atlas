@@ -4,6 +4,7 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { fileHash } from "../packages/cli/src/source";
 import { compilePartitioned } from "../packages/cli/src/partitioned";
+import { inflateDisplaySource } from "../packages/cli/src/display-source";
 import { PreparationStore } from "../packages/provisioning/src/preparation-store";
 import { preparedSource } from "../packages/provisioning/src/prepared-source";
 import { preparedInput } from "../packages/provisioning/src/prepared-input";
@@ -55,7 +56,7 @@ test.skipIf(!native)(
         .get()!;
       expect(
         new TextDecoder().decode(
-          Bun.gunzipSync(row.data as Uint8Array<ArrayBuffer>),
+          inflateDisplaySource(row.data, "node/4"),
         ),
       ).toContain("unanticipated");
       db.close();
