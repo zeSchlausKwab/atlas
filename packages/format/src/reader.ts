@@ -518,7 +518,9 @@ export class AtlasReader {
   ) {
     const prefixes = this.tilePrefixes(layers);
     const missing = new Map<string, string[]>();
-    for (const prefix of prefixes)
+    const missingPacked = new Map<string, string[]>();
+    const packedScales: Array<{ prefix: string; s: 4 | 8 }> = [];
+    for (const prefix of prefixes) {
       for (const p of this.pagesFor(prefix, z, xmin, xmax, ymin, ymax)) {
         if (this.pages.has(p.key)) continue;
         const address = p.x + "/" + p.y;
@@ -526,15 +528,58 @@ export class AtlasReader {
         group.push(prefix);
         missing.set(address, group);
       }
+      const packedPrefix = `${prefix}/p`;
+      if (!this.pageIndex.has(`${packedPrefix}\0${z}`)) continue;
+      const s = this.tilePackSize(prefix.slice(5) as MapLayer);
+      packedScales.push({ prefix, s });
+      const px0 = Math.floor(xmin / s);
+      const px1 = Math.floor(xmax / s);
+      const py0 = Math.floor(ymin / s);
+      const py1 = Math.floor(ymax / s);
+      for (const p of this.pagesFor(packedPrefix, z, px0, px1, py0, py1)) {
+        if (this.pages.has(p.key)) continue;
+        const address = `${s}/${p.x}/${p.y}`;
+        const group = missingPacked.get(address) ?? [];
+        group.push(prefix);
+        missingPacked.set(address, group);
+      }
+    }
+    const blocks = this.spatialCached(prefixes, z, xmin, xmax, ymin, ymax);
+    for (const { prefix, s } of packedScales) {
+      blocks.push(
+        ...this.spatialCached(
+          [`${prefix}/p`],
+          z,
+          Math.floor(xmin / s),
+          Math.floor(xmax / s),
+          Math.floor(ymin / s),
+          Math.floor(ymax / s),
+        ),
+      );
+    }
+    blocks.sort((a, b) => a.offset - b.offset);
     return {
-      complete: missing.size === 0,
-      blocks: this.spatialCached(prefixes, z, xmin, xmax, ymin, ymax),
-      unknownPrefixes: (x: number, y: number) =>
-        missing.get(
-          Math.floor(x / INDEX_PAGE_SIZE) +
-            "/" +
-            Math.floor(y / INDEX_PAGE_SIZE),
-        ) ?? [],
+      complete: missing.size === 0 && missingPacked.size === 0,
+      blocks,
+      packSize: (layer?: MapLayer) =>
+        layer ? this.tilePackSize(layer) : (4 as const),
+      unknownPrefixes: (x: number, y: number) => {
+        const direct =
+          missing.get(
+            Math.floor(x / INDEX_PAGE_SIZE) +
+              "/" +
+              Math.floor(y / INDEX_PAGE_SIZE),
+          ) ?? [];
+        if (missingPacked.size === 0) return direct;
+        const out = [...direct];
+        for (const s of [4, 8] as const) {
+          const px = Math.floor(Math.floor(x / s) / INDEX_PAGE_SIZE);
+          const py = Math.floor(Math.floor(y / s) / INDEX_PAGE_SIZE);
+          const packed = missingPacked.get(`${s}/${px}/${py}`);
+          if (packed) out.push(...packed);
+        }
+        return out;
+      },
     };
   }
   async tiles(
@@ -547,19 +592,28 @@ export class AtlasReader {
   ) {
     const prefixes = this.tilePrefixes(layers);
     const result = await this.query(prefixes, z, xmin, xmax, ymin, ymax);
+    const packedTasks: Array<Promise<Block[]>> = [];
     for (const prefix of prefixes) {
       const packedPrefix = `${prefix}/p`;
       if (!this.pageIndex.has(`${packedPrefix}\0${z}`)) continue;
       const s = this.tilePackSize(prefix.slice(5) as MapLayer);
-      const packed = await this.query(
-        [packedPrefix],
-        z,
-        Math.floor(xmin / s),
-        Math.floor(xmax / s),
-        Math.floor(ymin / s),
-        Math.floor(ymax / s),
+      packedTasks.push(
+        this.query(
+          [packedPrefix],
+          z,
+          Math.floor(xmin / s),
+          Math.floor(xmax / s),
+          Math.floor(ymin / s),
+          Math.floor(ymax / s),
+        ),
       );
-      result.push(...packed);
+    }
+    if (packedTasks.length) {
+      const outcomes = await Promise.allSettled(packedTasks);
+      for (const outcome of outcomes) {
+        if (outcome.status === "rejected") throw outcome.reason;
+        result.push(...outcome.value);
+      }
     }
     return result.sort((a, b) => a.offset - b.offset);
   }

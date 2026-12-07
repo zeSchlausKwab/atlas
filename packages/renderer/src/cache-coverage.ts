@@ -1,16 +1,33 @@
 import type { TileView } from "./tile-presentation";
-import type { AtlasReader } from "../../format/src/reader";
+import {
+  spatialAddress,
+  tileLayer,
+  type MapLayer,
+} from "../../format/src/index";
 
 /** Read directory pages that are already in memory. Never schedule child tiles. */
 export interface CacheInspection extends TileView {
   unknownPrefixes?: (x: number, y: number) => string[];
   ownsKey?: (key: string, x: number, y: number) => boolean;
+  packSize?: (layer?: MapLayer) => 4 | 8;
 }
 export function cacheDetailView(
   view: TileView,
   depth: number,
   maxZoom: number,
-  directory: Pick<AtlasReader, "inspectCachedTiles">,
+  directory: {
+    inspectCachedTiles(
+      z: number,
+      xmin: number,
+      xmax: number,
+      ymin: number,
+      ymax: number,
+      layers: readonly MapLayer[],
+    ): Pick<
+      CacheInspection,
+      "complete" | "blocks" | "unknownPrefixes" | "ownsKey" | "packSize"
+    >;
+  },
 ): CacheInspection {
   let zoom = Math.min(view.zoom + depth, maxZoom);
   if (!view.layers.length) return view;
@@ -76,6 +93,27 @@ export function cacheCoverage(
       });
   for (const b of view.blocks) {
     if (b.z !== view.zoom) continue;
+    const addr = spatialAddress(b.key);
+    if (addr?.packed) {
+      const layer = tileLayer(b.key);
+      const s = view.packSize?.(layer) ?? 4;
+      const packCached = has(b.key);
+      for (let dy = 0; dy < s; dy++) {
+        for (let dx = 0; dx < s; dx++) {
+          const cx = b.x! * s + dx;
+          const cy = b.y! * s + dy;
+          const cell = cells.get(`${cx}/${cy}`);
+          if (!cell) continue;
+          const childKey = layer
+            ? `tile/${layer}/${view.zoom}/${cx}/${cy}`
+            : b.key;
+          if (view.ownsKey && !view.ownsKey(childKey, cx, cy)) continue;
+          cell.total++;
+          if (packCached || has(childKey)) cell.cached++;
+        }
+      }
+      continue;
+    }
     const cell = cells.get(`${b.x}/${b.y}`);
     if (cell) {
       cell.total++;

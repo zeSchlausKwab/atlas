@@ -3,6 +3,7 @@ import { geomDifference, geomIntersects } from "../../spatial/src/geom";
 import {
   MAP_LAYERS,
   project,
+  spatialAddress,
   tileLayer,
   type Block,
   type Manifest,
@@ -133,20 +134,30 @@ export function clipArrays(coverage: Coverage) {
 export class CoveredTiles {
   parts = new Map<Channel, Coverage>();
   constructor(readonly reader: AtlasReader) {}
+  tilePackSize(layer: MapLayer): 4 | 8 {
+    return this.reader.tilePackSize?.(layer) ?? 4;
+  }
+  coversBlock(b: Block): boolean {
+    const layer = tileLayer(b.key);
+    const addr = spatialAddress(b.key);
+    const z = b.z ?? addr?.z;
+    const x = b.x ?? addr?.x;
+    const y = b.y ?? addr?.y;
+    if (z === undefined || x === undefined || y === undefined) return false;
+    const scale = addr?.packed && layer ? this.tilePackSize(layer) : 1;
+    const n = 2 ** z;
+    const cell = rectangle(
+      (x * scale) / n,
+      (y * scale) / n,
+      Math.min(n, (x + 1) * scale) / n,
+      Math.min(n, (y + 1) * scale) / n,
+    );
+    return (layer ? [this.parts.get(layer)] : [...this.parts.values()]).some(
+      (p) => p && geomIntersects(p, cell),
+    );
+  }
   private filter(blocks: Block[]) {
-    return blocks.filter((b) => {
-      const layer = tileLayer(b.key);
-      const n = 2 ** b.z!;
-      const cell = rectangle(
-        b.x! / n,
-        b.y! / n,
-        (b.x! + 1) / n,
-        (b.y! + 1) / n,
-      );
-      return (layer ? [this.parts.get(layer)] : [...this.parts.values()]).some(
-        (p) => p && geomIntersects(p, cell),
-      );
-    });
+    return blocks.filter((b) => this.coversBlock(b));
   }
   tilesCached(...args: Parameters<AtlasReader["tilesCached"]>) {
     const r = this.reader.tilesCached(...args);
@@ -157,6 +168,8 @@ export class CoveredTiles {
     return {
       ...r,
       blocks: this.filter(r.blocks),
+      packSize: (layer?: MapLayer) =>
+        layer ? this.tilePackSize(layer) : (4 as const),
       ownsKey: (key: string, x: number, y: number) => {
         const n = 2 ** args[0],
           cell = rectangle(x / n, y / n, (x + 1) / n, (y + 1) / n);

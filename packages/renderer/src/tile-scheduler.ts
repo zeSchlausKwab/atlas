@@ -146,6 +146,7 @@ export class TileScheduler {
   private ready = new Map<string, { block: Block; bytes: Uint8Array }>();
   private failed = new Set<string>();
   private wanted = new Set<string>();
+  private lastPresented: string[] = [];
   private catalog?: { key: string; blocks: Block[] };
   private catalogPending?: string;
   private catalogFailed?: string;
@@ -153,6 +154,7 @@ export class TileScheduler {
     string,
     { blocks: Block[]; payloads: Map<string, Uint8Array> }
   >();
+  private wantedPacks = new Set<string>();
   private packing = new Map<string, AbortController>();
   private packFailed = new Set<string>();
   private current = "";
@@ -161,7 +163,10 @@ export class TileScheduler {
   prepareMs = 0;
 
   constructor(
-    private reader: Pick<AtlasReader, "tiles" | "tilesCached" | "block">,
+    private reader: Pick<AtlasReader, "tiles" | "tilesCached" | "block"> & {
+      coversBlock?: (block: Block) => boolean;
+      tilePackSize?: (layer: MapLayer) => 4 | 8;
+    },
     private backend: TileBackend,
     private invalidate: () => void,
     private error: (message: string) => void,
@@ -241,6 +246,7 @@ export class TileScheduler {
     this.failed.clear();
     this.packFailed.clear();
     this.presentation = new TilePresentation();
+    this.lastPresented = [];
     if (this.ownedCache) {
       // Recreate cache without invoking backend.remove on invalidated GL handles.
       const budget = this.ownedCache.stats.budget;
@@ -281,9 +287,20 @@ export class TileScheduler {
     // Expand any TPK1 spatial tile-packs (`tile/<layer>/<z>/p/<px>/<py>`) into their
     // present individual `(z, x, y)` tiles, fetching each pack at most once.
     const [, xmin, xmax, ymin, ymax] = range;
+    const n = 2 ** range[0];
+    const centerX = ((bounds[0] + bounds[2]) / 2) * n;
+    const centerY = ((bounds[1] + bounds[3]) / 2) * n;
     const expandedBlocks: Block[] = [];
     const wantedPacks = new Set<string>();
     const packPayloads = new Map<string, Uint8Array>();
+    const missingPacks: Array<{
+      block: Block;
+      layer: MapLayer;
+      z: number;
+      px: number;
+      py: number;
+      dist2: number;
+    }> = [];
     let packsComplete = true;
     for (const b of known.blocks) {
       const addr = spatialAddress(b.key);
@@ -294,12 +311,16 @@ export class TileScheduler {
       wantedPacks.add(b.key);
       const unpacked = this.unpackedPacks.get(b.key);
       if (unpacked) {
+        // Refresh LRU order so actively viewed packs stay hot.
+        this.unpackedPacks.delete(b.key);
+        this.unpackedPacks.set(b.key, unpacked);
         for (const child of unpacked.blocks) {
           if (
             child.x! >= xmin &&
             child.x! <= xmax &&
             child.y! >= ymin &&
-            child.y! <= ymax
+            child.y! <= ymax &&
+            (!this.reader.coversBlock || this.reader.coversBlock(child))
           ) {
             expandedBlocks.push(child);
             const payload = unpacked.payloads.get(child.key);
@@ -312,53 +333,21 @@ export class TileScheduler {
       if (!this.packing.has(b.key) && !this.packFailed.has(b.key)) {
         const layer = tileLayer(b.key);
         if (layer) {
-          const controller = new AbortController();
-          this.packing.set(b.key, controller);
-          void (async () => {
-            const rawPack = await this.reader.block(b.key);
-            if (this.dead || controller.signal.aborted) return;
-            const tiles = unpackDisplayTilePack(
-              rawPack,
-              layer,
-              addr.z,
-              addr.x,
-              addr.y,
-            );
-            const children: Block[] = [];
-            const payloads = new Map<string, Uint8Array>();
-            for (const t of tiles) {
-              children.push({
-                ...b,
-                key: t.key,
-                z: t.z,
-                x: t.x,
-                y: t.y,
-                length: t.bytes.byteLength,
-              });
-              payloads.set(t.key, t.bytes);
-            }
-            // Keep unpacked pack cache bounded (64 recent 4x4 packs).
-            if (this.unpackedPacks.size >= 64) {
-              const oldest = this.unpackedPacks.keys().next().value;
-              if (oldest !== undefined) this.unpackedPacks.delete(oldest);
-            }
-            this.unpackedPacks.set(b.key, { blocks: children, payloads });
-          })()
-            .catch((e) => {
-              if (controller.signal.aborted || isAbortError(e)) return;
-              if (!this.dead) {
-                this.packFailed.add(b.key);
-                this.error(String(e));
-              }
-            })
-            .finally(() => {
-              if (this.packing.get(b.key) === controller)
-                this.packing.delete(b.key);
-              if (!this.dead) this.invalidate();
-            });
+          const s = this.reader.tilePackSize?.(layer) ?? 4;
+          const dx = (addr.x + 0.5) * s - centerX;
+          const dy = (addr.y + 0.5) * s - centerY;
+          missingPacks.push({
+            block: b,
+            layer,
+            z: addr.z,
+            px: addr.x,
+            py: addr.y,
+            dist2: dx * dx + dy * dy,
+          });
         }
       }
     }
+    this.wantedPacks = wantedPacks;
     for (const [k, controller] of this.packing) {
       if (!wantedPacks.has(k)) {
         controller.abort();
@@ -367,6 +356,67 @@ export class TileScheduler {
     }
     for (const k of this.packFailed) {
       if (!wantedPacks.has(k)) this.packFailed.delete(k);
+    }
+    // Trim idle unpacked packs while always protecting active viewport packs from eviction.
+    if (this.unpackedPacks.size > 64) {
+      for (const k of this.unpackedPacks.keys()) {
+        if (this.unpackedPacks.size <= 64) break;
+        if (!this.wantedPacks.has(k)) this.unpackedPacks.delete(k);
+      }
+    }
+    // Fetch missing packs center-out with bounded concurrency so pitched views never stampede.
+    if (missingPacks.length) {
+      missingPacks.sort((a, b) => a.dist2 - b.dist2);
+      for (const item of missingPacks) {
+        if (this.packing.size >= 16) break;
+        const b = item.block;
+        const controller = new AbortController();
+        this.packing.set(b.key, controller);
+        void (async () => {
+          const rawPack = await this.reader.block(b.key);
+          if (this.dead || controller.signal.aborted) return;
+          const tiles = unpackDisplayTilePack(
+            rawPack,
+            item.layer,
+            item.z,
+            item.px,
+            item.py,
+          );
+          const children: Block[] = [];
+          const payloads = new Map<string, Uint8Array>();
+          for (const t of tiles) {
+            children.push({
+              ...b,
+              key: t.key,
+              z: t.z,
+              x: t.x,
+              y: t.y,
+              length: t.bytes.byteLength,
+            });
+            payloads.set(t.key, t.bytes);
+          }
+          this.unpackedPacks.delete(b.key);
+          this.unpackedPacks.set(b.key, { blocks: children, payloads });
+          if (this.unpackedPacks.size > 64) {
+            for (const k of this.unpackedPacks.keys()) {
+              if (this.unpackedPacks.size <= 64) break;
+              if (!this.wantedPacks.has(k)) this.unpackedPacks.delete(k);
+            }
+          }
+        })()
+          .catch((e) => {
+            if (controller.signal.aborted || isAbortError(e)) return;
+            if (!this.dead) {
+              this.packFailed.add(b.key);
+              this.error(String(e));
+            }
+          })
+          .finally(() => {
+            if (this.packing.get(b.key) === controller)
+              this.packing.delete(b.key);
+            if (!this.dead) this.invalidate();
+          });
+      }
     }
 
     const view: TileView = {
@@ -386,11 +436,9 @@ export class TileScheduler {
         this.loading.delete(k);
       }
     }
-    const presented = this.presentation.select(view, this.residentKeys());
-    this.protectKeys([...this.wanted, ...presented.map((b) => b.key)]);
-    for (const k of this.wanted) this.touchKey(k);
-    for (const b of presented) this.touchKey(b.key);
-    this.backend.show(presented.map((b) => b.key));
+    // Protect wanted tiles and currently-presented fallbacks before uploading ready meshes
+    // so uploads never evict active fallback coverage mid-transition.
+    this.protectKeys([...this.wanted, ...this.lastPresented]);
 
     // Upload a bounded batch per frame; meshing runs off-thread when backend.prepare is set.
     const start = performance.now();
@@ -405,17 +453,22 @@ export class TileScheduler {
         this.failed.add(k);
         this.error(String(e));
       }
-      this.invalidate();
       if (performance.now() - start >= 4) break;
     }
     const elapsed = performance.now() - start;
     this.prepareMs += elapsed;
     if (this.shared) this.shared.cache.prepareMs += elapsed;
+    if (this.ready.size > 0) this.invalidate();
+
+    // Select visible presentation after uploads so newly uploaded meshes show on the same frame.
+    const presented = this.presentation.select(view, this.residentKeys());
+    this.lastPresented = presented.map((b) => b.key);
+    this.protectKeys([...this.wanted, ...this.lastPresented]);
+    for (const k of this.wanted) this.touchKey(k);
+    for (const b of presented) this.touchKey(b.key);
+    this.backend.show(this.lastPresented);
 
     // Prioritize center-of-viewport tiles first so the user's focal area loads fastest.
-    const n = 2 ** range[0];
-    const centerX = ((bounds[0] + bounds[2]) / 2) * n;
-    const centerY = ((bounds[1] + bounds[3]) / 2) * n;
     const prioritized = [...expandedBlocks].sort((a, b) => {
       const da = ((a.x ?? 0) + 0.5 - centerX) ** 2 + ((a.y ?? 0) + 0.5 - centerY) ** 2;
       const db = ((b.x ?? 0) + 0.5 - centerX) ** 2 + ((b.y ?? 0) + 0.5 - centerY) ** 2;
@@ -479,8 +532,10 @@ export class TileScheduler {
     for (const controller of this.packing.values()) controller.abort();
     this.packing.clear();
     this.unpackedPacks.clear();
+    this.wantedPacks.clear();
     this.packFailed.clear();
     this.ready.clear();
+    this.lastPresented = [];
     this.catalog = undefined;
     if (this.ownedCache) this.ownedCache.clear();
     else this.shared?.cache.releaseOwner(this.ownerToken, this.shared.prefix);
