@@ -118,17 +118,22 @@ export class AtlasMap extends BaseMap {
     map.tiles = new TileScheduler(
       reader,
       {
-        prepare: (_b, bytes, signal) => map.mesher.mesh(bytes, signal),
+        prepare: (b, bytes, signal) => {
+          map.labels.ingestTile(b.key, b.z!, b.x!, b.y!, bytes);
+          return map.mesher.mesh(bytes, signal);
+        },
         upload: (b, packed) => {
           const id = map.allocateTileId(b.key);
           map.renderer.upload_tile(id, b.z!, b.x!, b.y!, packed);
           return map.renderer.tile_bytes_id(id);
         },
         remove: (key) => {
+          map.labels.removeTile(key);
           const id = map.releaseTileId(key);
           if (id !== undefined) map.renderer.remove_tile_id(id);
         },
         show: (keys) => {
+          map.labels.setActiveTiles(keys);
           const ids = new Uint32Array(keys.length);
           let n = 0;
           for (const k of keys) {
@@ -157,6 +162,7 @@ export class AtlasMap extends BaseMap {
   }
 
   protected override onContextRestored() {
+    this.labels?.clearInlineTiles();
     this.tiles?.resetGpu();
   }
 

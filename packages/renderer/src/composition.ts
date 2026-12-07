@@ -134,6 +134,7 @@ export class CompositionMap extends BaseMap implements WorkspaceMap {
   protected override onContextRestored() {
     this.planned = "";
     for (const s of this.sessions.values()) {
+      s.labels.clearInlineTiles();
       s.scheduler.resetGpu();
       s.shown = [];
     }
@@ -338,7 +339,10 @@ export class CompositionMap extends BaseMap implements WorkspaceMap {
       session.scheduler = new TileScheduler(
         tiles,
         {
-          prepare: (_b, bytes, signal) => this.mesher.mesh(bytes, signal),
+          prepare: (b, bytes, signal) => {
+            session.labels.ingestTile(b.key, b.z!, b.x!, b.y!, bytes);
+            return this.mesher.mesh(bytes, signal);
+          },
           upload: (b, packed) => {
             const k = prefix + b.key;
             const id = this.allocateTileId(k);
@@ -346,11 +350,13 @@ export class CompositionMap extends BaseMap implements WorkspaceMap {
             return this.renderer.tile_bytes_id(id);
           },
           remove: (k) => {
+            session.labels.removeTile(k);
             const id = this.releaseTileId(prefix + k);
             if (id !== undefined) this.renderer.remove_tile_id(id);
           },
           show: (keys) => {
             session.shown = keys;
+            session.labels.setActiveTiles(keys);
           },
         },
         () => this.invalidate(),

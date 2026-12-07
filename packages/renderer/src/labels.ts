@@ -12,12 +12,21 @@ import {
   type RoadLabel,
 } from "../../labels/src/index";
 import type { Position, Location } from "../../geocoding/src/model";
+import { TIL3_SUBCLASS } from "../../format/src/tiles";
+import {
+  extractTil3InlineLabels,
+  type ExtractedTil3Labels,
+  type InlinePeakLabel,
+  type InlineRoadShield,
+} from "./til3-decoder";
 
 export type Box = [number, number, number, number];
 export interface LabelStats {
   places?: number;
   roads: number;
   pois: number;
+  shields?: number;
+  peaks?: number;
   loading: number;
   missing: number;
 }
@@ -177,11 +186,62 @@ export function roadPlacement(
   return null;
 }
 
+/** Curated WCAG AA (>= 4.5:1 text, >= 3:1 border) palette for highway shield pills. */
+export function shieldPillColors(
+  subclass: number,
+  labelStyle: MapStyle["labels"],
+): { fill: string; text: string; border: string } {
+  switch (subclass) {
+    case TIL3_SUBCLASS.roads.MOTORWAY:
+    case TIL3_SUBCLASS.roads.MOTORWAY_LINK:
+      return { fill: "#16599c", text: "#ffffff", border: "#f5f8fc" };
+    case TIL3_SUBCLASS.roads.TRUNK:
+      return { fill: "#1a6b48", text: "#ffffff", border: "#f5f8fc" };
+    case TIL3_SUBCLASS.roads.PRIMARY:
+      return { fill: "#edc038", text: "#191d21", border: "#6e5109" };
+    default:
+      return {
+        fill: labelStyle.halo,
+        text: labelStyle.color,
+        border: labelStyle.color,
+      };
+  }
+}
+
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+) {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+}
+
 export class MapLabels {
   roads = true;
   pois = true;
   private dead = false;
   private widths = new Map<string, number>();
+  private inlineTiles = new Map<string, ExtractedTil3Labels>();
+  private activeTileKeys: Set<string> | null = null;
+  private inlineDirty = false;
+  private inlineCache: { shields: InlineRoadShield[]; peaks: InlinePeakLabel[] } = {
+    shields: [],
+    peaks: [],
+  };
   private geometry = new WeakMap<
     RoadLabel,
     { points: Position[]; bounds: Box }
@@ -258,6 +318,91 @@ export class MapLabels {
     this.directoryFailed = false;
     this.failed.clear();
   }
+  /** Extract and cache inline `TIL3` highway `ref` shields & peak elevations during tile meshing. */
+  ingestTile(
+    key: string,
+    z: number,
+    x: number,
+    y: number,
+    bytes: Uint8Array,
+  ) {
+    if (this.dead) return;
+    if (
+      key.startsWith("tile/land/") ||
+      key.startsWith("tile/water/") ||
+      key.startsWith("tile/buildings/") ||
+      key.startsWith("tile/railways/")
+    ) {
+      return;
+    }
+    try {
+      const extracted = extractTil3InlineLabels(bytes, z, x, y);
+      if (extracted.shields.length > 0 || extracted.peaks.length > 0) {
+        this.inlineTiles.set(key, extracted);
+        this.inlineDirty = true;
+      } else if (this.inlineTiles.delete(key)) {
+        this.inlineDirty = true;
+      }
+    } catch {
+      // Malformed/non-TIL3 tiles are validated by the WASM mesher; skip inline extraction.
+    }
+  }
+  removeTile(key: string) {
+    if (this.inlineTiles.delete(key)) this.inlineDirty = true;
+    this.activeTileKeys?.delete(key);
+  }
+  setActiveTiles(keys: readonly string[]) {
+    const next = new Set(keys);
+    let changed =
+      this.activeTileKeys === null || next.size !== this.activeTileKeys.size;
+    if (!changed && this.activeTileKeys) {
+      for (const k of next) {
+        if (!this.activeTileKeys.has(k)) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (changed) {
+      this.activeTileKeys = next;
+      this.inlineDirty = true;
+    }
+  }
+  clearInlineTiles() {
+    if (this.inlineTiles.size > 0 || this.activeTileKeys !== null) {
+      this.inlineTiles.clear();
+      this.activeTileKeys = null;
+      this.inlineCache = { shields: [], peaks: [] };
+      this.inlineDirty = false;
+    }
+  }
+  hasInlineLabels() {
+    return this.inlineTiles.size > 0;
+  }
+  private resolveInlineCandidates() {
+    if (!this.inlineDirty) return this.inlineCache;
+    this.inlineDirty = false;
+    const shields: InlineRoadShield[] = [];
+    const peaks: InlinePeakLabel[] = [];
+    for (const [key, entry] of this.inlineTiles) {
+      if (this.activeTileKeys !== null && !this.activeTileKeys.has(key)) {
+        continue;
+      }
+      shields.push(...entry.shields);
+      peaks.push(...entry.peaks);
+    }
+    shields.sort(
+      (a, b) => a.priority - b.priority || a.ref.localeCompare(b.ref),
+    );
+    peaks.sort(
+      (a, b) =>
+        (b.elevationMeters ?? -9999) - (a.elevationMeters ?? -9999) ||
+        a.gradeRank - b.gradeRank ||
+        a.name.localeCompare(b.name),
+    );
+    this.inlineCache = { shields, peaks };
+    return this.inlineCache;
+  }
   pick(x: number, y: number) {
     return this.hits.find(
       (h) => x >= h.box[0] && x <= h.box[2] && y >= h.box[1] && y <= h.box[3],
@@ -272,7 +417,158 @@ export class MapLabels {
   ): LabelStats {
     this.hits = [];
     const { zoom, width, height } = camera;
-    const stats: LabelStats = { roads: 0, pois: 0, loading: 0, missing: 0 };
+    const stats: LabelStats = {
+      roads: 0,
+      pois: 0,
+      shields: 0,
+      peaks: 0,
+      loading: 0,
+      missing: 0,
+    };
+    const grid =
+      occupied instanceof SpatialBoxGrid ? occupied : new SpatialBoxGrid();
+    const outArray = Array.isArray(occupied) ? occupied : undefined;
+    if (outArray) {
+      for (const box of outArray) grid.insert(box);
+    }
+
+    const [west, north, east, south] = cameraBounds(camera);
+    const toScreen = worldProjector(camera);
+    const placedInlineNames = new Set<string>();
+
+    // Render inline TIL3 road shields & peak elevation captions (active across all zooms
+    // and even on display-only v4 shards without labels/12 blocks), sharing `grid` collision.
+    if (this.inlineTiles.size > 0 && (this.roads || this.pois)) {
+      const { shields, peaks } = this.resolveInlineCandidates();
+      ctx.save();
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.lineJoin = "round";
+
+      if (this.roads && shields.length > 0) {
+        const fontSize = Math.max(10, 10.5 * style.scale);
+        ctx.font = `700 ${fontSize}px "Avenir Next", sans-serif`;
+        const placedRefs = new Map<string, Position[]>();
+        const padX = 6 * style.scale;
+        const pillH = Math.max(16, 16.5 * style.scale);
+        const radius = 4 * style.scale;
+        for (const shield of shields) {
+          if (zoom < shield.minZoom) continue;
+          const [wx, wy] = shield.world;
+          if (wx < west || wx > east || wy < north || wy > south) continue;
+          const [x, y] = toScreen(shield.world);
+          const textW = this.measure(ctx, shield.ref);
+          const pillW = Math.max(textW + padX * 2, 22 * style.scale);
+          const halfW = pillW / 2;
+          const halfH = pillH / 2;
+          const box: Box = [
+            x - halfW - 3,
+            y - halfH - 3,
+            x + halfW + 3,
+            y + halfH + 3,
+          ];
+          if (
+            box[0] < 6 ||
+            box[1] < 6 ||
+            box[2] > width - 6 ||
+            box[3] > height - 6 ||
+            !accepts(box) ||
+            grid.collides(box)
+          ) {
+            continue;
+          }
+          if (
+            placedRefs
+              .get(shield.ref)
+              ?.some((p) => Math.hypot(p[0] - x, p[1] - y) < 190)
+          ) {
+            continue;
+          }
+          const colors = shieldPillColors(shield.subclass, style);
+          drawRoundedRectPath(
+            ctx,
+            x - halfW,
+            y - halfH,
+            pillW,
+            pillH,
+            radius,
+          );
+          ctx.fillStyle = colors.fill;
+          ctx.fill();
+          ctx.strokeStyle = colors.border;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+          ctx.fillStyle = colors.text;
+          ctx.fillText(shield.ref, x, y + 0.5);
+
+          grid.insert(box);
+          outArray?.push(box);
+          placedRefs.set(shield.ref, [
+            ...(placedRefs.get(shield.ref) ?? []),
+            [x, y],
+          ]);
+          stats.roads++;
+          stats.shields = (stats.shields ?? 0) + 1;
+        }
+      }
+
+      if (this.pois && peaks.length > 0) {
+        const fontSize = Math.max(10.5, 11 * style.scale);
+        ctx.font = `600 ${fontSize}px "Avenir Next", sans-serif`;
+        const placedPeaks = new Map<string, Position[]>();
+        for (const peak of peaks) {
+          if (zoom < peak.minZoom) continue;
+          const [wx, wy] = peak.world;
+          if (wx < west || wx > east || wy < north || wy > south) continue;
+          const [x, y] = toScreen(peak.world);
+          const cy = y - 11 * style.scale;
+          const textW = this.measure(ctx, peak.caption);
+          const halfW = textW / 2 + 4;
+          const halfH = 8 * style.scale;
+          const box: Box = [
+            x - halfW,
+            cy - halfH,
+            x + halfW,
+            cy + halfH,
+          ];
+          if (
+            box[0] < 6 ||
+            box[1] < 6 ||
+            box[2] > width - 6 ||
+            box[3] > height - 6 ||
+            !accepts(box) ||
+            grid.collides(box)
+          ) {
+            continue;
+          }
+          const lower = peak.name.toLocaleLowerCase();
+          if (
+            placedPeaks
+              .get(lower)
+              ?.some((p) => Math.hypot(p[0] - x, p[1] - cy) < 110)
+          ) {
+            continue;
+          }
+          ctx.strokeStyle = style.halo;
+          ctx.lineWidth = 3.5;
+          ctx.strokeText(peak.caption, x, cy);
+          ctx.fillStyle = style.color;
+          ctx.fillText(peak.caption, x, cy);
+
+          grid.insert(box);
+          outArray?.push(box);
+          placedPeaks.set(lower, [...(placedPeaks.get(lower) ?? []), [x, cy]]);
+          placedInlineNames.add(
+            `${lower}|${Math.round(x / 55)}|${Math.round(y / 40)}`,
+          );
+          stats.pois++;
+          stats.peaks = (stats.peaks ?? 0) + 1;
+        }
+      }
+
+      ctx.restore();
+    }
+
     const z = this.reader.index.manifest.labelZoom;
     if (z === undefined || zoom < 13 || (!this.roads && !this.pois)) {
       this.wanted = [];
@@ -280,8 +576,7 @@ export class MapLabels {
       this.candidates = { signature: "", roads: [], pois: [] };
       return stats;
     }
-    const n = 2 ** z,
-      [west, north, east, south] = cameraBounds(camera);
+    const n = 2 ** z;
     const range = [
       Math.max(0, Math.floor(west * n)),
       Math.min(n - 1, Math.floor(east * n)),
@@ -390,14 +685,6 @@ export class MapLabels {
       this.wanted.filter((k) => !this.blocks.has(k)).length +
       (this.directoryFailed ? 1 : 0);
 
-    const grid =
-      occupied instanceof SpatialBoxGrid ? occupied : new SpatialBoxGrid();
-    const outArray = Array.isArray(occupied) ? occupied : undefined;
-    if (outArray) {
-      for (const box of outArray) grid.insert(box);
-    }
-
-    const toScreen = worldProjector(camera);
     const screen = (p: Position) => toScreen(project(...p));
     const signature = this.wanted
       .map((k) => `${k}:${this.blocks.has(k)}`)
@@ -476,7 +763,7 @@ export class MapLabels {
       }
     ctx.font = `500 ${11 * style.scale}px "Avenir Next", sans-serif`;
     ctx.textAlign = "left";
-    const seen = new Set<string>();
+    const seen = new Set<string>(placedInlineNames);
     if (this.pois)
       for (const poi of pois) {
         if (zoom < poiMinZoom(poi.category) || seen.has(poi.id)) continue;
@@ -529,6 +816,7 @@ export class MapLabels {
     this.dead = true;
     this.blocks.clear();
     this.widths.clear();
+    this.clearInlineTiles();
     this.candidates = { signature: "", roads: [], pois: [] };
   }
 }

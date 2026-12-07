@@ -178,7 +178,7 @@ function contrastRatio(hexA: string, hexB: string): number {
 }
 
 describe("Phase 6.1 — WASM worker meshing & compact GPU packing", () => {
-  test("mesh_tile produces compact MSH1 packed buffers and skips tile-border building walls", () => {
+  test("mesh_tile produces compact MSH2 packed buffers and skips tile-border building walls", () => {
     ensureWasm();
     const interiorBuilding: Til2Feature = {
       cls: 2,
@@ -224,8 +224,8 @@ describe("Phase 6.1 — WASM worker meshing & compact GPU packing", () => {
     const interiorPacked = mesh_tile(encodeTil2([interiorBuilding, road]));
     const borderPacked = mesh_tile(encodeTil2([borderClippedBuilding, road]));
 
-    // Check MSH1 magic header
-    expect(String.fromCharCode(...interiorPacked.slice(0, 4))).toBe("MSH1");
+    // Check MSH2 magic header, pass count (15), and 16-byte vertex stride
+    expect(String.fromCharCode(...interiorPacked.slice(0, 4))).toBe("MSH2");
     const viewA = new DataView(
       interiorPacked.buffer,
       interiorPacked.byteOffset,
@@ -236,12 +236,18 @@ describe("Phase 6.1 — WASM worker meshing & compact GPU packing", () => {
       borderPacked.byteOffset,
       borderPacked.byteLength,
     );
+    const passCount = viewA.getUint8(13);
+    const vertexStride = viewA.getUint8(14);
+    expect(passCount).toBe(15);
+    expect(vertexStride).toBe(16);
     const vertsA = viewA.getUint32(8, true);
     const vertsB = viewB.getUint32(8, true);
-    const bldgIndicesA = viewA.getUint32(16 + 2 * 12 + 4, true);
-    const bldgIndicesB = viewB.getUint32(16 + 2 * 12 + 4, true);
-    const edgeIndicesA = viewA.getUint32(16 + 8 * 12 + 4, true);
-    const edgeIndicesB = viewB.getUint32(16 + 8 * 12 + 4, true);
+    const PASS_BUILDINGS = 5;
+    const PASS_BUILDING_EDGES = 6;
+    const bldgIndicesA = viewA.getUint32(16 + PASS_BUILDINGS * 12 + 4, true);
+    const bldgIndicesB = viewB.getUint32(16 + PASS_BUILDINGS * 12 + 4, true);
+    const edgeIndicesA = viewA.getUint32(16 + PASS_BUILDING_EDGES * 12 + 4, true);
+    const edgeIndicesB = viewB.getUint32(16 + PASS_BUILDING_EDGES * 12 + 4, true);
 
     expect(vertsA).toBeGreaterThan(0);
     // Border-clipped building touches x=0 and y=0 (2 of 4 walls omitted -> fewer wall + edge indices).
@@ -249,13 +255,13 @@ describe("Phase 6.1 — WASM worker meshing & compact GPU packing", () => {
     expect(edgeIndicesB).toBeLessThan(edgeIndicesA);
     expect(vertsB).toBeLessThan(vertsA);
 
-    // Compact 12-byte vertex + u16 index payload is < 50% of legacy 28-byte non-indexed triangles.
-    const totalIndicesA = Array.from({ length: 9 }, (_, i) =>
+    // Compact 16-byte vertex + u16 index payload stays well under legacy 28-byte non-indexed triangles.
+    const totalIndicesA = Array.from({ length: passCount }, (_, i) =>
       viewA.getUint32(16 + i * 12 + 4, true),
     ).reduce((a, b) => a + b, 0);
     const legacyBytes = totalIndicesA * 28;
-    const gpuBytes = interiorPacked.byteLength - 124;
-    expect(gpuBytes).toBeLessThan(legacyBytes * 0.5);
+    const gpuBytes = interiorPacked.byteLength - (16 + passCount * 12);
+    expect(gpuBytes).toBeLessThan(legacyBytes * 0.65);
   });
 
   test("WorkerTileMesher transfers buffers without detaching caller input and supports AbortSignal", async () => {

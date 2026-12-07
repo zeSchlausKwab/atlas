@@ -51,14 +51,16 @@ beforeAll(async () => {
 });
 
 function msh1TriangleCount(packed: Uint8Array): number {
-  expect(String.fromCharCode(...packed.subarray(0, 4))).toBe("MSH1");
+  const magic = String.fromCharCode(...packed.subarray(0, 4));
+  expect(magic === "MSH2" || magic === "MSH1").toBe(true);
   const dv = new DataView(
     packed.buffer,
     packed.byteOffset,
     packed.byteLength,
   );
+  const passCount = magic === "MSH2" ? dv.getUint8(13) : 9;
   let totalIndices = 0;
-  for (let i = 0; i < 9; i++) {
+  for (let i = 0; i < passCount; i++) {
     totalIndices += dv.getUint32(16 + i * 12 + 4, true);
   }
   return Math.floor(totalIndices / 3);

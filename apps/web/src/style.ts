@@ -32,7 +32,9 @@ export class StyleControls {
       "[data-preset]",
     ))
       button.onclick = () => {
-        this.style = parseStyle(STYLE_PRESETS[button.dataset.preset!]!);
+        const preset = STYLE_PRESETS[button.dataset.preset ?? ""];
+        if (!preset) return;
+        this.style = parseStyle(preset);
         this.apply();
       };
     for (const input of document.querySelectorAll<HTMLInputElement>(
@@ -180,11 +182,13 @@ export class StyleControls {
   private sync() {
     for (const b of document.querySelectorAll<HTMLButtonElement>(
       "[data-preset]",
-    ))
+    )) {
+      const preset = STYLE_PRESETS[b.dataset.preset ?? ""];
       b.setAttribute(
         "aria-pressed",
-        String(this.style.name === STYLE_PRESETS[b.dataset.preset!]!.name),
+        String(!!preset && this.style.name === preset.name),
       );
+    }
     for (const input of document.querySelectorAll<HTMLInputElement>(
       "[data-color]",
     )) {

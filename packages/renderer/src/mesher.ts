@@ -1,5 +1,5 @@
 import { mesh_tile } from "../pkg/atlas_renderer";
-import { prepareTileForWebGL2 } from "./til3-decoder";
+import { prepareNativeTileForWebGL2 } from "./til3-decoder";
 
 export interface TileMesher {
   mesh(bytes: Uint8Array, signal?: AbortSignal): Promise<Uint8Array>;
@@ -27,7 +27,7 @@ export class InlineTileMesher implements TileMesher {
   mesh(bytes: Uint8Array, signal?: AbortSignal): Promise<Uint8Array> {
     if (signal?.aborted) return Promise.reject(abortError());
     try {
-      return Promise.resolve(this.inlineMesh(prepareTileForWebGL2(bytes)));
+      return Promise.resolve(this.inlineMesh(prepareNativeTileForWebGL2(bytes)));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -44,7 +44,7 @@ interface WorkerReply {
   error?: string;
 }
 
-/** Offloads TIL1/TIL2/TIL3 decoding, earcutr tessellation, wall extrusion, and MSH1 packing
+/** Offloads native TIL1/TIL2/TIL3 decoding, earcutr tessellation, wall extrusion, and MSH2 packing
  * onto a dedicated Web Worker with transferable ArrayBuffers and inline fallback. */
 export class WorkerTileMesher implements TileMesher {
   private worker?: Worker;
@@ -130,18 +130,18 @@ export class WorkerTileMesher implements TileMesher {
         cleanup = () => signal.removeEventListener("abort", onAbort);
       }
       this.pending.set(id, { resolve, reject, cleanup });
-      // Normalize TIL3 -> TIL2 when needed and copy before transferring so
-      // AtlasReader's decoded cache buffer stays intact.
-      let normalized: Uint8Array;
+      // Decompress zstd if needed while preserving native TIL3 payloads verbatim,
+      // and copy before transferring so AtlasReader's decoded cache stays intact.
+      let nativeBytes: Uint8Array;
       try {
-        normalized = prepareTileForWebGL2(bytes);
+        nativeBytes = prepareNativeTileForWebGL2(bytes);
       } catch (error) {
         this.pending.delete(id);
         cleanup?.();
         reject(error);
         return;
       }
-      const copy = normalized.slice();
+      const copy = nativeBytes.slice();
       try {
         worker.postMessage(
           {

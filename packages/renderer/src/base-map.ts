@@ -302,6 +302,7 @@ export abstract class BaseMap {
       compiled.colors,
       compiled.widths,
     );
+    this.renderer.set_palette?.(compiled.palette);
     this.style = compiled.style;
     this.invalidate();
   }
