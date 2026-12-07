@@ -55,23 +55,52 @@ pub fn signed_catalog_with_tags(
         .iter()
         .map(|entry| -> Result<Event> {
             let offer = &entry.offer;
-            let mut tags = vec![
+            let is_v4 = offer.get("formatVersion").and_then(Value::as_u64) == Some(4);
+            let mut tags = if is_v4 {
+                let snapshot = offer["manifest"]["snapshot"]
+                    .as_str()
+                    .context("Missing v4 manifest snapshot")?;
+                let mut t = vec![
+                    vec![
+                        "d".into(),
+                        format!("atlas/{}", offer["id"].as_str().context("Missing map id")?),
+                    ],
+                    vec!["l".into(), "atlas-v4".into()],
+                    vec!["t".into(), "atlas-map".into()],
+                    vec!["hash".into(), snapshot.into()],
+                    vec!["expiration".into(), (time + 7 * 86400).to_string()],
+                    vec!["native-peer".into(), peer.into()],
+                ];
+                if let Some(families) = offer["families"].as_array() {
+                    for fam in families {
+                        if let (Some(fid), Some(mroot)) = (
+                            fam.get("id").and_then(Value::as_str),
+                            fam.get("merkleRoot").and_then(Value::as_str),
+                        ) {
+                            t.push(vec!["family-root".into(), fid.into(), mroot.into()]);
+                        }
+                    }
+                }
+                t
+            } else {
                 vec![
-                    "d".into(),
-                    format!("atlas/{}", offer["id"].as_str().context("Missing map id")?),
-                ],
-                vec!["l".into(), "hashtree".into()],
-                vec!["t".into(), "atlas-map".into()],
-                vec![
-                    "hash".into(),
-                    offer["hashtree"]["root"]
-                        .as_str()
-                        .context("Missing root")?
-                        .into(),
-                ],
-                vec!["expiration".into(), (time + 7 * 86400).to_string()],
-                vec!["native-peer".into(), peer.into()],
-            ];
+                    vec![
+                        "d".into(),
+                        format!("atlas/{}", offer["id"].as_str().context("Missing map id")?),
+                    ],
+                    vec!["l".into(), "hashtree".into()],
+                    vec!["t".into(), "atlas-map".into()],
+                    vec![
+                        "hash".into(),
+                        offer["hashtree"]["root"]
+                            .as_str()
+                            .context("Missing root")?
+                            .into(),
+                    ],
+                    vec!["expiration".into(), (time + 7 * 86400).to_string()],
+                    vec!["native-peer".into(), peer.into()],
+                ]
+            };
             let mut seen: HashSet<(String, String)> = tags
                 .iter()
                 .filter(|t| t.len() >= 2)

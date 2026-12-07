@@ -522,7 +522,7 @@ pub async fn run(
         loop {
             ensure!(!cancel.load(Ordering::Relaxed),"Cancelled; native connection closed");
             match receiver.try_recv() {
-                Ok(Input::Select(root))=>{policy.select(&root,now())?; let offer=policy.offers.iter().find(|o|o["hashtree"]["root"]==root).unwrap(); report(json!({"stage":"selected","offer":offer,"message":"Map resource grant active"}));},
+                Ok(Input::Select(root))=>{policy.select(&root,now())?; let offer=policy.offers.iter().find(|o| if o.get("formatVersion").and_then(Value::as_u64) == Some(4) { o["manifest"]["snapshot"] == root } else { o["hashtree"]["root"] == root }).unwrap(); report(json!({"stage":"selected","offer":offer,"message":"Map resource grant active"}));},
                 Ok(Input::Blob(command))=>{
                     if let Err(e)=policy.check(&command.root,&command.hash,now()) {
                         report(json!({"stage":"blob","id":command.id,"error":format!("{e:#}")}));continue;

@@ -94,9 +94,7 @@ impl Event {
             "Encrypted map offers are not supported"
         );
         ensure!(
-            self.has_tag("l", "hashtree")
-                && self.has_tag("t", "atlas-map")
-                && self.tag("native-peer")? == peer,
+            self.has_tag("t", "atlas-map") && self.tag("native-peer")? == peer,
             "Map does not authorize this native provider"
         );
         let content: Value = serde_json::from_str(&self.content)?;
@@ -105,20 +103,43 @@ impl Event {
             "Unsupported native discovery profile"
         );
         let offer = content["map"].clone();
-        let root = offer["hashtree"]["root"]
-            .as_str()
-            .context("Missing map root")?;
-        hash(root)?;
-        ensure!(
-            self.tag("hash")? == root
-                && self.tag("d")?
-                    == format!("atlas/{}", offer["id"].as_str().context("Missing map id")?),
-            "Signed root/address mismatch"
-        );
-        ensure!(
-            offer["url"] == format!("htree://{root}"),
-            "Native maps must use content-addressed references"
-        );
+        let map_id = offer["id"].as_str().context("Missing map id")?;
+        let is_v4 = offer.get("formatVersion").and_then(Value::as_u64) == Some(4);
+        if is_v4 {
+            ensure!(
+                self.has_tag("l", "atlas-v4"),
+                "Map does not authorize this native provider"
+            );
+            let snapshot = offer["manifest"]["snapshot"]
+                .as_str()
+                .context("Missing snapshot")?;
+            hash(snapshot)?;
+            ensure!(
+                self.tag("hash")? == snapshot && self.tag("d")? == format!("atlas/{map_id}"),
+                "Signed root/address mismatch"
+            );
+            ensure!(
+                offer["url"] == format!("atlas-v4://{snapshot}"),
+                "Native maps must use content-addressed references"
+            );
+        } else {
+            ensure!(
+                self.has_tag("l", "hashtree"),
+                "Map does not authorize this native provider"
+            );
+            let root = offer["hashtree"]["root"]
+                .as_str()
+                .context("Missing map root")?;
+            hash(root)?;
+            ensure!(
+                self.tag("hash")? == root && self.tag("d")? == format!("atlas/{map_id}"),
+                "Signed root/address mismatch"
+            );
+            ensure!(
+                offer["url"] == format!("htree://{root}"),
+                "Native maps must use content-addressed references"
+            );
+        }
         let f = &offer["manifest"];
         hash(f["snapshot"].as_str().context("Missing snapshot")?)?;
         ensure!(
@@ -203,15 +224,132 @@ impl Policy {
                 ids.insert(e.tag("d")?.to_owned()),
                 "Ambiguous map revision in catalog"
             );
+            let size = offer["bytes"].as_u64().context("Invalid map size")?;
+            ensure!(
+                size > 0 && size <= 9_007_199_254_740_991,
+                "Invalid map size"
+            );
+            if offer.get("formatVersion").and_then(Value::as_u64) == Some(4) {
+                let root = offer["manifest"]["snapshot"].as_str().unwrap().to_owned();
+                let families = offer["families"]
+                    .as_array()
+                    .context("Missing v4 family descriptors")?;
+                ensure!(
+                    !families.is_empty() && families.len() <= 256,
+                    "Invalid v4 family catalog"
+                );
+                let mut fam_ids = std::collections::HashSet::new();
+                let mut links = HashMap::new();
+                for fam in families {
+                    let fid = fam["id"].as_str().context("Missing family id")?;
+                    ensure!(
+                        !fid.is_empty() && fid.len() <= 128 && fam_ids.insert(fid.to_owned()),
+                        "Invalid or duplicate family id"
+                    );
+                    let mroot = fam["merkleRoot"]
+                        .as_str()
+                        .context("Missing family merkleRoot")?;
+                    hash(mroot)?;
+                    let dir_hash = fam["directoryRootHash"]
+                        .as_str()
+                        .context("Missing family directoryRootHash")?;
+                    hash(dir_hash)?;
+                    let dir_len = fam["directoryRootLength"]
+                        .as_u64()
+                        .context("Missing family directoryRootLength")?;
+                    ensure!(
+                        dir_len > 0 && dir_len <= MAX_BLOB as u64,
+                        "Invalid family directoryRootLength"
+                    );
+                    ensure!(
+                        matches!(
+                            fam["directoryRootCodec"].as_str(),
+                            Some("zstd" | "gzip")
+                        ),
+                        "Invalid family directoryRootCodec"
+                    );
+                    ensure!(
+                        fam["blockPrefix"]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty() && s.ends_with('/')),
+                        "Invalid family blockPrefix"
+                    );
+                    ensure!(
+                        fam["encoding"].as_str().is_some_and(|s| !s.is_empty()),
+                        "Invalid family encoding"
+                    );
+                    ensure!(
+                        fam["bytes"]
+                            .as_u64()
+                            .is_some_and(|n| n <= 9_007_199_254_740_991)
+                            && fam["blockCount"]
+                                .as_u64()
+                                .is_some_and(|n| n <= 9_007_199_254_740_991),
+                        "Invalid family byte/block counts"
+                    );
+                    if let Some(schema) = fam.get("schema") {
+                        ensure!(
+                            schema["id"].as_str().is_some_and(|s| !s.is_empty())
+                                && schema["version"].as_u64().is_some_and(|v| v >= 1),
+                            "Invalid family schema"
+                        );
+                    }
+                    if let Some(tp) = fam.get("tilePack") {
+                        ensure!(
+                            tp["minZoom"].as_u64().is_some_and(|z| z <= 24)
+                                && matches!(tp["packSize"].as_u64(), Some(4 | 8)),
+                            "Invalid family tilePack"
+                        );
+                    }
+                    let cov = &fam["coverage"];
+                    let cb = cov["bounds"]
+                        .as_array()
+                        .context("Missing family coverage bounds")?;
+                    ensure!(cb.len() == 4, "Invalid family bounds");
+                    let cn: Vec<f64> = cb
+                        .iter()
+                        .map(|v| v.as_f64().context("Invalid family bound"))
+                        .collect::<Result<_>>()?;
+                    ensure!(
+                        cn[0] >= -180.
+                            && cn[2] <= 180.
+                            && cn[1] >= -90.
+                            && cn[3] <= 90.
+                            && cn[0] < cn[2]
+                            && cn[1] < cn[3],
+                        "Invalid family geographic bounds"
+                    );
+                    if cov.get("minZoom").is_some() || cov.get("maxZoom").is_some() {
+                        let lo = cov["minZoom"]
+                            .as_u64()
+                            .context("Invalid family coverage minZoom")?;
+                        let hi = cov["maxZoom"]
+                            .as_u64()
+                            .context("Invalid family coverage maxZoom")?;
+                        ensure!(lo <= hi && hi <= 24, "Invalid family coverage zoom range");
+                    }
+                    links.insert(
+                        dir_hash.to_owned(),
+                        Link {
+                            kind: 0,
+                            size: dir_len,
+                            depth: 0,
+                        },
+                    );
+                }
+                ensure!(!p.roots.contains_key(&root), "Duplicate root");
+                let added = links.len();
+                p.roots.insert(root, Root { expires, links });
+                p.offers.push(offer);
+                p.count += added;
+                continue;
+            }
             let tree = &offer["hashtree"];
             let root = tree["root"].as_str().unwrap().to_owned();
-            let size = offer["bytes"].as_u64().context("Invalid map size")?;
             let chunk = tree["chunkBytes"].as_u64().context("Invalid chunk size")?;
             ensure!(
                 tree["version"] == 1
                     && tree["bytes"] == size
-                    && size > 0
-                    && size <= 9_007_199_254_740_991
                     && (16384..=MAX_BLOB as u64).contains(&chunk),
                 "Invalid tree descriptor"
             );
@@ -546,5 +684,99 @@ mod tests {
         dup_peer.push(vec!["native-peer".into(), "other".into()]);
         let (bytes, publisher) = sign_with_tags(&root, 20000, dup_peer);
         assert!(Policy::discover(&bytes, &publisher, "peer", 1001).is_err());
+    }
+
+    #[test]
+    fn discovers_and_validates_v4_and_mixed_v3_v4_signed_catalogs() {
+        let secp = Secp256k1::new();
+        let secret = [13u8; 32];
+        let key = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&secret).unwrap());
+        let publisher = key.x_only_public_key().0.to_string();
+
+        let snapshot = "aa".repeat(32);
+        let merkle_root = "bb".repeat(32);
+        let dir_root_hash = "cc".repeat(32);
+        let v4_offer = json!({
+            "id": "v4-alps",
+            "formatVersion": 4,
+            "url": format!("atlas-v4://{snapshot}"),
+            "bytes": 123456,
+            "manifest": {
+                "snapshot": snapshot,
+                "name": "Alps V4",
+                "bounds": [15.3, 47.6, 15.72, 48.12],
+                "minZoom": 0,
+                "maxZoom": 16
+            },
+            "families": [{
+                "id": "tile:roads",
+                "schema": { "id": "atlas/tile", "version": 3 },
+                "merkleRoot": merkle_root,
+                "directoryRootHash": dir_root_hash,
+                "directoryRootLength": 512,
+                "directoryRootCodec": "zstd",
+                "blockPrefix": "tile/roads/",
+                "encoding": "atlas-til3",
+                "coverage": { "bounds": [15.3, 47.6, 15.72, 48.12], "minZoom": 0, "maxZoom": 16 },
+                "bytes": 65432,
+                "blockCount": 12,
+                "tilePack": { "minZoom": 14, "packSize": 4 }
+            }]
+        });
+        let v3_root = "dd".repeat(32);
+        let v3_offer = json!({
+            "id": "v3-legacy",
+            "url": format!("htree://{v3_root}"),
+            "bytes": 20000,
+            "manifest": {
+                "snapshot": "ee".repeat(32),
+                "name": "Legacy V3",
+                "bounds": [15.3, 47.6, 15.72, 48.12],
+                "minZoom": 0,
+                "maxZoom": 16
+            },
+            "hashtree": {
+                "version": 1,
+                "root": v3_root,
+                "bytes": 20000,
+                "chunkBytes": 65536,
+                "providers": []
+            }
+        });
+
+        let (signed_pub, bytes) =
+            crate::server::signed_catalog(&[v4_offer.clone(), v3_offer], "peer", secret).unwrap();
+        assert_eq!(signed_pub, publisher);
+        let t = now();
+        let mut policy = Policy::discover(&bytes, &publisher, "peer", t).unwrap();
+        assert_eq!(policy.offers.len(), 2);
+        assert_eq!(policy.offers[0]["formatVersion"], 4);
+        assert!(policy.offers[0].get("hashtree").is_none());
+        policy.select(&snapshot, t).unwrap();
+        policy.check(&snapshot, &dir_root_hash, t).unwrap();
+        assert!(policy.check(&snapshot, &"ff".repeat(32), t).is_err());
+
+        // V4 event with wrong `l` tag (hashtree instead of atlas-v4) must be rejected.
+        let mut events: Vec<Event> = serde_json::from_slice(&bytes).unwrap();
+        let mut bad_event = events.remove(0);
+        for tag in &mut bad_event.tags {
+            if tag.len() == 2 && tag[0] == "l" {
+                tag[1] = "hashtree".into();
+            }
+        }
+        let d = bad_event.digest().unwrap();
+        bad_event.id = hex::encode(d);
+        bad_event.sig = secp
+            .sign_schnorr_no_aux_rand(&Message::from_digest(d), &key)
+            .to_string();
+        let bad_bytes = serde_json::to_vec(&vec![bad_event]).unwrap();
+        assert!(Policy::discover(&bad_bytes, &publisher, "peer", t).is_err());
+
+        // V4 offer with empty families array must be rejected.
+        let mut empty_fam = v4_offer;
+        empty_fam["families"] = json!([]);
+        let (_, empty_bytes) =
+            crate::server::signed_catalog(&[empty_fam], "peer", secret).unwrap();
+        assert!(Policy::discover(&empty_bytes, &publisher, "peer", t).is_err());
     }
 }

@@ -1,9 +1,14 @@
 //! Read-only adapter for the running Atlas host's existing publication indexes.
 //! No map copy, re-index, network proxy or access to the host's private identities.
-use crate::{MAX_BLOB, policy::hash, verify};
+use crate::{
+    MAX_BLOB,
+    atlas_v4::{ATLAS_VERSION_4, AtlasV4Archive, DataFamilyV4, open_v4_archive, peek_header},
+    policy::hash,
+    verify,
+};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use serde_json::Value;
+use serde_json::{Value, json as json_val};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, Metadata},
@@ -422,9 +427,252 @@ impl Map {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct V4BlockLoc {
+    file_id: u32,
+    offset: u64,
+    length: u64,
+}
+
+enum V4IndexEntry {
+    Single(V4BlockLoc),
+    Multiple(Vec<V4BlockLoc>),
+}
+
+fn is_valid_hosted_map_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+fn extract_v4_spatial_tags(
+    manifest: &Value,
+    file_len: u64,
+    families: &[DataFamilyV4],
+    optional_pub: Option<&Value>,
+) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut push_tag = |k: &str, v: String| {
+        if seen.insert((k.to_owned(), v.clone())) {
+            out.push(vec![k.to_owned(), v]);
+        }
+    };
+
+    if let Some(b) = manifest["bounds"].as_array() {
+        if b.len() == 4
+            && let (Some(w), Some(s), Some(e), Some(n)) =
+                (b[0].as_f64(), b[1].as_f64(), b[2].as_f64(), b[3].as_f64())
+        {
+            push_tag("bbox", format!("{w},{s},{e},{n}"));
+        }
+    }
+    push_tag("bytes", file_len.to_string());
+    if let Some(shard) = manifest.get("shard").and_then(Value::as_str)
+        && !shard.is_empty()
+    {
+        push_tag("t", format!("atlas-{}", shard.replace('/', "-")));
+    }
+    if let Some(date) = manifest["source"]["extraction"]["sourceDate"].as_str()
+        && !date.is_empty()
+    {
+        push_tag("source-date", date.to_owned());
+    }
+    let has_tiles = families.iter().any(|f| f.id.starts_with("tile:"));
+    if has_tiles {
+        push_tag("cap", "vector".to_owned());
+    }
+    for fam in families {
+        if fam.id.starts_with("routing:")
+            || fam.id.starts_with("dem:")
+            || fam.id.starts_with("transit:")
+            || fam.id.starts_with("raster:")
+            || matches!(fam.id.as_str(), "ai-scene" | "poi-meta" | "knowledge")
+        {
+            push_tag("cap", fam.id.clone());
+        }
+    }
+    if let Some(pub_val) = optional_pub {
+        for tag in extract_spatial_tags(pub_val) {
+            if tag.len() == 2 && seen.insert((tag[0].clone(), tag[1].clone())) {
+                out.push(tag);
+            }
+        }
+    }
+    out
+}
+
+struct V4Map {
+    id: String,
+    snapshot: String,
+    family_roots: Vec<String>,
+    offer: Value,
+    extra_tags: Vec<Vec<String>>,
+    path: PathBuf,
+    file: File,
+    file_len: u64,
+    fingerprint: String,
+    job_stamp: Option<FileStamp>,
+    job_live: bool,
+    pub_stamp: Option<FileStamp>,
+    archive_stamp: Option<FileStamp>,
+    fingerprint_ok: bool,
+}
+
+impl V4Map {
+    /// Load and directly index an `.atlas` v4 archive without any Hashtree SQLite database.
+    /// Returns `Ok(None)` when the archive is not version 4 (e.g. legacy v3).
+    fn load(directory: &Path, id: &str, atlas_path: &Path) -> Result<Option<(Self, AtlasV4Archive)>> {
+        let header = match peek_header(atlas_path) {
+            Ok(h) => h,
+            Err(_) => return Ok(None),
+        };
+        if header.version != ATLAS_VERSION_4 {
+            return Ok(None);
+        }
+        let canonical = atlas_path.canonicalize()?;
+        let expected_path = directory
+            .join("hosted")
+            .join(format!("{id}.atlas"))
+            .canonicalize()?;
+        ensure!(
+            canonical == expected_path,
+            "v4 archive points outside hosted directory"
+        );
+
+        let job_path = directory.join("hosted").join(format!("{id}.json"));
+        let job_stamp = FileStamp::of(&job_path);
+        ensure!(job_stamp.is_some(), "Missing hosted job metadata");
+        let job = json(&job_path)?;
+        ensure!(job["state"] == "ready", "Hosted v4 map is not ready");
+
+        let file = File::open(&canonical)?;
+        let file_meta = file.metadata()?;
+        let fp = fingerprint(&file_meta);
+        let archive = open_v4_archive(&file, file_meta.len())?;
+
+        ensure!(
+            job["manifest"]["snapshot"] == archive.snapshot,
+            "Hosted v4 job metadata snapshot mismatch"
+        );
+
+        let pub_path = directory.join("hashtree").join(format!("{id}.json"));
+        let pub_stamp = FileStamp::of(&pub_path);
+        let optional_pub = pub_stamp.and_then(|_| json(&pub_path).ok());
+
+        let families_json: Vec<Value> = archive
+            .families
+            .iter()
+            .map(DataFamilyV4::to_catalog_json)
+            .collect();
+        let family_roots: Vec<String> = archive
+            .families
+            .iter()
+            .map(|f| f.merkle_root.clone())
+            .collect();
+        let extra_tags = extract_v4_spatial_tags(
+            &archive.manifest,
+            archive.header.file_length,
+            &archive.families,
+            optional_pub.as_ref(),
+        );
+        let offer = json_val!({
+            "id": id,
+            "formatVersion": 4,
+            "url": format!("atlas-v4://{}", archive.snapshot),
+            "bytes": archive.header.file_length,
+            "manifest": archive.manifest.clone(),
+            "families": families_json,
+        });
+
+        let job_live = job["served"] != false;
+        let map = Self {
+            id: id.to_owned(),
+            snapshot: archive.snapshot.clone(),
+            family_roots,
+            offer,
+            extra_tags,
+            path: canonical,
+            file,
+            file_len: file_meta.len(),
+            fingerprint: fp,
+            job_stamp,
+            job_live,
+            pub_stamp,
+            archive_stamp: Some(FileStamp::from_meta(&file_meta)),
+            fingerprint_ok: true,
+        };
+        Ok(Some((map, archive)))
+    }
+
+    fn refresh_metadata(&mut self, directory: &Path, force: bool) {
+        let job_path = directory.join("hosted").join(format!("{}.json", self.id));
+        let cur_job_stamp = FileStamp::of(&job_path);
+        if force || cur_job_stamp != self.job_stamp {
+            self.job_stamp = cur_job_stamp;
+            self.job_live = cur_job_stamp.is_some()
+                && json(&job_path)
+                    .map(|job| {
+                        job["state"] == "ready"
+                            && job["served"] != false
+                            && job["manifest"]["snapshot"] == self.snapshot
+                    })
+                    .unwrap_or(false);
+        }
+
+        let pub_path = directory.join("hashtree").join(format!("{}.json", self.id));
+        let cur_pub_stamp = FileStamp::of(&pub_path);
+        if cur_pub_stamp != self.pub_stamp {
+            self.pub_stamp = cur_pub_stamp;
+            if let Some(pub_val) = cur_pub_stamp.and_then(|_| json(&pub_path).ok()) {
+                let mut seen: HashSet<(String, String)> = self
+                    .extra_tags
+                    .iter()
+                    .filter(|t| t.len() == 2)
+                    .map(|t| (t[0].clone(), t[1].clone()))
+                    .collect();
+                for tag in extract_spatial_tags(&pub_val) {
+                    if tag.len() == 2 && seen.insert((tag[0].clone(), tag[1].clone())) {
+                        self.extra_tags.push(tag);
+                    }
+                }
+            }
+        }
+
+        let cur_archive_stamp = FileStamp::of(&self.path);
+        if force || cur_archive_stamp != self.archive_stamp {
+            self.archive_stamp = cur_archive_stamp;
+            self.fingerprint_ok = fs::metadata(&self.path)
+                .ok()
+                .zip(self.file.metadata().ok())
+                .is_some_and(|(pm, fm)| {
+                    self.file_len = fm.len();
+                    fingerprint(&pm) == self.fingerprint && fingerprint(&fm) == self.fingerprint
+                });
+        }
+    }
+
+    fn is_live_for(&self, fips_enabled: bool, access: &AccessPolicies, peer: Option<&str>) -> bool {
+        if !fips_enabled || !self.job_live {
+            return false;
+        }
+        access.can_access(&self.id, peer)
+    }
+
+    fn matches_root(&self, root: &str) -> bool {
+        self.snapshot == root || self.family_roots.iter().any(|r| r == root)
+    }
+}
+
 pub struct HostStore {
     directory: PathBuf,
     maps: Vec<Map>,
+    v4_maps: Vec<V4Map>,
+    v4_block_index: HashMap<[u8; 32], V4IndexEntry>,
+    hosted_dir_stamp: Option<FileStamp>,
     hashtree_dir_stamp: Option<FileStamp>,
     settings_stamp: Option<FileStamp>,
     fips_enabled: bool,
@@ -441,6 +689,9 @@ impl HostStore {
         let mut store = Self {
             directory,
             maps: Vec::new(),
+            v4_maps: Vec::new(),
+            v4_block_index: HashMap::new(),
+            hosted_dir_stamp: None,
             hashtree_dir_stamp: None,
             settings_stamp: None,
             fips_enabled: false,
@@ -452,15 +703,19 @@ impl HostStore {
         };
         store.scan_maps()?;
         store.refresh_now();
-        let has_any_live = store.maps.iter().any(|m| {
+        let has_any_v3_live = store.maps.iter().any(|m| {
             store.fips_enabled
                 && m.job_live
                 && m.pub_live
                 && m.fingerprint_ok
                 && (m.pub_has_event || store.access.is_private(&m.id))
         });
+        let has_any_v4_live = store
+            .v4_maps
+            .iter()
+            .any(|m| store.fips_enabled && m.job_live && m.fingerprint_ok);
         ensure!(
-            has_any_live,
+            has_any_v3_live || has_any_v4_live,
             "No currently served, published maps have usable indexes"
         );
         Ok(store)
@@ -476,34 +731,109 @@ impl HostStore {
         self
     }
 
-    fn scan_maps(&mut self) -> Result<()> {
-        let hashtree_dir = self.directory.join("hashtree");
-        self.hashtree_dir_stamp = FileStamp::of(&hashtree_dir);
-        let existing_ids: HashSet<String> = self.maps.iter().map(|m| m.id.clone()).collect();
-        let mut added = false;
-        for entry in fs::read_dir(&hashtree_dir)? {
-            let path = entry?.path();
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if path.extension().and_then(|s| s.to_str()) != Some("json")
-                || id.len() != 36
-                || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
-            {
-                continue;
+    pub fn v4_map_count(&self) -> usize {
+        self.v4_maps.len()
+    }
+
+    pub fn v4_indexed_block_count(&self) -> usize {
+        self.v4_block_index.len()
+    }
+
+    fn insert_v4_block(&mut self, digest: [u8; 32], loc: V4BlockLoc) {
+        match self.v4_block_index.entry(digest) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(V4IndexEntry::Single(loc));
             }
-            if existing_ids.contains(id) {
-                continue;
-            }
-            match Map::load(&self.directory, id, &path) {
-                Ok(map) => {
-                    self.maps.push(map);
-                    added = true;
+            std::collections::hash_map::Entry::Occupied(mut o) => match o.get_mut() {
+                V4IndexEntry::Single(existing) => {
+                    if existing.file_id != loc.file_id {
+                        let prev = *existing;
+                        *o.get_mut() = V4IndexEntry::Multiple(vec![prev, loc]);
+                    }
                 }
-                Err(e) => eprintln!("Skipping hosted map {id}: {e}"),
+                V4IndexEntry::Multiple(list) => {
+                    if !list.iter().any(|e| e.file_id == loc.file_id) {
+                        list.push(loc);
+                    }
+                }
+            },
+        }
+    }
+
+    fn scan_maps(&mut self) -> Result<()> {
+        // 1. Scan `hosted/*.atlas` for `.atlas` v4 archives (zero Hashtree SQLite DB needed).
+        let hosted_dir = self.directory.join("hosted");
+        self.hosted_dir_stamp = FileStamp::of(&hosted_dir);
+        let mut loaded_v4_ids: HashSet<String> =
+            self.v4_maps.iter().map(|m| m.id.clone()).collect();
+        if let Ok(entries) = fs::read_dir(&hosted_dir) {
+            for entry in entries {
+                let path = entry?.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("atlas") {
+                    continue;
+                }
+                let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !is_valid_hosted_map_id(id) || loaded_v4_ids.contains(id) {
+                    continue;
+                }
+                match V4Map::load(&self.directory, id, &path) {
+                    Ok(Some((map, archive))) => {
+                        let file_id = self.v4_maps.len() as u32;
+                        for blk in &archive.indexed_blobs {
+                            self.insert_v4_block(
+                                blk.hash,
+                                V4BlockLoc {
+                                    file_id,
+                                    offset: blk.abs_offset,
+                                    length: blk.length,
+                                },
+                            );
+                        }
+                        loaded_v4_ids.insert(map.id.clone());
+                        self.v4_maps.push(map);
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("Skipping hosted v4 map {id}: {e}"),
+                }
             }
         }
-        if added {
+
+        // 2. Scan `hashtree/*.json` for legacy v3 Hashtree archives (optional when hosting v4-only).
+        let hashtree_dir = self.directory.join("hashtree");
+        self.hashtree_dir_stamp = FileStamp::of(&hashtree_dir);
+        let existing_v3_ids: HashSet<String> = self.maps.iter().map(|m| m.id.clone()).collect();
+        let mut added_v3 = false;
+        match fs::read_dir(&hashtree_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let path = entry?.path();
+                    let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if path.extension().and_then(|s| s.to_str()) != Some("json")
+                        || id.len() != 36
+                        || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
+                    {
+                        continue;
+                    }
+                    if existing_v3_ids.contains(id) || loaded_v4_ids.contains(id) {
+                        continue;
+                    }
+                    match Map::load(&self.directory, id, &path) {
+                        Ok(map) => {
+                            self.maps.push(map);
+                            added_v3 = true;
+                        }
+                        Err(e) => eprintln!("Skipping hosted map {id}: {e}"),
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if added_v3 {
             self.sort_maps();
         }
         Ok(())
@@ -551,12 +881,18 @@ impl HostStore {
             self.access = AccessPolicies::parse_file(&access_path);
         }
 
+        let hosted_dir = self.directory.join("hosted");
+        let cur_hosted_stamp = FileStamp::of(&hosted_dir);
         let hashtree_dir = self.directory.join("hashtree");
-        let cur_dir_stamp = FileStamp::of(&hashtree_dir);
-        if cur_dir_stamp != self.hashtree_dir_stamp {
+        let cur_hashtree_stamp = FileStamp::of(&hashtree_dir);
+        if cur_hosted_stamp != self.hosted_dir_stamp || cur_hashtree_stamp != self.hashtree_dir_stamp
+        {
             let _ = self.scan_maps();
         }
 
+        for m in &mut self.v4_maps {
+            m.refresh_metadata(&self.directory, false);
+        }
         for m in &mut self.maps {
             m.refresh_metadata(&self.directory, false);
         }
@@ -576,7 +912,8 @@ impl HostStore {
 
     pub fn catalog_offers_for_peer(&mut self, peer_pubkey: Option<&str>) -> Vec<CatalogOffer> {
         self.refresh_now();
-        self.maps
+        let mut combined: Vec<CatalogOffer> = self
+            .v4_maps
             .iter()
             .filter(|m| {
                 m.fingerprint_ok && m.is_live_for(self.fips_enabled, &self.access, peer_pubkey)
@@ -585,11 +922,36 @@ impl HostStore {
                 offer: m.offer.clone(),
                 extra_tags: m.extra_tags.clone(),
             })
-            .collect()
+            .chain(
+                self.maps
+                    .iter()
+                    .filter(|m| {
+                        m.fingerprint_ok
+                            && m.is_live_for(self.fips_enabled, &self.access, peer_pubkey)
+                    })
+                    .map(|m| CatalogOffer {
+                        offer: m.offer.clone(),
+                        extra_tags: m.extra_tags.clone(),
+                    }),
+            )
+            .collect();
+        combined.sort_by_key(|c| {
+            (
+                c.offer["manifest"]["rasters"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty()),
+                c.offer["manifest"]["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+                c.offer["id"].as_str().unwrap_or("").to_owned(),
+            )
+        });
+        combined
     }
 
-    /// Resolve an authorized hosted map ID for a Hashtree root (public maps preferred first,
-    /// then private maps authorized for `peer_pubkey` in `map-access.json`).
+    /// Resolve an authorized hosted map ID for a Hashtree root or v4 snapshot/family Merkle root
+    /// (public maps preferred first, then private maps authorized for `peer_pubkey` in `map-access.json`).
     pub fn resolve_map_id_for_root(
         &mut self,
         root: &str,
@@ -611,7 +973,15 @@ impl HostStore {
         if !self.fips_enabled {
             return None;
         }
-        // Prefer public published maps first, matching apps/server/discovery.ts liveMapsByRoot().
+        // Prefer public maps first (v4 then v3), matching apps/server/discovery.ts liveMapsByRoot().
+        if let Some(m) = self.v4_maps.iter().find(|m| {
+            m.matches_root(root)
+                && m.fingerprint_ok
+                && m.job_live
+                && !self.access.is_private(&m.id)
+        }) {
+            return Some(m.id.clone());
+        }
         if let Some(m) = self.maps.iter().find(|m| {
             m.root == root
                 && m.fingerprint_ok
@@ -619,6 +989,15 @@ impl HostStore {
                 && m.pub_live
                 && m.pub_has_event
                 && !self.access.is_private(&m.id)
+        }) {
+            return Some(m.id.clone());
+        }
+        if let Some(m) = self.v4_maps.iter().find(|m| {
+            m.matches_root(root)
+                && m.fingerprint_ok
+                && m.job_live
+                && self.access.is_private(&m.id)
+                && self.access.can_access(&m.id, peer_pubkey)
         }) {
             return Some(m.id.clone());
         }
@@ -649,6 +1028,50 @@ impl HostStore {
         if !self.fips_enabled {
             return Ok(None);
         }
+
+        // Fast path: direct O(1) sha256 -> (fileId, offset, length) lookup across `.atlas` v4 archives.
+        if let Some(entry) = self.v4_block_index.get(&expected) {
+            let locs: Vec<V4BlockLoc> = match entry {
+                V4IndexEntry::Single(loc) => vec![*loc],
+                V4IndexEntry::Multiple(list) => list.clone(),
+            };
+            let mut saw_tampered_live = false;
+            for loc in locs {
+                let m = &mut self.v4_maps[loc.file_id as usize];
+                if !m.is_live_for(self.fips_enabled, &self.access, peer_pubkey) {
+                    continue;
+                }
+                if !m.fingerprint_ok {
+                    saw_tampered_live = true;
+                    continue;
+                }
+                ensure!(
+                    loc.length > 0 && loc.length <= MAX_BLOB as u64,
+                    "Indexed blob exceeds native bound"
+                );
+                ensure!(
+                    loc.offset
+                        .checked_add(loc.length)
+                        .is_some_and(|n| n <= m.file_len),
+                    "Indexed range exceeds file"
+                );
+                let mut data = vec![0u8; loc.length as usize];
+                if let Err(err) = m.file.read_exact_at(&mut data, loc.offset) {
+                    m.fingerprint_ok = false;
+                    return Err(err).context("Hosted map archive read failed; file may have changed");
+                }
+                if self.verify_served_blobs {
+                    verify(&data, &expected)?;
+                }
+                return Ok(Some(data));
+            }
+            ensure!(
+                !saw_tampered_live,
+                "Hosted map changed; republish before reading"
+            );
+        }
+
+        // Legacy v3 fallback via Hashtree SQLite index.
         for m in &mut self.maps {
             if !m.is_live_for(self.fips_enabled, &self.access, peer_pubkey) {
                 continue;
@@ -998,5 +1421,304 @@ mod tests {
         // After TTL expires, get() refreshes and immediately stops serving.
         std::thread::sleep(Duration::from_millis(60));
         assert!(store.get(&f.root).unwrap().is_none());
+    }
+
+    #[test]
+    fn indexes_v4_archive_directly_with_zero_hashtree_sqlite_and_coexists_with_v3() {
+        use crate::atlas_v4::{
+            IndexCodec, TilePackDescriptor, compress_zstd,
+            test_builder::{TestFamilySpec, TestInputBlock, build_v4_archive},
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "atlas-host-store-v4-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // Deliberately DO NOT create `hashtree/` directory or any SQLite database!
+        for p in ["hosted", "fips"] {
+            fs::create_dir_all(dir.join(p)).unwrap();
+        }
+        fs::write(
+            dir.join("fips/settings.json"),
+            json!({"enabled": true}).to_string(),
+        )
+        .unwrap();
+
+        let shared_til3 = compress_zstd(b"TIL3\x00\x00\x00\x00\x00\x00shared-roads-tile");
+        let tpk1_block = compress_zstd(b"TPK1\x04\x01\x00\x0a\x00\x00\x00TIL3-pack!");
+        let search_block = br#"{"places":["Vienna"]}"#.to_vec();
+
+        let pub_v4 = build_v4_archive(
+            "V4 Public Alps",
+            [15.3, 47.6, 15.72, 48.12],
+            0,
+            16,
+            vec![
+                TestFamilySpec {
+                    id: "tile:roads".into(),
+                    schema_id: "atlas/tile".into(),
+                    schema_version: 3,
+                    encoding: "atlas-til3".into(),
+                    block_prefix: "tile/roads/".into(),
+                    bounds: [15.3, 47.6, 15.72, 48.12],
+                    min_zoom: Some(0),
+                    max_zoom: Some(16),
+                    tile_pack: Some(TilePackDescriptor {
+                        min_zoom: 14,
+                        pack_size: 4,
+                    }),
+                    blocks: vec![
+                        TestInputBlock {
+                            key: "tile/roads/10/556/356".into(),
+                            stored_bytes: shared_til3.clone(),
+                            codec: IndexCodec::Zstd,
+                            raw_length: 27,
+                            features: 3,
+                            spatial: Some(("tile/roads".into(), 10, 556, 356)),
+                        },
+                        TestInputBlock {
+                            key: "tile/roads/14/p/2224/1424".into(),
+                            stored_bytes: tpk1_block.clone(),
+                            codec: IndexCodec::Zstd,
+                            raw_length: 21,
+                            features: 12,
+                            spatial: Some(("tile/roads/p".into(), 14, 2224, 1424)),
+                        },
+                    ],
+                },
+                TestFamilySpec {
+                    id: "search".into(),
+                    schema_id: "atlas/search".into(),
+                    schema_version: 1,
+                    encoding: "atlas-search".into(),
+                    block_prefix: "search/".into(),
+                    bounds: [15.3, 47.6, 15.72, 48.12],
+                    min_zoom: None,
+                    max_zoom: None,
+                    tile_pack: None,
+                    blocks: vec![TestInputBlock {
+                        key: "search/locations".into(),
+                        stored_bytes: search_block.clone(),
+                        codec: IndexCodec::Raw,
+                        raw_length: search_block.len() as u64,
+                        features: 1,
+                        spatial: None,
+                    }],
+                },
+            ],
+            true,
+        )
+        .unwrap();
+
+        fs::write(dir.join(format!("hosted/{ID}.atlas")), &pub_v4.bytes).unwrap();
+        fs::write(
+            dir.join(format!("hosted/{ID}.json")),
+            json!({
+                "state": "ready",
+                "served": true,
+                "manifest": { "snapshot": pub_v4.snapshot }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Also add a PRIVATE v4 map sharing `shared_til3` plus a private-only block.
+        let priv_only = compress_zstd(b"TIL3\x00\x00\x00\x00\x00\x00private-secret-tile");
+        let priv_v4 = build_v4_archive(
+            "V4 Private Topo",
+            [15.3, 47.6, 15.72, 48.12],
+            0,
+            16,
+            vec![TestFamilySpec {
+                id: "tile:roads".into(),
+                schema_id: "atlas/tile".into(),
+                schema_version: 3,
+                encoding: "atlas-til3".into(),
+                block_prefix: "tile/roads/".into(),
+                bounds: [15.3, 47.6, 15.72, 48.12],
+                min_zoom: Some(0),
+                max_zoom: Some(16),
+                tile_pack: None,
+                blocks: vec![
+                    TestInputBlock {
+                        key: "tile/roads/10/556/356".into(),
+                        stored_bytes: shared_til3.clone(),
+                        codec: IndexCodec::Zstd,
+                        raw_length: 27,
+                        features: 3,
+                        spatial: Some(("tile/roads".into(), 10, 556, 356)),
+                    },
+                    TestInputBlock {
+                        key: "tile/roads/10/557/356".into(),
+                        stored_bytes: priv_only.clone(),
+                        codec: IndexCodec::Zstd,
+                        raw_length: 29,
+                        features: 2,
+                        spatial: Some(("tile/roads".into(), 10, 557, 356)),
+                    },
+                ],
+            }],
+            true,
+        )
+        .unwrap();
+        fs::write(dir.join(format!("hosted/{ID2}.atlas")), &priv_v4.bytes).unwrap();
+        fs::write(
+            dir.join(format!("hosted/{ID2}.json")),
+            json!({
+                "state": "ready",
+                "served": true,
+                "manifest": { "snapshot": priv_v4.snapshot }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let authed_peer = "44".repeat(32);
+        let stranger = "55".repeat(32);
+        fs::write(
+            dir.join("map-access.json"),
+            json!({
+                "version": 1,
+                "maps": {
+                    ID2: {
+                        "visibility": "private",
+                        "allowedPubkeys": [format!("02{authed_peer}")],
+                        "tokens": []
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(!dir.join("hashtree").exists());
+        let mut store = HostStore::open(&dir)
+            .unwrap()
+            .with_verify_served_blobs(true)
+            .with_refresh_ttl(Duration::from_millis(10));
+        assert_eq!(store.v4_map_count(), 2);
+        assert!(store.v4_indexed_block_count() >= 9);
+
+        // Anonymous peer sees ONLY the public v4 map, with exact v4 catalog JSON fields!
+        let offers_anon = store.offers_for_peer(None);
+        assert_eq!(offers_anon.len(), 1);
+        assert_eq!(offers_anon[0]["id"], ID);
+        assert_eq!(offers_anon[0]["formatVersion"], 4);
+        assert_eq!(offers_anon[0]["url"], format!("atlas-v4://{}", pub_v4.snapshot));
+        assert!(offers_anon[0].get("hashtree").is_none());
+        let fams = offers_anon[0]["families"].as_array().unwrap();
+        assert_eq!(fams.len(), 2);
+        assert_eq!(fams[0]["id"], "tile:roads");
+        assert_eq!(fams[0]["merkleRoot"], pub_v4.families[0].merkle_root);
+        assert_eq!(
+            fams[0]["directoryRootHash"],
+            pub_v4.families[0].directory_root_hash
+        );
+        assert!(fams[0].get("directoryRootOffset").is_none());
+        assert_eq!(fams[0]["tilePack"], json!({"minZoom": 14, "packSize": 4}));
+
+        // Fetch every public FAM1, PAG1, and payload block directly by sha256 (zero overfetch!).
+        for fam1_h in &pub_v4.fam1_hashes {
+            let h = hex::encode(fam1_h);
+            let bytes = store.get(&h).unwrap().expect("FAM1 must resolve");
+            assert_eq!(Sha256::digest(&bytes).as_slice(), fam1_h);
+        }
+        for pag1_h in &pub_v4.pag1_hashes {
+            let h = hex::encode(pag1_h);
+            let bytes = store.get(&h).unwrap().expect("PAG1 must resolve");
+            assert_eq!(Sha256::digest(&bytes).as_slice(), pag1_h);
+        }
+        for (_k, pay_h, expected) in &pub_v4.payload_hashes {
+            let h = hex::encode(pay_h);
+            let bytes = store.get(&h).unwrap().expect("payload must resolve");
+            assert_eq!(&bytes, expected);
+        }
+
+        // Shared block resolves even for unauthorized peer (via public map),
+        // while private-only block is denied to unauthorized peer and served to authorized peer!
+        let shared_hash = hex::encode(Sha256::digest(&shared_til3));
+        let priv_only_hash = hex::encode(Sha256::digest(&priv_only));
+        assert_eq!(
+            store.get_for_peer(&shared_hash, Some(&stranger)).unwrap().unwrap(),
+            shared_til3
+        );
+        assert!(
+            store
+                .get_for_peer(&priv_only_hash, Some(&stranger))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.offers_for_peer(Some(&authed_peer)).len(), 2);
+        assert_eq!(
+            store
+                .get_for_peer(&priv_only_hash, Some(&authed_peer))
+                .unwrap()
+                .unwrap(),
+            priv_only
+        );
+
+        // `resolve_map_id_for_root` matches both v4 snapshot and family merkleRoot cleanly.
+        assert_eq!(
+            store.resolve_map_id_for_root(&pub_v4.snapshot, None).as_deref(),
+            Some(ID)
+        );
+        assert_eq!(
+            store
+                .resolve_map_id_for_root(&pub_v4.families[0].merkle_root, None)
+                .as_deref(),
+            Some(ID)
+        );
+        assert_eq!(store.resolve_map_id_for_root(&priv_v4.snapshot, None), None);
+        assert_eq!(
+            store
+                .resolve_map_id_for_root(&priv_v4.snapshot, Some(&authed_peer))
+                .as_deref(),
+            Some(ID2)
+        );
+
+        // Hot-adding a legacy v3 map in `hashtree/` coexists seamlessly alongside v4!
+        fs::create_dir_all(dir.join("hashtree")).unwrap();
+        let v3_id = "33333333-3333-3333-3333-333333333333";
+        let v3_bytes = b"ATLAS001 legacy v3 coexistence blob".to_vec();
+        let v3_root = Fixture::write_map(&dir, v3_id, "Legacy V3", &v3_bytes, true);
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(store.offers_for_peer(None).len(), 2);
+        assert_eq!(store.get(&v3_root).unwrap().unwrap(), v3_bytes);
+
+        // Withdrawing v4 via `served: false` takes effect without restart!
+        fs::write(
+            dir.join(format!("hosted/{ID}.json")),
+            json!({
+                "state": "ready",
+                "served": false,
+                "manifest": { "snapshot": pub_v4.snapshot }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        let fam1_hex = hex::encode(pub_v4.fam1_hashes[0]);
+        assert!(store.get(&fam1_hex).unwrap().is_none());
+
+        // Re-enable and tamper archive on disk -> must fail closed!
+        fs::write(
+            dir.join(format!("hosted/{ID}.json")),
+            json!({
+                "state": "ready",
+                "served": true,
+                "manifest": { "snapshot": pub_v4.snapshot }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(dir.join(format!("hosted/{ID}.atlas")), b"corrupted").unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(store.get(&fam1_hex).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

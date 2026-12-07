@@ -338,6 +338,7 @@ mod tests {
 }
 
 pub mod atlas;
+pub mod atlas_v4;
 pub mod datagram_v3;
 pub mod mux;
 pub mod policy;

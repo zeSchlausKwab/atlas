@@ -2744,5 +2744,556 @@ mod tests {
             let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
             let _ = std::fs::remove_dir_all(&dir);
         }
+
+        #[tokio::test]
+        async fn loopback_fips_v3_datagram_serves_atlas_v4_catalog_fam1_pag1_and_payload_blocks() {
+            use crate::atlas_v4::{
+                IndexCodec, TilePackDescriptor, compress_zstd, decode_fam1, decode_pag1,
+                decompress_bounded,
+                test_builder::{TestFamilySpec, TestInputBlock, build_v4_archive},
+            };
+
+            let dir = std::env::temp_dir().join(format!(
+                "atlas-v4-dgram-e2e-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            // Zero `hashtree/` directory and zero SQLite database required for v4 archives!
+            for p in ["hosted", "fips"] {
+                std::fs::create_dir_all(dir.join(p)).unwrap();
+            }
+            std::fs::write(dir.join("fips/settings.json"), r#"{"enabled":true}"#).unwrap();
+
+            // Include the exact canonical TPK1 zstd(L6) vector from `osm-import`/Bun (#234),
+            // plus a multi-chunk (~20 KiB) TIL3 payload block to exercise XOR-8 FEC over port 39020,
+            // plus a non-spatial `search` family!
+            let canonical_tpk1_raw = hex::decode(
+                "54504b310442008e0000001e00000054494c3303000300000003000000020041310a005363686e6565626572670c00576573746175746f6261686e0201034000000001000000000000000000b9001e000504000000e803d007c8010000ac02c701ab020301022500010401000300000001000000030000006400f401c00263e0030006010100000004010002000000000000001c08010000000080004054494c3300000100000004060210000004010002000000a00fa00f63a001",
+            )
+            .unwrap();
+            let canonical_tpk1_zstd = hex::decode(
+                "28b52ffd20bbb5040002081e298055690cd303d4244318e2515071e076081a4fa86ddbfde838aa7244ebad230e198646df4ada9652a6199f14a568d0c8556306073d5d466fe869270396ece97284e6aa263dbaf9fc08400bf0bbc0d39cf3af3655cb2e8cb25daecd02231726158841a8650f328152acbf6fc2c1b0fee9cfbc7054e361050a004815b23a206231acb85809496e5aae5890a8f23b8e1e5f6e0c",
+            )
+            .unwrap();
+            let mut prng: u64 = 0x9e37_79b9_7f4a_7c15;
+            let multi_chunk_til3: Vec<u8> = (0..18_500usize)
+                .map(|_| {
+                    prng ^= prng << 13;
+                    prng ^= prng >> 7;
+                    prng ^= prng << 17;
+                    (prng & 0xff) as u8
+                })
+                .collect();
+            let multi_chunk_zstd = compress_zstd(&multi_chunk_til3);
+            assert!(
+                multi_chunk_zstd.len() > 10 * V3_CHUNK_BYTES,
+                "multi-chunk v4 test block must span multiple FEC stripes"
+            );
+            let search_payload = br#"{"index":"pst3-v4-locations","count":42}"#.to_vec();
+
+            let built = build_v4_archive(
+                "Alps V4 Live",
+                [15.3, 47.6, 15.72, 48.12],
+                0,
+                16,
+                vec![
+                    TestFamilySpec {
+                        id: "tile:roads".into(),
+                        schema_id: "atlas/tile".into(),
+                        schema_version: 3,
+                        encoding: "atlas-til3".into(),
+                        block_prefix: "tile/roads/".into(),
+                        bounds: [15.3, 47.6, 15.72, 48.12],
+                        min_zoom: Some(0),
+                        max_zoom: Some(16),
+                        tile_pack: Some(TilePackDescriptor {
+                            min_zoom: 14,
+                            pack_size: 4,
+                        }),
+                        blocks: vec![
+                            TestInputBlock {
+                                key: "tile/roads/10/556/356".into(),
+                                stored_bytes: multi_chunk_zstd.clone(),
+                                codec: IndexCodec::Zstd,
+                                raw_length: multi_chunk_til3.len() as u64,
+                                features: 25,
+                                spatial: Some(("tile/roads".into(), 10, 556, 356)),
+                            },
+                            TestInputBlock {
+                                key: "tile/roads/14/p/2224/1424".into(),
+                                stored_bytes: canonical_tpk1_zstd.clone(),
+                                codec: IndexCodec::Zstd,
+                                raw_length: canonical_tpk1_raw.len() as u64,
+                                features: 4,
+                                spatial: Some(("tile/roads/p".into(), 14, 2224, 1424)),
+                            },
+                        ],
+                    },
+                    TestFamilySpec {
+                        id: "search".into(),
+                        schema_id: "atlas/search".into(),
+                        schema_version: 1,
+                        encoding: "atlas-search".into(),
+                        block_prefix: "search/".into(),
+                        bounds: [15.3, 47.6, 15.72, 48.12],
+                        min_zoom: None,
+                        max_zoom: None,
+                        tile_pack: None,
+                        blocks: vec![TestInputBlock {
+                            key: "search/locations".into(),
+                            stored_bytes: search_payload.clone(),
+                            codec: IndexCodec::Raw,
+                            raw_length: search_payload.len() as u64,
+                            features: 42,
+                            spatial: None,
+                        }],
+                    },
+                ],
+                true,
+            )
+            .unwrap();
+
+            std::fs::write(dir.join(format!("hosted/{PUBLIC_ID}.atlas")), &built.bytes).unwrap();
+            std::fs::write(
+                dir.join(format!("hosted/{PUBLIC_ID}.json")),
+                json!({
+                    "state": "ready",
+                    "served": true,
+                    "manifest": { "snapshot": built.snapshot }
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            // Also host a private v4 map to verify per-peer access enforcement on port 39020.
+            let priv_payload = b"private-v4-secret-block".to_vec();
+            let priv_built = build_v4_archive(
+                "Private V4 Map",
+                [15.3, 47.6, 15.72, 48.12],
+                0,
+                16,
+                vec![TestFamilySpec {
+                    id: "search".into(),
+                    schema_id: "atlas/search".into(),
+                    schema_version: 1,
+                    encoding: "atlas-search".into(),
+                    block_prefix: "search/".into(),
+                    bounds: [15.3, 47.6, 15.72, 48.12],
+                    min_zoom: None,
+                    max_zoom: None,
+                    tile_pack: None,
+                    blocks: vec![TestInputBlock {
+                        key: "search/private".into(),
+                        stored_bytes: priv_payload.clone(),
+                        codec: IndexCodec::Raw,
+                        raw_length: priv_payload.len() as u64,
+                        features: 1,
+                        spatial: None,
+                    }],
+                }],
+                true,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join(format!("hosted/{PRIVATE_ID}.atlas")),
+                &priv_built.bytes,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join(format!("hosted/{PRIVATE_ID}.json")),
+                json!({
+                    "state": "ready",
+                    "served": true,
+                    "manifest": { "snapshot": priv_built.snapshot }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("map-access.json"),
+                json!({
+                    "version": 1,
+                    "maps": {
+                        PRIVATE_ID: {
+                            "visibility": "private",
+                            "allowedPubkeys": [format!("02{}", "88".repeat(32))],
+                            "tokens": []
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            // Bind ephemeral UDP port for real FIPS loopback transport on port 39020.
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let server_bind = probe.local_addr().unwrap().to_string();
+            drop(probe);
+
+            let server_secret = [44u8; 32];
+            let server_ep = Arc::new(
+                FipsEndpoint::builder()
+                    .config(config("udp", Some(&server_bind)).unwrap())
+                    .identity_nsec(hex::encode(server_secret))
+                    .without_system_tun()
+                    .bind()
+                    .await
+                    .unwrap(),
+            );
+            let server_npub = server_ep.npub().to_string();
+            let server_peer = PeerIdentity::from_npub(&server_npub).unwrap();
+
+            let store = Arc::new(Mutex::new(
+                HostStore::open(&dir)
+                    .unwrap()
+                    .with_verify_served_blobs(true)
+                    .with_refresh_ttl(Duration::from_millis(10)),
+            ));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let cfg = BlobServerConfig {
+                service_port: V3_DATAGRAM_PORT,
+                directory: dir.clone(),
+                transport_label: "udp".into(),
+                host_store: Some(store),
+                static_offers: Vec::new(),
+                static_catalog_hash: String::new(),
+                static_catalog_payload: Vec::new(),
+                catalog_secret: server_secret,
+                corrupt: false,
+            };
+            let srv_task = tokio::spawn(run_datagram_v3_server(
+                server_ep.clone(),
+                cfg,
+                shutdown.clone(),
+            ));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Connect client endpoint over real FIPS UDP.
+            let mut client_cfg = config("udp", None).unwrap();
+            let mut remote = fips_core::config::PeerConfig::new(&server_npub, "udp", &server_bind);
+            remote.auto_reconnect = false;
+            client_cfg.peers.push(remote);
+            let client_ep = Arc::new(
+                FipsEndpoint::builder()
+                    .config(client_cfg)
+                    .without_system_tun()
+                    .bind()
+                    .await
+                    .unwrap(),
+            );
+            let client_rx = client_ep
+                .register_service_receiver(V3_DATAGRAM_PORT)
+                .await
+                .unwrap();
+
+            let wait_deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if client_ep
+                    .peers()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.connected && p.npub == server_npub)
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "FIPS UDP loopback connect timed out"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // 1. Request catalog over V3_MSG_CATALOG_REQ (port 39020) and verify v4 offer + signature.
+            let cat_stats = fetch_v3_with_drop(
+                &client_ep,
+                &client_rx,
+                server_peer,
+                1,
+                encode_v3_catalog_req(0, 1),
+                |_, _| false,
+            )
+            .await
+            .unwrap();
+            let cat_bytes = cat_stats.bytes.expect("v4 catalog bytes");
+            let publisher = server_peer.pubkey().to_string();
+            let policy = Policy::discover(&cat_bytes, &publisher, &server_npub, now()).unwrap();
+            assert_eq!(policy.offers.len(), 1, "private v4 map must be hidden");
+            let offer = &policy.offers[0];
+            assert_eq!(offer["id"], PUBLIC_ID);
+            assert_eq!(offer["formatVersion"], 4);
+            assert_eq!(offer["url"], format!("atlas-v4://{}", built.snapshot));
+            assert!(offer.get("hashtree").is_none());
+
+            let families = offer["families"].as_array().unwrap();
+            assert_eq!(families.len(), 2);
+            let roads_fam = families
+                .iter()
+                .find(|f| f["id"] == "tile:roads")
+                .expect("tile:roads family in catalog");
+            assert_eq!(roads_fam["schema"]["id"], "atlas/tile");
+            assert_eq!(roads_fam["schema"]["version"], 3);
+            assert_eq!(roads_fam["merkleRoot"], built.families[0].merkle_root);
+            assert_eq!(roads_fam["directoryRootCodec"], "zstd");
+            assert_eq!(roads_fam["tilePack"], json!({"minZoom": 14, "packSize": 4}));
+            assert!(roads_fam.get("directoryRootOffset").is_none());
+
+            // 2. Fetch `FAM1` root blob by `directoryRootHash` over V3_MSG_GET (zero overfetch!).
+            let fam1_hash_hex = roads_fam["directoryRootHash"].as_str().unwrap();
+            let fam1_len = roads_fam["directoryRootLength"].as_u64().unwrap() as usize;
+            let fam1_hash: [u8; 32] = hex::decode(fam1_hash_hex).unwrap().try_into().unwrap();
+            let fam1_wire = fetch_v3_with_drop(
+                &client_ep,
+                &client_rx,
+                server_peer,
+                2,
+                encode_v3_get(0, 2, 1, &fam1_hash),
+                |_, _| false,
+            )
+            .await
+            .unwrap()
+            .bytes
+            .expect("FAM1 bytes over port 39020");
+            assert_eq!(
+                fam1_wire.len(),
+                fam1_len,
+                "FAM1 response must be exact compressed length with zero 64 KiB overfetch"
+            );
+            assert_eq!(Sha256::digest(&fam1_wire).as_slice(), fam1_hash.as_slice());
+            let fam1_raw =
+                decompress_bounded(&fam1_wire, IndexCodec::Zstd, 1024 * 1024).unwrap();
+            let fam1 = decode_fam1(&fam1_raw).unwrap();
+            assert_eq!(
+                hex::encode(fam1.merkle_root),
+                roads_fam["merkleRoot"].as_str().unwrap()
+            );
+            assert_eq!(fam1.pages.len(), 2);
+
+            // 3. Walk every `PAG1` page from `FAM1`, fetch via V3_MSG_GET, verify content hash,
+            //    and fetch every exact payload block via V3_MSG_GET with zero overfetch!
+            let mut next_req_id = 3u32;
+            let mut fetched_tpk1 = false;
+            let mut fetched_large_til3 = false;
+            for fam_page in &fam1.pages {
+                let req_id = next_req_id;
+                next_req_id += 1;
+                let pag_wire = fetch_v3_with_drop(
+                    &client_ep,
+                    &client_rx,
+                    server_peer,
+                    req_id,
+                    encode_v3_get(0, req_id, 1, &fam_page.page_blob_hash),
+                    |_, _| false,
+                )
+                .await
+                .unwrap()
+                .bytes
+                .expect("PAG1 bytes over port 39020");
+                assert_eq!(
+                    pag_wire.len(),
+                    fam_page.page_blob_length as usize,
+                    "PAG1 must match exact stored length (zero overfetch)"
+                );
+                assert_eq!(
+                    Sha256::digest(&pag_wire).as_slice(),
+                    fam_page.page_blob_hash.as_slice()
+                );
+                let pag_raw = decompress_bounded(
+                    &pag_wire,
+                    IndexCodec::from_u8(fam_page.page_codec).unwrap(),
+                    fam_page.page_raw_length as usize,
+                )
+                .unwrap();
+                let pag = decode_pag1(&pag_raw).unwrap();
+                assert_eq!(pag.content_hash(), fam_page.page_content_hash);
+
+                for entry in &pag.entries {
+                    let blk_req_id = next_req_id;
+                    next_req_id += 1;
+                    // Exercise XOR-8 FEC single-loss recovery on the multi-chunk TIL3 block!
+                    let is_multi_chunk = entry.key == "tile/roads/10/556/356";
+                    let flags = if is_multi_chunk { V3_FLAG_FEC_XOR8 } else { 0 };
+                    let stats = fetch_v3_with_drop(
+                        &client_ep,
+                        &client_rx,
+                        server_peer,
+                        blk_req_id,
+                        encode_v3_get(flags, blk_req_id, 1, &entry.payload_hash),
+                        |_, pkt| {
+                            is_multi_chunk
+                                && matches!(pkt, V3Packet::Data { chunk_idx: 3, .. })
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let blk_wire = stats.bytes.expect("payload block over port 39020");
+                    assert_eq!(
+                        blk_wire.len() as u64,
+                        entry.stored_length,
+                        "Payload block '{}' must transfer exact bytes with zero 64 KiB overfetch",
+                        entry.key
+                    );
+                    assert_eq!(
+                        Sha256::digest(&blk_wire).as_slice(),
+                        entry.payload_hash.as_slice()
+                    );
+                    let decoded = decompress_bounded(
+                        &blk_wire,
+                        IndexCodec::from_u8(entry.codec).unwrap(),
+                        entry.raw_length as usize,
+                    )
+                    .unwrap();
+                    if entry.key == "tile/roads/14/p/2224/1424" {
+                        assert_eq!(blk_wire, canonical_tpk1_zstd);
+                        assert_eq!(decoded, canonical_tpk1_raw);
+                        fetched_tpk1 = true;
+                    } else if is_multi_chunk {
+                        assert_eq!(decoded, multi_chunk_til3);
+                        assert_eq!(stats.fec_recovered, 1);
+                        assert_eq!(stats.nacks_sent, 0);
+                        fetched_large_til3 = true;
+                    }
+                }
+            }
+            assert!(fetched_tpk1, "must fetch canonical TPK1 block");
+            assert!(fetched_large_til3, "must fetch multi-chunk TIL3 block via FEC");
+
+            // 4. Also verify non-spatial `search` family (`FAM1` -> `PAG1` -> raw payload).
+            let search_fam = families
+                .iter()
+                .find(|f| f["id"] == "search")
+                .expect("search family in catalog");
+            let sf_hash: [u8; 32] = hex::decode(search_fam["directoryRootHash"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let sf_wire = fetch_v3_with_drop(
+                &client_ep,
+                &client_rx,
+                server_peer,
+                next_req_id,
+                encode_v3_get(0, next_req_id, 1, &sf_hash),
+                |_, _| false,
+            )
+            .await
+            .unwrap()
+            .bytes
+            .unwrap();
+            next_req_id += 1;
+            let sf = decode_fam1(
+                &decompress_bounded(&sf_wire, IndexCodec::Zstd, 65536).unwrap(),
+            )
+            .unwrap();
+            let sp_wire = fetch_v3_with_drop(
+                &client_ep,
+                &client_rx,
+                server_peer,
+                next_req_id,
+                encode_v3_get(0, next_req_id, 1, &sf.pages[0].page_blob_hash),
+                |_, _| false,
+            )
+            .await
+            .unwrap()
+            .bytes
+            .unwrap();
+            next_req_id += 1;
+            let sp = decode_pag1(
+                &decompress_bounded(&sp_wire, IndexCodec::Zstd, 65536).unwrap(),
+            )
+            .unwrap();
+            let sblk_wire = fetch_v3_with_drop(
+                &client_ep,
+                &client_rx,
+                server_peer,
+                next_req_id,
+                encode_v3_get(0, next_req_id, 1, &sp.entries[0].payload_hash),
+                |_, _| false,
+            )
+            .await
+            .unwrap()
+            .bytes
+            .unwrap();
+            next_req_id += 1;
+            assert_eq!(sblk_wire, search_payload);
+
+            // 5. Private v4 map's FAM1 returns V3_MSG_MISSING before authorization,
+            //    and succeeds cleanly once authorized in map-access.json!
+            let priv_fam1_hash = priv_built.fam1_hashes[0];
+            let denied = fetch_v3_with_drop(
+                &client_ep,
+                &client_rx,
+                server_peer,
+                next_req_id,
+                encode_v3_get(0, next_req_id, 1, &priv_fam1_hash),
+                |_, _| false,
+            )
+            .await
+            .unwrap();
+            next_req_id += 1;
+            assert!(denied.bytes.is_none());
+
+            let client_xonly = PeerIdentity::from_npub(client_ep.npub())
+                .unwrap()
+                .pubkey()
+                .to_string();
+            std::fs::write(
+                dir.join("map-access.json"),
+                json!({
+                    "version": 1,
+                    "maps": {
+                        PRIVATE_ID: {
+                            "visibility": "private",
+                            "allowedPubkeys": [format!("03{client_xonly}")],
+                            "tokens": []
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            let cat_authed = fetch_v3_with_drop(
+                &client_ep,
+                &client_rx,
+                server_peer,
+                next_req_id,
+                encode_v3_catalog_req(0, next_req_id),
+                |_, _| false,
+            )
+            .await
+            .unwrap();
+            next_req_id += 1;
+            let policy_authed =
+                Policy::discover(&cat_authed.bytes.unwrap(), &publisher, &server_npub, now())
+                    .unwrap();
+            assert_eq!(policy_authed.offers.len(), 2);
+
+            let allowed_fam1 = fetch_v3_with_drop(
+                &client_ep,
+                &client_rx,
+                server_peer,
+                next_req_id,
+                encode_v3_get(0, next_req_id, 1, &priv_fam1_hash),
+                |_, _| false,
+            )
+            .await
+            .unwrap()
+            .bytes
+            .expect("authorized peer must fetch private v4 FAM1");
+            assert_eq!(
+                Sha256::digest(&allowed_fam1).as_slice(),
+                priv_fam1_hash.as_slice()
+            );
+
+            shutdown.store(true, Ordering::SeqCst);
+            let _ = client_ep.shutdown().await;
+            let _ = server_ep.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
