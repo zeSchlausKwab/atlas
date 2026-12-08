@@ -12,7 +12,10 @@ use std::{
 };
 
 #[cfg(not(target_os = "android"))]
-use crate::server::{BlobServerConfig, BlobSource, load_blob_or_catalog};
+use crate::{
+    server::{BlobServerConfig, BlobSource, load_blob_or_catalog},
+    telemetry::PeerTelemetry,
+};
 #[cfg(not(target_os = "android"))]
 use anyhow::Context;
 #[cfg(not(target_os = "android"))]
@@ -681,6 +684,14 @@ pub enum V3RequestKey {
     Blob([u8; 32]),
 }
 
+/// Encoded outbound v3 datagram together with telemetry classification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmittedV3Packet {
+    pub bytes: Vec<u8>,
+    pub is_parity: bool,
+    pub is_repair: bool,
+}
+
 /// Active cached transfer for one `(peer, req_id)`.
 #[derive(Debug)]
 pub struct TransferState {
@@ -690,6 +701,7 @@ pub struct TransferState {
     pub total_chunks: u16,
     pub fec_enabled: bool,
     pub outbound: VecDeque<OutboundItem>,
+    pub nack_repair_chunks: HashSet<u16>,
     pub packets_sent: usize,
     pub had_nack: bool,
     pub last_activity: Instant,
@@ -712,6 +724,7 @@ impl TransferState {
             total_chunks,
             fec_enabled,
             outbound,
+            nack_repair_chunks: HashSet::new(),
             packets_sent: 0,
             had_nack: false,
             last_activity: now,
@@ -722,6 +735,7 @@ impl TransferState {
     pub fn requeue_initial(&mut self, fec_enabled: bool, now: Instant) {
         self.fec_enabled = fec_enabled;
         self.outbound = build_initial_burst(self.total_chunks, fec_enabled);
+        self.nack_repair_chunks.clear();
         self.last_activity = now;
     }
 
@@ -753,6 +767,7 @@ impl TransferState {
                     chunk_idx,
                     last_in_burst: false,
                 });
+                self.nack_repair_chunks.insert(chunk_idx);
                 added += 1;
             }
         }
@@ -775,6 +790,11 @@ impl TransferState {
 
     /// Pop and encode the next queued packet for wire transmission.
     pub fn pop_next_packet(&mut self, now: Instant) -> Option<Vec<u8>> {
+        self.pop_next_packet_with_meta(now).map(|p| p.bytes)
+    }
+
+    /// Pop and encode the next queued packet together with parity/repair telemetry flags.
+    pub fn pop_next_packet_with_meta(&mut self, now: Instant) -> Option<EmittedV3Packet> {
         let item = self.outbound.pop_front()?;
         self.packets_sent += 1;
         self.last_activity = now;
@@ -784,20 +804,25 @@ impl TransferState {
                 chunk_idx,
                 last_in_burst,
             } => {
+                let is_repair = self.nack_repair_chunks.remove(&chunk_idx);
                 let flags = if last_in_burst {
                     V3_FLAG_LAST_IN_BURST
                 } else {
                     0
                 };
                 let payload = chunk_slice(&self.data, chunk_idx).ok()?;
-                Some(encode_v3_data(
-                    flags,
-                    self.req_id,
-                    total_bytes,
-                    self.total_chunks,
-                    chunk_idx,
-                    payload,
-                ))
+                Some(EmittedV3Packet {
+                    bytes: encode_v3_data(
+                        flags,
+                        self.req_id,
+                        total_bytes,
+                        self.total_chunks,
+                        chunk_idx,
+                        payload,
+                    ),
+                    is_parity: false,
+                    is_repair,
+                })
             }
             OutboundItem::Parity {
                 stripe_start,
@@ -810,14 +835,18 @@ impl TransferState {
                     0
                 };
                 let parity = compute_xor_parity(&self.data, stripe_start, stripe_len).ok()?;
-                Some(encode_v3_parity(
-                    flags,
-                    self.req_id,
-                    total_bytes,
-                    stripe_start,
-                    stripe_len,
-                    &parity,
-                ))
+                Some(EmittedV3Packet {
+                    bytes: encode_v3_parity(
+                        flags,
+                        self.req_id,
+                        total_bytes,
+                        stripe_start,
+                        stripe_len,
+                        &parity,
+                    ),
+                    is_parity: true,
+                    is_repair: false,
+                })
             }
         }
     }
@@ -941,6 +970,18 @@ impl PeerScheduler {
     /// Pop up to `max_packets` outbound packets round-robin across active `req_id`s,
     /// strictly honoring the peer's token-bucket pacer.
     pub fn drain_paced_batch(&mut self, max_packets: usize, now: Instant) -> Vec<Vec<u8>> {
+        self.drain_paced_batch_with_meta(max_packets, now)
+            .into_iter()
+            .map(|p| p.bytes)
+            .collect()
+    }
+
+    /// Pop up to `max_packets` outbound packets with parity/repair telemetry metadata.
+    pub fn drain_paced_batch_with_meta(
+        &mut self,
+        max_packets: usize,
+        now: Instant,
+    ) -> Vec<EmittedV3Packet> {
         let mut batch = Vec::with_capacity(max_packets);
         while batch.len() < max_packets {
             let Some(req_id) = self.rr_queue.pop_front() else {
@@ -959,7 +1000,7 @@ impl PeerScheduler {
                 self.rr_member.insert(req_id);
                 break;
             }
-            if let Some(pkt) = transfer.pop_next_packet(now) {
+            if let Some(pkt) = transfer.pop_next_packet_with_meta(now) {
                 self.last_activity = now;
                 batch.push(pkt);
             }
@@ -1252,20 +1293,36 @@ struct V3LookupOutcome {
 }
 
 #[cfg(not(target_os = "android"))]
-async fn send_v3_control(endpoint: &FipsEndpoint, peer: PeerIdentity, payload: Vec<u8>) {
-    if let Err(err) = endpoint
+async fn send_v3_control(
+    endpoint: &FipsEndpoint,
+    peer: PeerIdentity,
+    payload: Vec<u8>,
+    telemetry: Option<&PeerTelemetry>,
+) {
+    let payload_len = payload.len();
+    match endpoint
         .send_datagram(peer, V3_DATAGRAM_PORT, V3_DATAGRAM_PORT, payload)
         .await
     {
-        if !matches!(err, FipsEndpointError::Closed) {
-            eprintln!(
-                "{}",
-                json!({
-                    "stage": "v3-send-error",
-                    "port": V3_DATAGRAM_PORT,
-                    "message": err.to_string()
-                })
-            );
+        Ok(()) => {
+            if let Some(t) = telemetry {
+                t.record_datagram_control_sent(payload_len);
+            }
+        }
+        Err(err) => {
+            if !matches!(err, FipsEndpointError::Closed) {
+                if let Some(t) = telemetry {
+                    t.push_event("warn", format!("Datagram v3 control send error: {err}"));
+                }
+                eprintln!(
+                    "{}",
+                    json!({
+                        "stage": "v3-send-error",
+                        "port": V3_DATAGRAM_PORT,
+                        "message": err.to_string()
+                    })
+                );
+            }
         }
     }
 }
@@ -1318,6 +1375,7 @@ async fn apply_lookup_outcome(
     outcome: V3LookupOutcome,
     peers: &mut HashMap<[u8; 32], PeerServerState>,
     endpoint: &FipsEndpoint,
+    telemetry: Option<&PeerTelemetry>,
 ) {
     let now = Instant::now();
     let Some(peer) = peers.get_mut(&outcome.peer_key) else {
@@ -1347,6 +1405,7 @@ async fn apply_lookup_outcome(
                     endpoint,
                     identity,
                     encode_v3_error(outcome.req_id, "Atlas blob exceeds 2 MiB limit"),
+                    telemetry,
                 )
                 .await;
                 return;
@@ -1358,19 +1417,27 @@ async fn apply_lookup_outcome(
                         endpoint,
                         identity,
                         encode_v3_error(outcome.req_id, &err.to_string()),
+                        telemetry,
                     )
                     .await;
                 }
             }
         }
         Ok(None) => {
-            send_v3_control(endpoint, identity, encode_v3_missing(outcome.req_id)).await;
+            send_v3_control(
+                endpoint,
+                identity,
+                encode_v3_missing(outcome.req_id),
+                telemetry,
+            )
+            .await;
         }
         Err(err) => {
             send_v3_control(
                 endpoint,
                 identity,
                 encode_v3_error(outcome.req_id, &err.to_string()),
+                telemetry,
             )
             .await;
         }
@@ -1391,6 +1458,7 @@ async fn handle_inbound_datagram(
     };
     let now = Instant::now();
     let peer_key = datagram.source_peer.pubkey().serialize();
+    let telemetry = cfg.telemetry.as_deref();
 
     match pkt {
         V3Packet::Get {
@@ -1399,6 +1467,9 @@ async fn handle_inbound_datagram(
             hash,
             ..
         } => {
+            if let Some(t) = telemetry {
+                t.record_datagram_request();
+            }
             let want_fec = (flags & V3_FLAG_FEC_XOR8) != 0;
             let req_key = V3RequestKey::Blob(hash);
             let Some(peer) = ensure_peer_slot(peers, peer_key, datagram.source_peer, now) else {
@@ -1406,6 +1477,7 @@ async fn handle_inbound_datagram(
                     endpoint,
                     datagram.source_peer,
                     encode_v3_error(req_id, "Atlas v3 peer table full"),
+                    telemetry,
                 )
                 .await;
                 return;
@@ -1422,8 +1494,12 @@ async fn handle_inbound_datagram(
                         endpoint,
                         peer.identity,
                         encode_v3_error(req_id, "Conflicting Atlas v3 req_id already active"),
+                        telemetry,
                     )
                     .await;
+                }
+                if let Some(t) = telemetry {
+                    t.set_datagram_active_peers(peers.len());
                 }
                 return;
             }
@@ -1436,8 +1512,12 @@ async fn handle_inbound_datagram(
                         endpoint,
                         peer.identity,
                         encode_v3_error(req_id, "Conflicting Atlas v3 req_id in flight"),
+                        telemetry,
                     )
                     .await;
+                }
+                if let Some(t) = telemetry {
+                    t.set_datagram_active_peers(peers.len());
                 }
                 return;
             }
@@ -1452,8 +1532,12 @@ async fn handle_inbound_datagram(
                     endpoint,
                     peer.identity,
                     encode_v3_error(req_id, "Atlas v3 per-peer request limit exceeded"),
+                    telemetry,
                 )
                 .await;
+                if let Some(t) = telemetry {
+                    t.set_datagram_active_peers(peers.len());
+                }
                 return;
             }
 
@@ -1471,6 +1555,9 @@ async fn handle_inbound_datagram(
             let peer_pk = peer.peer_pubkey_hex.clone();
             let hash_hex = hex::encode(hash);
             let tx = done_tx.clone();
+            if let Some(t) = telemetry {
+                t.set_datagram_active_peers(peers.len());
+            }
             tokio::task::spawn_blocking(move || {
                 if cancelled.load(Ordering::Relaxed) {
                     return;
@@ -1493,6 +1580,9 @@ async fn handle_inbound_datagram(
             });
         }
         V3Packet::CatalogReq { flags, req_id } => {
+            if let Some(t) = telemetry {
+                t.record_datagram_request();
+            }
             let want_fec = (flags & V3_FLAG_FEC_XOR8) != 0;
             let req_key = V3RequestKey::Catalog;
             let Some(peer) = ensure_peer_slot(peers, peer_key, datagram.source_peer, now) else {
@@ -1500,6 +1590,7 @@ async fn handle_inbound_datagram(
                     endpoint,
                     datagram.source_peer,
                     encode_v3_error(req_id, "Atlas v3 peer table full"),
+                    telemetry,
                 )
                 .await;
                 return;
@@ -1515,8 +1606,12 @@ async fn handle_inbound_datagram(
                         endpoint,
                         peer.identity,
                         encode_v3_error(req_id, "Conflicting Atlas v3 req_id already active"),
+                        telemetry,
                     )
                     .await;
+                }
+                if let Some(t) = telemetry {
+                    t.set_datagram_active_peers(peers.len());
                 }
                 return;
             }
@@ -1528,8 +1623,12 @@ async fn handle_inbound_datagram(
                         endpoint,
                         peer.identity,
                         encode_v3_error(req_id, "Conflicting Atlas v3 req_id in flight"),
+                        telemetry,
                     )
                     .await;
+                }
+                if let Some(t) = telemetry {
+                    t.set_datagram_active_peers(peers.len());
                 }
                 return;
             }
@@ -1544,8 +1643,12 @@ async fn handle_inbound_datagram(
                     endpoint,
                     peer.identity,
                     encode_v3_error(req_id, "Atlas v3 per-peer request limit exceeded"),
+                    telemetry,
                 )
                 .await;
+                if let Some(t) = telemetry {
+                    t.set_datagram_active_peers(peers.len());
+                }
                 return;
             }
 
@@ -1562,6 +1665,9 @@ async fn handle_inbound_datagram(
             let host_npub_c = host_npub.to_string();
             let peer_pk = peer.peer_pubkey_hex.clone();
             let tx = done_tx.clone();
+            if let Some(t) = telemetry {
+                t.set_datagram_active_peers(peers.len());
+            }
             tokio::task::spawn_blocking(move || {
                 if cancelled.load(Ordering::Relaxed) {
                     return;
@@ -1628,6 +1734,7 @@ pub async fn run_datagram_v3_server(
     );
 
     let cfg = Arc::new(cfg);
+    let telemetry = cfg.telemetry.clone();
     let mut peers: HashMap<[u8; 32], PeerServerState> = HashMap::new();
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<V3LookupOutcome>();
     let mut inbound_batch: Vec<FipsEndpointServiceDatagram> = Vec::with_capacity(64);
@@ -1637,7 +1744,7 @@ pub async fn run_datagram_v3_server(
     while !shutdown.load(Ordering::Relaxed) {
         // 1. Drain any completed background HostStore/catalog reads immediately.
         while let Ok(outcome) = done_rx.try_recv() {
-            apply_lookup_outcome(outcome, &mut peers, &endpoint).await;
+            apply_lookup_outcome(outcome, &mut peers, &endpoint, telemetry.as_deref()).await;
         }
 
         // 2. Emit paced round-robin batches for every peer with queued packets.
@@ -1647,33 +1754,51 @@ pub async fn run_datagram_v3_server(
             if !peer.scheduler.has_pending_outbound() {
                 continue;
             }
-            let raw_batch = peer.scheduler.drain_paced_batch(V3_MAX_BATCH_PER_TICK, now);
+            let raw_batch = peer
+                .scheduler
+                .drain_paced_batch_with_meta(V3_MAX_BATCH_PER_TICK, now);
             if !raw_batch.is_empty() {
+                let mut sent_stats = Vec::with_capacity(raw_batch.len());
                 let outbound: Vec<FipsEndpointOutboundDatagram> = raw_batch
                     .into_iter()
-                    .map(|bytes| {
+                    .map(|pkt| {
+                        sent_stats.push((pkt.bytes.len(), pkt.is_parity || pkt.is_repair));
                         FipsEndpointOutboundDatagram::new(
                             V3_DATAGRAM_PORT,
                             V3_DATAGRAM_PORT,
-                            bytes,
+                            pkt.bytes,
                         )
                     })
                     .collect();
-                if let Err(err) = endpoint
+                match endpoint
                     .send_datagram_batch_to_peer(peer.identity, outbound)
                     .await
                 {
-                    if matches!(err, FipsEndpointError::Closed) && shutdown.load(Ordering::Relaxed) {
-                        break;
+                    Ok(()) => {
+                        if let Some(t) = telemetry.as_deref() {
+                            for (wire_bytes, is_fec_or_repair) in sent_stats {
+                                t.record_datagram_chunk_sent(wire_bytes, is_fec_or_repair);
+                            }
+                        }
                     }
-                    eprintln!(
-                        "{}",
-                        json!({
-                            "stage": "v3-send-error",
-                            "port": V3_DATAGRAM_PORT,
-                            "message": err.to_string()
-                        })
-                    );
+                    Err(err) => {
+                        if matches!(err, FipsEndpointError::Closed)
+                            && shutdown.load(Ordering::Relaxed)
+                        {
+                            break;
+                        }
+                        if let Some(t) = telemetry.as_deref() {
+                            t.push_event("warn", format!("Datagram v3 send error: {err}"));
+                        }
+                        eprintln!(
+                            "{}",
+                            json!({
+                                "stage": "v3-send-error",
+                                "port": V3_DATAGRAM_PORT,
+                                "message": err.to_string()
+                            })
+                        );
+                    }
                 }
             }
             if let Some(delay) = peer.scheduler.next_send_delay(Instant::now()) {
@@ -1723,18 +1848,24 @@ pub async fn run_datagram_v3_server(
             }
             maybe_done = done_rx.recv() => {
                 if let Some(outcome) = maybe_done {
-                    apply_lookup_outcome(outcome, &mut peers, &endpoint).await;
+                    apply_lookup_outcome(outcome, &mut peers, &endpoint, telemetry.as_deref()).await;
                 }
             }
             _ = pace_sleep => {}
             _ = cleanup_tick.tick() => {
                 sweep_idle_peers(&mut peers, Instant::now());
+                if let Some(t) = telemetry.as_deref() {
+                    t.set_datagram_active_peers(peers.len());
+                }
             }
         }
     }
 
     for peer in peers.values_mut() {
         peer.cancel_all();
+    }
+    if let Some(t) = telemetry.as_deref() {
+        t.set_datagram_active_peers(0);
     }
     Ok(())
 }
@@ -2495,6 +2626,8 @@ mod tests {
                 static_catalog_payload: Vec::new(),
                 catalog_secret: server_secret,
                 corrupt: false,
+                server_profile: None,
+                telemetry: None,
             };
             let srv_task = tokio::spawn(run_datagram_v3_server(
                 server_ep.clone(),
@@ -2953,6 +3086,16 @@ mod tests {
                     .with_refresh_ttl(Duration::from_millis(10)),
             ));
             let shutdown = Arc::new(AtomicBool::new(false));
+            let telemetry = Arc::new(PeerTelemetry::default());
+            let shared_profile = Arc::new(std::sync::RwLock::new(Some(
+                crate::telemetry::ServerProfile {
+                    name: Some("V3 Datagram Host".into()),
+                    image: Some("https://maps.example.com/v3.png".into()),
+                    description: Some("Native UDP FEC v4 server".into()),
+                    website: Some("https://maps.example.com".into()),
+                    region: Some("eu-central".into()),
+                },
+            )));
             let cfg = BlobServerConfig {
                 service_port: V3_DATAGRAM_PORT,
                 directory: dir.clone(),
@@ -2963,6 +3106,8 @@ mod tests {
                 static_catalog_payload: Vec::new(),
                 catalog_secret: server_secret,
                 corrupt: false,
+                server_profile: Some(shared_profile),
+                telemetry: Some(telemetry.clone()),
             };
             let srv_task = tokio::spawn(run_datagram_v3_server(
                 server_ep.clone(),
@@ -3271,6 +3416,14 @@ mod tests {
                 Policy::discover(&cat_authed.bytes.unwrap(), &publisher, &server_npub, now())
                     .unwrap();
             assert_eq!(policy_authed.offers.len(), 2);
+            assert_eq!(
+                policy_authed.server.as_ref().unwrap()["name"],
+                "V3 Datagram Host"
+            );
+            assert_eq!(
+                policy_authed.server.as_ref().unwrap()["region"],
+                "eu-central"
+            );
 
             let allowed_fam1 = fetch_v3_with_drop(
                 &client_ep,
@@ -3289,10 +3442,24 @@ mod tests {
                 priv_fam1_hash.as_slice()
             );
 
+            // Verify live atomic datagram telemetry counters before shutdown.
+            let dg = telemetry.datagram_snapshot();
+            assert_eq!(dg.port, V3_DATAGRAM_PORT);
+            assert!(dg.requests >= 10, "expected >=10 datagram requests, got {}", dg.requests);
+            assert!(dg.chunks_sent >= 20, "expected >=20 chunks sent, got {}", dg.chunks_sent);
+            assert!(
+                dg.fec_recoveries >= 1,
+                "expected >=1 FEC parity/repair count, got {}",
+                dg.fec_recoveries
+            );
+            assert!(dg.bytes_sent > 10_000, "expected >10KB bytesSent, got {}", dg.bytes_sent);
+            assert_eq!(dg.active_peers, 1);
+
             shutdown.store(true, Ordering::SeqCst);
             let _ = client_ep.shutdown().await;
             let _ = server_ep.shutdown().await;
             let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+            assert_eq!(telemetry.datagram_snapshot().active_peers, 0);
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

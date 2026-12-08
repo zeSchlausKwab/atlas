@@ -194,11 +194,61 @@ export function setupMapWorkbench() {
   document.getElementById("open-composer")!.textContent = "Map & layers";
   const header = document.createElement("div");
   header.className = "map-workbench-heading";
-  header.innerHTML = `<p class="eyebrow">SOURCES / APPEARANCE / INTENT</p><h2>Your map.</h2>
-    <label class="view-picker" for="publisher-view">Published view<select id="publisher-view"><option value="">Your own composition</option></select></label>
-    <div class="view-recipe-state"><span id="view-origin" role="status">Client defaults</span><button id="view-reset" disabled>Reset to publisher defaults</button></div>
-    <p id="view-contract-note" class="quiet">Appearance changes the picture. Data choices control what this device reads.</p>
-    <nav class="map-sections" aria-label="Map settings"><button type="button" data-map-section="sources" aria-pressed="true">Sources</button><button type="button" data-map-section="layers" aria-pressed="false">Layers &amp; data</button><button type="button" data-map-section="appearance" aria-pressed="false">Appearance</button></nav>`;
+
+  const serverBrand = document.createElement("div");
+  serverBrand.id = "server-brand";
+  serverBrand.className = "server-brand";
+  serverBrand.setAttribute("aria-label", "Connected map server");
+  serverBrand.hidden = true;
+
+  const pickerLabel = document.createElement("label");
+  pickerLabel.className = "view-picker";
+  pickerLabel.htmlFor = "publisher-view";
+  pickerLabel.textContent = "Published view";
+  const pickerSelect = document.createElement("select");
+  pickerSelect.id = "publisher-view";
+  const defaultOption = document.createElement("option");
+  defaultOption.value = "";
+  defaultOption.textContent = "Your own composition";
+  pickerSelect.append(defaultOption);
+  pickerLabel.append(pickerSelect);
+
+  const recipeState = document.createElement("div");
+  recipeState.className = "view-recipe-state";
+  const viewOrigin = document.createElement("span");
+  viewOrigin.id = "view-origin";
+  viewOrigin.setAttribute("role", "status");
+  viewOrigin.textContent = "Client defaults";
+  const viewReset = document.createElement("button");
+  viewReset.id = "view-reset";
+  viewReset.type = "button";
+  viewReset.disabled = true;
+  viewReset.textContent = "Reset to publisher defaults";
+  recipeState.append(viewOrigin, viewReset);
+
+  const contractNote = document.createElement("p");
+  contractNote.id = "view-contract-note";
+  contractNote.className = "quiet";
+  contractNote.textContent =
+    "Appearance changes the picture. Data choices control what this device reads.";
+
+  const sectionNav = document.createElement("nav");
+  sectionNav.className = "map-sections";
+  sectionNav.setAttribute("aria-label", "Map settings");
+  for (const [id, labelText] of [
+    ["sources", "Sources"],
+    ["layers", "Layers & data"],
+    ["appearance", "Appearance"],
+  ] as const) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.dataset.mapSection = id;
+    btn.setAttribute("aria-pressed", String(id === "sources"));
+    btn.textContent = labelText;
+    sectionNav.append(btn);
+  }
+
+  header.append(serverBrand, sectionNav, pickerLabel, recipeState, contractNote);
   source.querySelector(".eyebrow")?.remove();
   source.querySelector("h2")?.remove();
   for (const p of [data, appearance]) {

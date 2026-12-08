@@ -1,0 +1,1203 @@
+import type { CatalogEntry } from "../../../packages/operations/src/registry";
+import {
+  apiJson,
+  apiPost,
+  copyToClipboard,
+  createEl,
+  formatFipsLogEntry,
+  safeHttpUrl,
+  truncateNpub,
+  type AnnouncementRecord,
+  type AnnouncementsResponse,
+  type FipsProbeResponse,
+  type FipsStatusResponse,
+  type FipsUplinkConfig,
+  type HttpsConfigResponse,
+  type HttpsTestResponse,
+  type IdentityResponse,
+  type MapExposure,
+  type ScratchStorageResponse,
+} from "./host-api";
+import { storageSize } from "./host-budget";
+import { setText } from "./host-dom";
+import { reportHostError, reportHostNotice } from "./host-toast";
+import { shortHash } from "./host-v4-helpers";
+import type { ValidationController } from "./host-validation";
+
+function confirmModal(opts: {
+  title: string;
+  body: string;
+  confirmLabel: string;
+  danger?: boolean;
+}): Promise<boolean> {
+  return new Promise((resolve) => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "hc-confirm-dialog";
+    dialog.style.cssText =
+      "max-width:440px;width:calc(100% - 32px);padding:20px;border-radius:12px;border:1px solid var(--line);background:var(--surface);color:var(--ink)";
+    const heading = createEl("h3", opts.title);
+    heading.style.marginTop = "0";
+    const copy = createEl("p", opts.body, "hc-muted");
+    const row = createEl("div", undefined, "hc-row");
+    row.style.marginTop = "16px";
+    row.style.justifyContent = "flex-end";
+    const cancelBtn = createEl("button", "Cancel", "hc-btn hc-btn-ghost");
+    cancelBtn.type = "button";
+    const okBtn = createEl(
+      "button",
+      opts.confirmLabel,
+      opts.danger ? "hc-btn hc-btn-danger" : "hc-btn hc-btn-primary",
+    );
+    okBtn.type = "button";
+    cancelBtn.onclick = () => dialog.close("cancel");
+    okBtn.onclick = () => dialog.close("ok");
+    dialog.onclose = () => {
+      const accepted = dialog.returnValue === "ok";
+      dialog.remove();
+      resolve(accepted);
+    };
+    row.append(cancelBtn, okBtn);
+    dialog.append(heading, copy, row);
+    document.body.append(dialog);
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+    cancelBtn.focus();
+  });
+}
+
+function formatExpiryCountdown(expiresAt?: number): string | null {
+  if (!expiresAt || !Number.isFinite(expiresAt)) return null;
+  const ms = expiresAt > 1e12 ? expiresAt : expiresAt * 1000;
+  const diffHours = (ms - Date.now()) / 3_600_000;
+  if (diffHours <= 0) return "Expired";
+  if (diffHours < 24) return `Expires in ${Math.ceil(diffHours)}h`;
+  return `Expires in ${Math.ceil(diffHours / 24)}d`;
+}
+
+export function createServerController(options: {
+  validation: ValidationController;
+  onIdentityUpdated?: (identity: IdentityResponse) => void;
+  onDeliveryUpdated?: () => void;
+}) {
+  let latestIdentity: IdentityResponse | null = null;
+  let latestCaddyfile = "";
+  let uplinksDraft: FipsUplinkConfig[] = [];
+  let opsLoaded = false;
+
+  // =========================================================================
+  // 1. Server Identity & Nostr Profile
+  // =========================================================================
+  const npubCodeEl = document.getElementById("srv-npub-code");
+  const pubkeyMetaEl = document.getElementById("srv-pubkey-meta");
+  const keySourceEl = document.getElementById("srv-identity-source");
+  const fipsSyncEl = document.getElementById("srv-identity-fips-sync");
+  const avatarPreview = document.getElementById(
+    "srv-profile-avatar-preview",
+  ) as HTMLImageElement | null;
+  const profileForm = document.getElementById(
+    "srv-profile-form",
+  ) as HTMLFormElement | null;
+  const nameInput = document.getElementById(
+    "srv-profile-name",
+  ) as HTMLInputElement | null;
+  const imageInput = document.getElementById(
+    "srv-profile-image",
+  ) as HTMLInputElement | null;
+  const descInput = document.getElementById(
+    "srv-profile-description",
+  ) as HTMLTextAreaElement | null;
+  const websiteInput = document.getElementById(
+    "srv-profile-website",
+  ) as HTMLInputElement | null;
+  const regionInput = document.getElementById(
+    "srv-profile-region",
+  ) as HTMLInputElement | null;
+  const profileStatusEl = document.getElementById("srv-profile-status");
+  const copyNpubBtn = document.getElementById("srv-copy-npub");
+
+  const revealNsecBtn = document.getElementById(
+    "srv-reveal-nsec-btn",
+  ) as HTMLButtonElement | null;
+  const generateNsecBtn = document.getElementById(
+    "srv-generate-nsec-btn",
+  ) as HTMLButtonElement | null;
+  const nsecBox = document.getElementById("srv-nsec-output");
+  const nsecValueEl = document.getElementById("srv-nsec-value");
+  const copyNsecBtn = document.getElementById("srv-copy-nsec");
+  const hideNsecBtn = document.getElementById("srv-hide-nsec");
+  const importKeyForm = document.getElementById(
+    "srv-import-key-form",
+  ) as HTMLFormElement | null;
+  const importSecretInput = document.getElementById(
+    "srv-import-secret",
+  ) as HTMLInputElement | null;
+  const importConfirmCheck = document.getElementById(
+    "srv-import-confirm",
+  ) as HTMLInputElement | null;
+  const keyStatusEl = document.getElementById("srv-key-status");
+
+  if (avatarPreview) {
+    avatarPreview.onerror = () => {
+      if (!avatarPreview.src.endsWith("/atlas-meridian.svg")) {
+        avatarPreview.src = "/atlas-meridian.svg";
+      }
+    };
+  }
+
+  function updateAvatarPreview(rawUrl: string) {
+    if (!avatarPreview) return;
+    const safe = safeHttpUrl(rawUrl);
+    avatarPreview.src = safe ?? "/atlas-meridian.svg";
+  }
+
+  function applyIdentityView(data: IdentityResponse) {
+    latestIdentity = data;
+    setText(npubCodeEl, data.npub || "uninitialized");
+    setText(
+      pubkeyMetaEl,
+      `Hex ${shortHash(data.pubkeyHex, 12, 8)}${data.keyPath ? ` · ${data.keyPath}` : ""}${data.migratedFromLegacy ? " · migrated from legacy host-key" : ""}`,
+    );
+    setText(keySourceEl, data.keySource || "identity.key");
+    if (fipsSyncEl) {
+      const matched = data.fipsKeyMatch !== false;
+      fipsSyncEl.className = matched
+        ? "hc-pill hc-pill-ok"
+        : "hc-pill hc-pill-warn";
+      setText(
+        fipsSyncEl,
+        matched ? "FIPS key synced" : "FIPS key differs",
+      );
+    }
+    const p = data.profile ?? { name: "", description: "", image: "" };
+    if (nameInput && document.activeElement !== nameInput) {
+      nameInput.value = p.name ?? "";
+    }
+    if (imageInput && document.activeElement !== imageInput) {
+      imageInput.value = p.image ?? "";
+    }
+    if (descInput && document.activeElement !== descInput) {
+      descInput.value = p.description ?? "";
+    }
+    if (websiteInput && document.activeElement !== websiteInput) {
+      websiteInput.value = p.website ?? "";
+    }
+    if (regionInput && document.activeElement !== regionInput) {
+      regionInput.value = p.region ?? "";
+    }
+    updateAvatarPreview(p.image ?? "");
+
+    // Update topbar identity pill
+    setText(
+      document.getElementById("hc-identity-name"),
+      p.name?.trim() || location.host || "Atlas Host",
+    );
+    setText(
+      document.getElementById("hc-identity-npub"),
+      truncateNpub(data.npub),
+    );
+
+    if (data.backupNsec) {
+      showNsec(data.backupNsec);
+    }
+
+    options.onIdentityUpdated?.(data);
+  }
+
+  function showNsec(nsec: string) {
+    if (nsecBox) nsecBox.hidden = false;
+    setText(nsecValueEl, nsec);
+  }
+
+  function hideNsec() {
+    if (nsecBox) nsecBox.hidden = true;
+    setText(nsecValueEl, "");
+  }
+
+  async function refreshIdentity() {
+    try {
+      const data = await apiJson<IdentityResponse>("/admin/identity");
+      applyIdentityView(data);
+    } catch (err) {
+      setText(profileStatusEl, String(err));
+    }
+  }
+
+  imageInput?.addEventListener("input", () => {
+    updateAvatarPreview(imageInput.value);
+  });
+
+  copyNpubBtn?.addEventListener("click", async () => {
+    if (!latestIdentity?.npub) return;
+    if (await copyToClipboard(latestIdentity.npub)) {
+      reportHostNotice("Server npub copied to clipboard.", "Identity");
+    }
+  });
+
+  copyNsecBtn?.addEventListener("click", async () => {
+    const val = nsecValueEl?.textContent?.trim() ?? "";
+    if (val && (await copyToClipboard(val))) {
+      reportHostNotice("Secret nsec copied. Store it securely offline.", "Identity");
+    }
+  });
+
+  hideNsecBtn?.addEventListener("click", hideNsec);
+
+  profileForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!options.validation.validateForm(profileForm)) return;
+    setText(profileStatusEl, "Saving profile & publishing Nostr kind:0…");
+    try {
+      const updated = await apiPost<IdentityResponse>(
+        "/admin/identity/profile",
+        {
+          name: nameInput?.value.trim() ?? "",
+          image: imageInput?.value.trim() ?? "",
+          description: descInput?.value.trim() ?? "",
+          website: websiteInput?.value.trim() || undefined,
+          region: regionInput?.value.trim() || undefined,
+        },
+      );
+      applyIdentityView(updated);
+      setText(profileStatusEl, "Saved and published kind:0 profile.");
+      reportHostNotice("Server profile saved & published.", "Identity");
+      void refreshAnnouncements();
+    } catch (err) {
+      setText(profileStatusEl, String(err));
+      reportHostError(err, "Save profile");
+    }
+  });
+
+  revealNsecBtn?.addEventListener("click", async () => {
+    const ok = await confirmModal({
+      title: "Reveal Server Secret Key (nsec)?",
+      body: "Anyone with this nsec can impersonate your Atlas server and sign announcements as your npub. Only reveal it on a trusted screen to make an offline backup.",
+      confirmLabel: "Reveal nsec",
+    });
+    if (!ok) return;
+    revealNsecBtn.disabled = true;
+    try {
+      const res = await apiPost<{ nsec: string }>("/admin/identity/reveal", {
+        confirm: true,
+      });
+      showNsec(res.nsec);
+    } catch (err) {
+      reportHostError(err, "Reveal nsec");
+    } finally {
+      revealNsecBtn.disabled = false;
+    }
+  });
+
+  generateNsecBtn?.addEventListener("click", async () => {
+    const ok = await confirmModal({
+      title: "Generate New Server Identity?",
+      body: "This rotates your server's npub for Nostr announcements and native FIPS. Existing clients pinned to the old npub will need the new npub. Never run the same nsec simultaneously on two live FIPS nodes.",
+      confirmLabel: "Rotate & Generate New Key",
+      danger: true,
+    });
+    if (!ok) return;
+    generateNsecBtn.disabled = true;
+    setText(keyStatusEl, "Generating new unified identity…");
+    try {
+      const res = await apiPost<IdentityResponse>("/admin/identity/generate", {
+        confirm: true,
+      });
+      applyIdentityView(res);
+      setText(
+        keyStatusEl,
+        "New identity generated. Back up the nsec displayed above immediately.",
+      );
+      reportHostNotice("Generated new server identity.", "Identity");
+      void refreshFips();
+      void refreshAnnouncements();
+    } catch (err) {
+      setText(keyStatusEl, String(err));
+      reportHostError(err, "Generate identity");
+    } finally {
+      generateNsecBtn.disabled = false;
+    }
+  });
+
+  importKeyForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!options.validation.validateForm(importKeyForm)) return;
+    if (!importConfirmCheck?.checked) {
+      setText(keyStatusEl, "Confirm the rotation checkbox before importing.");
+      return;
+    }
+    setText(keyStatusEl, "Importing identity key…");
+    try {
+      const res = await apiPost<IdentityResponse>("/admin/identity/import", {
+        secretKey: importSecretInput?.value.trim() ?? "",
+        confirm: true,
+      });
+      if (importSecretInput) importSecretInput.value = "";
+      if (importConfirmCheck) importConfirmCheck.checked = false;
+      applyIdentityView(res);
+      setText(keyStatusEl, "Identity imported and synced with native FIPS.");
+      reportHostNotice("Server identity imported.", "Identity");
+      void refreshFips();
+      void refreshAnnouncements();
+    } catch (err) {
+      setText(keyStatusEl, String(err));
+      reportHostError(err, "Import identity");
+    }
+  });
+
+  // =========================================================================
+  // 2. Native FIPS Mesh Node & Diagnostics
+  // =========================================================================
+  const fipsModeEl = document.getElementById("srv-fips-mode");
+  const fipsHealthBanner = document.getElementById("srv-fips-health");
+  const fipsHeadlineEl = document.getElementById("srv-fips-headline");
+  const fipsDetailEl = document.getElementById("srv-fips-detail");
+  const fipsHintsEl = document.getElementById("srv-fips-hints");
+  const fipsStartBtn = document.getElementById(
+    "srv-fips-start",
+  ) as HTMLButtonElement | null;
+  const fipsStopBtn = document.getElementById(
+    "srv-fips-stop",
+  ) as HTMLButtonElement | null;
+  const fipsRestartBtn = document.getElementById(
+    "srv-fips-restart",
+  ) as HTMLButtonElement | null;
+  const fipsProbeBtn = document.getElementById(
+    "srv-fips-probe",
+  ) as HTMLButtonElement | null;
+  const fipsActionStatusEl = document.getElementById("srv-fips-action-status");
+  const fipsProbeResultsEl = document.getElementById("srv-fips-probe-results");
+  const fipsUplinksListEl = document.getElementById("srv-fips-uplinks-list");
+  const fipsAddUplinkBtn = document.getElementById("srv-fips-add-uplink");
+  const fipsUplinksForm = document.getElementById(
+    "srv-fips-uplinks-form",
+  ) as HTMLFormElement | null;
+  const fipsAutostartCheck = document.getElementById(
+    "srv-fips-autostart",
+  ) as HTMLInputElement | null;
+  const fipsLogsEl = document.getElementById("srv-fips-logs");
+
+  function renderUplinkRows() {
+    if (!fipsUplinksListEl) return;
+    fipsUplinksListEl.replaceChildren();
+    if (!uplinksDraft.length) {
+      fipsUplinksListEl.append(
+        createEl(
+          "p",
+          "No custom uplinks configured. Click '+ Add Uplink' to connect to a public FIPS seed node.",
+          "hc-muted hc-text-sm",
+        ),
+      );
+      return;
+    }
+    uplinksDraft.forEach((u, index) => {
+      const row = createEl("div", undefined, "hc-uplink-row");
+
+      const npubIn = document.createElement("input");
+      npubIn.type = "text";
+      npubIn.placeholder = "npub1…";
+      npubIn.value = u.npub ?? "";
+      npubIn.setAttribute("aria-label", `Uplink ${index + 1} npub`);
+      npubIn.oninput = () => {
+        uplinksDraft[index]!.npub = npubIn.value.trim();
+      };
+
+      const trSel = document.createElement("select");
+      trSel.setAttribute("aria-label", `Uplink ${index + 1} transport`);
+      trSel.add(new Option("UDP", "udp"));
+      trSel.add(new Option("TCP", "tcp"));
+      trSel.value = u.transport === "tcp" ? "tcp" : "udp";
+      trSel.onchange = () => {
+        uplinksDraft[index]!.transport = trSel.value === "tcp" ? "tcp" : "udp";
+      };
+
+      const addrIn = document.createElement("input");
+      addrIn.type = "text";
+      addrIn.placeholder = "65.109.48.91:51820";
+      addrIn.value = u.address ?? "";
+      addrIn.setAttribute("aria-label", `Uplink ${index + 1} host:port`);
+      addrIn.oninput = () => {
+        uplinksDraft[index]!.address = addrIn.value.trim();
+      };
+
+      const labelIn = document.createElement("input");
+      labelIn.type = "text";
+      labelIn.placeholder = "Label (optional)";
+      labelIn.value = u.label ?? "";
+      labelIn.setAttribute("aria-label", `Uplink ${index + 1} label`);
+      labelIn.oninput = () => {
+        uplinksDraft[index]!.label = labelIn.value.trim() || undefined;
+      };
+
+      const removeBtn = createEl(
+        "button",
+        "Remove",
+        "hc-btn hc-btn-ghost hc-btn-sm",
+      );
+      removeBtn.type = "button";
+      removeBtn.onclick = () => {
+        uplinksDraft.splice(index, 1);
+        renderUplinkRows();
+      };
+
+      row.append(npubIn, trSel, addrIn, labelIn, removeBtn);
+      fipsUplinksListEl.append(row);
+    });
+  }
+
+  function applyFipsView(data: FipsStatusResponse) {
+    const isSidecar = data.mode === "sidecar" || Boolean(data.managedExternally);
+    setText(
+      fipsModeEl,
+      isSidecar ? "Sidecar (systemd)" : "Supervised (native)",
+    );
+
+    const health = data.health ?? {
+      status: data.running ? "online" : "offline",
+      headline: data.running
+        ? "Native FIPS node is running."
+        : "Native FIPS node is offline.",
+      detail: "",
+      hints: [],
+    };
+    if (fipsHealthBanner) fipsHealthBanner.dataset.health = health.status;
+    setText(fipsHeadlineEl, health.headline);
+    setText(fipsDetailEl, health.detail);
+    if (fipsHintsEl) {
+      fipsHintsEl.replaceChildren();
+      const hints = health.hints ?? [];
+      fipsHintsEl.hidden = hints.length === 0;
+      for (const h of hints) fipsHintsEl.append(createEl("li", h));
+    }
+
+    if (fipsStartBtn) fipsStartBtn.disabled = isSidecar || Boolean(data.running);
+    if (fipsStopBtn) fipsStopBtn.disabled = isSidecar || !data.running;
+    if (fipsRestartBtn) fipsRestartBtn.disabled = isSidecar;
+    if (isSidecar) {
+      setText(
+        fipsActionStatusEl,
+        "Managed externally via systemd (atlas-peer.service).",
+      );
+    }
+
+    const t = data.telemetry;
+    const mapsCount =
+      t?.maps?.readyCount ?? t?.maps?.v4Count ?? t?.maps?.count;
+    const blocksCount = t?.maps?.indexedBlocks ?? t?.maps?.blocks;
+    const uplinksArr = t?.uplinks ?? [];
+    const connectedUplinks = uplinksArr.filter((u) => u.connected !== false).length;
+    const activePeers =
+      typeof t?.datagram?.activePeers === "number"
+        ? t.datagram.activePeers
+        : connectedUplinks;
+    const datagrams =
+      t?.datagram?.requests ??
+      t?.datagram?.received ??
+      t?.datagram?.datagramsReceived;
+    const fec = t?.datagram?.fecRecoveries ?? t?.datagram?.fecRecovered;
+    const bytesServed = t?.datagram?.bytesServed ?? t?.datagram?.bytesSent;
+    const rpcCalls = t?.rpc?.requests ?? t?.rpc?.calls;
+
+    setText(
+      document.getElementById("fips-stat-maps"),
+      typeof mapsCount === "number" ? mapsCount.toLocaleString() : "—",
+    );
+    setText(
+      document.getElementById("fips-stat-blocks"),
+      typeof blocksCount === "number" ? blocksCount.toLocaleString() : "—",
+    );
+    setText(
+      document.getElementById("fips-stat-peers"),
+      t
+        ? uplinksArr.length
+          ? `${activePeers} active · ${connectedUplinks}/${uplinksArr.length} uplinks`
+          : `${activePeers} active`
+        : "—",
+    );
+    setText(
+      document.getElementById("fips-stat-datagrams"),
+      typeof datagrams === "number"
+        ? `${datagrams.toLocaleString()} · ${Number(fec ?? 0).toLocaleString()} FEC`
+        : "—",
+    );
+    setText(
+      document.getElementById("fips-stat-bytes"),
+      typeof bytesServed === "number" ? storageSize(bytesServed) : "—",
+    );
+    setText(
+      document.getElementById("fips-stat-rpc"),
+      typeof rpcCalls === "number" ? rpcCalls.toLocaleString() : "—",
+    );
+
+    if (fipsAutostartCheck && typeof data.config?.autoStart === "boolean") {
+      fipsAutostartCheck.checked = data.config.autoStart;
+    }
+    if (
+      Array.isArray(data.config?.uplinks) &&
+      !fipsUplinksListEl?.contains(document.activeElement)
+    ) {
+      uplinksDraft = data.config.uplinks.map((u) => ({
+        npub: u.npub ?? "",
+        address: u.address ?? "",
+        transport: u.transport === "tcp" ? "tcp" : "udp",
+        ...(u.label ? { label: u.label } : {}),
+      }));
+      renderUplinkRows();
+    }
+
+    const logLines = (
+      (data.logs?.length ? data.logs : t?.recentEvents) ?? []
+    )
+      .map(formatFipsLogEntry)
+      .filter(Boolean);
+    setText(
+      fipsLogsEl,
+      logLines.length ? logLines.join("\n") : "No logs captured yet.",
+    );
+  }
+
+  async function refreshFips() {
+    try {
+      const data = await apiJson<FipsStatusResponse>("/admin/fips");
+      applyFipsView(data);
+    } catch (err) {
+      setText(fipsHeadlineEl, `Could not read FIPS status: ${String(err)}`);
+    }
+  }
+
+  async function fipsLifecycle(action: "start" | "stop" | "restart") {
+    setText(fipsActionStatusEl, `Sending ${action} command…`);
+    try {
+      const data = await apiPost<FipsStatusResponse>(`/admin/fips/${action}`, {});
+      applyFipsView(data);
+      setText(fipsActionStatusEl, `FIPS ${action} completed.`);
+      reportHostNotice(`Native FIPS ${action} completed.`, "FIPS");
+      options.onDeliveryUpdated?.();
+    } catch (err) {
+      setText(fipsActionStatusEl, String(err));
+      reportHostError(err, `FIPS ${action}`);
+    }
+  }
+
+  fipsStartBtn?.addEventListener("click", () => void fipsLifecycle("start"));
+  fipsStopBtn?.addEventListener("click", () => void fipsLifecycle("stop"));
+  fipsRestartBtn?.addEventListener("click", () => void fipsLifecycle("restart"));
+
+  fipsAddUplinkBtn?.addEventListener("click", () => {
+    uplinksDraft.push({ npub: "", transport: "udp", address: "" });
+    renderUplinkRows();
+  });
+
+  fipsUplinksForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const cleaned = uplinksDraft.filter((u) => u.npub && u.address);
+    setText(fipsActionStatusEl, "Saving uplinks…");
+    try {
+      const data = await apiPost<FipsStatusResponse>("/admin/fips/config", {
+        uplinks: cleaned,
+        autoStart: Boolean(fipsAutostartCheck?.checked),
+      });
+      applyFipsView(data);
+      setText(fipsActionStatusEl, "Uplinks saved.");
+      reportHostNotice("FIPS uplinks saved.", "FIPS");
+    } catch (err) {
+      setText(fipsActionStatusEl, String(err));
+      reportHostError(err, "Save uplinks");
+    }
+  });
+
+  fipsProbeBtn?.addEventListener("click", async () => {
+    fipsProbeBtn.disabled = true;
+    setText(fipsActionStatusEl, "Probing native FIPS reachability & v4 blocks…");
+    try {
+      const res = await apiPost<FipsProbeResponse>("/admin/fips/probe", {});
+      if (fipsProbeResultsEl) {
+        fipsProbeResultsEl.hidden = false;
+        fipsProbeResultsEl.replaceChildren();
+        for (const check of res.checks ?? []) {
+          const row = createEl("div", undefined, "hc-check-row");
+          row.dataset.ok = String(check.ok);
+          const left = createEl("div", undefined, "hc-stack-sm");
+          left.style.gap = "2px";
+          left.append(
+            createEl("strong", `${check.ok ? "✓" : "✗"} ${check.label}`),
+            createEl("span", check.detail, "hc-muted hc-text-sm"),
+          );
+          const right = createEl(
+            "span",
+            typeof check.latencyMs === "number"
+              ? `${Math.round(check.latencyMs)} ms`
+              : check.ok
+                ? "PASS"
+                : "FAIL",
+            check.ok ? "hc-pill hc-pill-ok" : "hc-pill hc-pill-danger",
+          );
+          row.append(left, right);
+          fipsProbeResultsEl.append(row);
+        }
+      }
+      setText(
+        fipsActionStatusEl,
+        res.ok
+          ? "All FIPS reachability checks passed."
+          : "One or more FIPS checks failed — inspect details below.",
+      );
+    } catch (err) {
+      setText(fipsActionStatusEl, String(err));
+      reportHostError(err, "FIPS probe");
+    } finally {
+      fipsProbeBtn.disabled = false;
+    }
+  });
+
+  // =========================================================================
+  // 3. HTTPS Delivery & Live Self-Test
+  // =========================================================================
+  const httpsForm = document.getElementById(
+    "srv-https-form",
+  ) as HTMLFormElement | null;
+  const httpsEnabledCheck = document.getElementById(
+    "srv-https-enabled",
+  ) as HTMLInputElement | null;
+  const httpsUrlInput = document.getElementById(
+    "srv-https-url",
+  ) as HTMLInputElement | null;
+  const httpsExposureSel = document.getElementById(
+    "srv-https-default-exposure",
+  ) as HTMLSelectElement | null;
+  const httpsTestBtn = document.getElementById(
+    "srv-https-test",
+  ) as HTMLButtonElement | null;
+  const httpsOpenLiveLink = document.getElementById(
+    "srv-https-open-live",
+  ) as HTMLAnchorElement | null;
+  const httpsStatusEl = document.getElementById("srv-https-status");
+  const httpsResultsEl = document.getElementById("srv-https-test-results");
+  const caddyfileCodeEl = document.getElementById("srv-caddyfile-code");
+  const copyCaddyBtn = document.getElementById("srv-copy-caddyfile");
+
+  function renderHttpsTestResults(test: HttpsTestResponse | null | undefined) {
+    if (!httpsResultsEl) return;
+    if (!test || !test.checks?.length) {
+      httpsResultsEl.hidden = true;
+      return;
+    }
+    httpsResultsEl.hidden = false;
+    httpsResultsEl.replaceChildren();
+    for (const check of test.checks) {
+      const row = createEl("div", undefined, "hc-check-row");
+      row.dataset.ok = String(check.ok);
+      const left = createEl("div", undefined, "hc-stack-sm");
+      left.style.gap = "2px";
+      left.append(
+        createEl("strong", `${check.ok ? "✓" : "✗"} ${check.label}`),
+        createEl("span", check.detail, "hc-text-sm"),
+      );
+      if (!check.ok && check.hint) {
+        left.append(createEl("small", `Remediation: ${check.hint}`, "hc-muted"));
+      }
+      const meta = [
+        check.status ? `HTTP ${check.status}` : null,
+        typeof check.latencyMs === "number"
+          ? `${Math.round(check.latencyMs)} ms`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      row.append(
+        left,
+        createEl(
+          "span",
+          meta || (check.ok ? "PASS" : "FAIL"),
+          check.ok ? "hc-pill hc-pill-ok" : "hc-pill hc-pill-danger",
+        ),
+      );
+      httpsResultsEl.append(row);
+    }
+  }
+
+  function applyHttpsView(data: HttpsConfigResponse) {
+    if (httpsEnabledCheck) httpsEnabledCheck.checked = Boolean(data.config?.enabled);
+    if (httpsUrlInput && document.activeElement !== httpsUrlInput) {
+      httpsUrlInput.value = data.config?.publicUrl ?? "";
+    }
+    if (httpsExposureSel && data.config?.defaultExposure) {
+      httpsExposureSel.value = data.config.defaultExposure;
+    }
+    latestCaddyfile = data.caddyfile ?? "";
+    setText(
+      caddyfileCodeEl,
+      latestCaddyfile || "Enter a public HTTPS URL above to generate a Caddyfile snippet.",
+    );
+    const liveUrl = safeHttpUrl(data.effectivePublicUrl || data.config?.publicUrl);
+    if (httpsOpenLiveLink) {
+      httpsOpenLiveLink.href = liveUrl ?? "/";
+    }
+    if (data.lastTest) renderHttpsTestResults(data.lastTest);
+  }
+
+  async function refreshHttps() {
+    try {
+      const data = await apiJson<HttpsConfigResponse>("/admin/https");
+      applyHttpsView(data);
+    } catch (err) {
+      setText(httpsStatusEl, String(err));
+    }
+  }
+
+  httpsForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!options.validation.validateForm(httpsForm)) return;
+    setText(httpsStatusEl, "Saving HTTPS settings…");
+    try {
+      const updated = await apiPost<HttpsConfigResponse>("/admin/https/config", {
+        enabled: Boolean(httpsEnabledCheck?.checked),
+        publicUrl: httpsUrlInput?.value.trim() ?? "",
+        defaultExposure: (httpsExposureSel?.value ?? "fips+https") as MapExposure,
+      });
+      applyHttpsView(updated);
+      setText(httpsStatusEl, "HTTPS settings saved.");
+      reportHostNotice("HTTPS delivery settings saved.", "HTTPS");
+      options.onDeliveryUpdated?.();
+    } catch (err) {
+      setText(httpsStatusEl, String(err));
+      reportHostError(err, "HTTPS settings");
+    }
+  });
+
+  httpsTestBtn?.addEventListener("click", async () => {
+    httpsTestBtn.disabled = true;
+    setText(httpsStatusEl, "Running 4-stage HTTPS delivery self-test…");
+    try {
+      const url = httpsUrlInput?.value.trim() || undefined;
+      const res = await apiPost<HttpsTestResponse>("/admin/https/test", { url });
+      renderHttpsTestResults(res);
+      setText(
+        httpsStatusEl,
+        res.ok
+          ? `All 4 HTTPS checks passed for ${res.url}.`
+          : `Some HTTPS checks failed for ${res.url}. See remediation hints below.`,
+      );
+    } catch (err) {
+      setText(httpsStatusEl, String(err));
+      reportHostError(err, "HTTPS self-test");
+    } finally {
+      httpsTestBtn.disabled = false;
+    }
+  });
+
+  copyCaddyBtn?.addEventListener("click", async () => {
+    if (latestCaddyfile && (await copyToClipboard(latestCaddyfile))) {
+      reportHostNotice("Caddyfile snippet copied.", "HTTPS");
+    }
+  });
+
+  // =========================================================================
+  // 4. Signed Announcement Inspector
+  // =========================================================================
+  const annMetaEl = document.getElementById("srv-announcements-meta");
+  const annListEl = document.getElementById("srv-announcements-list");
+  const republishAllBtn = document.getElementById(
+    "srv-republish-all-btn",
+  ) as HTMLButtonElement | null;
+  const publishManifestBtn = document.getElementById(
+    "srv-publish-manifest-btn",
+  ) as HTMLButtonElement | null;
+
+  function renderAnnouncementCard(rec: AnnouncementRecord): HTMLElement {
+    const card = createEl("article", undefined, "hc-announcement-card");
+    const head = createEl("div", undefined, "hc-card-head");
+    const titleGroup = createEl("div", undefined, "hc-row");
+    titleGroup.append(
+      createEl("span", `kind:${rec.kind}`, "hc-pill hc-pill-accent"),
+      createEl("strong", rec.title),
+    );
+    if (rec.dTag) titleGroup.append(createEl("code", rec.dTag));
+    const rightBadges = createEl("div", undefined, "hc-row");
+    const exp = formatExpiryCountdown(rec.expiresAt);
+    if (exp) {
+      rightBadges.append(
+        createEl(
+          "span",
+          exp,
+          exp === "Expired" ? "hc-pill hc-pill-danger" : "hc-pill",
+        ),
+      );
+    }
+    head.append(titleGroup, rightBadges);
+
+    const summary = createEl("p", rec.summary, "hc-muted hc-text-sm");
+    const meta = createEl(
+      "p",
+      `Event ${shortHash(rec.id, 10, 6)} · Signed ${new Date((rec.createdAt > 1e12 ? rec.createdAt : rec.createdAt * 1000)).toLocaleString()}`,
+      "hc-muted hc-text-sm",
+    );
+
+    const relayRow = createEl("div", undefined, "hc-row");
+    for (const rs of rec.relayStatuses ?? []) {
+      const host = rs.relay.replace(/^wss?:\/\//, "");
+      const cls =
+        rs.status === "ok"
+          ? "hc-pill hc-pill-ok"
+          : rs.status === "error"
+            ? "hc-pill hc-pill-danger"
+            : "hc-pill hc-pill-warn";
+      const badge = createEl(
+        "span",
+        `${rs.status === "ok" ? "✓" : rs.status === "error" ? "✗" : "…"} ${host}`,
+        cls,
+      );
+      if (rs.error) badge.title = rs.error;
+      relayRow.append(badge);
+    }
+
+    card.append(head, summary, meta);
+    if (relayRow.childElementCount) card.append(relayRow);
+
+    if (rec.event) {
+      const rawJson = JSON.stringify(rec.event, null, 2);
+      const details = createEl("details", undefined, "hc-details");
+      details.append(createEl("summary", "Raw signed Nostr JSON"));
+      const body = createEl("div", undefined, "hc-details-body hc-stack-sm");
+      body.append(createEl("pre", rawJson, "hc-code-block"));
+      const copyBtn = createEl(
+        "button",
+        "Copy JSON",
+        "hc-btn hc-btn-secondary hc-btn-sm",
+      );
+      copyBtn.type = "button";
+      copyBtn.onclick = async () => {
+        if (await copyToClipboard(rawJson)) {
+          reportHostNotice("Signed Nostr JSON copied.", "Announcements");
+        }
+      };
+      body.append(copyBtn);
+      details.append(body);
+      card.append(details);
+    }
+
+    return card;
+  }
+
+  async function refreshAnnouncements() {
+    if (!annListEl) return;
+    try {
+      const data = await apiJson<AnnouncementsResponse>("/admin/announcements");
+      const all: AnnouncementRecord[] = [
+        ...(data.kind0 ? [data.kind0] : []),
+        ...(data.rootManifests ?? []),
+        ...(data.maps ?? []),
+      ];
+      setText(
+        annMetaEl,
+        `${all.length} signed ${all.length === 1 ? "event" : "events"} · ${data.relays?.length ?? 0} configured relays${data.lastPublishedAt ? ` · last published ${new Date(data.lastPublishedAt).toLocaleString()}` : ""}`,
+      );
+      annListEl.replaceChildren();
+      if (!all.length) {
+        annListEl.append(
+          createEl(
+            "p",
+            "No signed Nostr announcements yet. Save your Server Profile or publish a map to generate signed events.",
+            "hc-muted hc-text-sm",
+          ),
+        );
+        return;
+      }
+      for (const rec of all) {
+        annListEl.append(renderAnnouncementCard(rec));
+      }
+    } catch (err) {
+      setText(annMetaEl, String(err));
+    }
+  }
+
+  republishAllBtn?.addEventListener("click", async () => {
+    republishAllBtn.disabled = true;
+    try {
+      await apiPost("/admin/announcements/republish", {});
+      reportHostNotice("Republished kind:0, map offers, and root manifests.", "Announcements");
+      await refreshAnnouncements();
+    } catch (err) {
+      reportHostError(err, "Republish announcements");
+    } finally {
+      republishAllBtn.disabled = false;
+    }
+  });
+
+  publishManifestBtn?.addEventListener("click", async () => {
+    publishManifestBtn.disabled = true;
+    try {
+      const now = new Date();
+      const revision = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+      await apiPost("/admin/fips/root-manifest", {
+        collection: "atlas-shards",
+        revision,
+      });
+      reportHostNotice(`Published kind:30065 Root Manifest (${revision}).`, "Announcements");
+      await refreshAnnouncements();
+    } catch (err) {
+      reportHostError(err, "Publish Root Manifest");
+    } finally {
+      publishManifestBtn.disabled = false;
+    }
+  });
+
+  // =========================================================================
+  // 5. Storage, Scratch Pruning & Workspaces
+  // =========================================================================
+  const pruneBtn = document.getElementById(
+    "srv-prune-scratch-btn",
+  ) as HTMLButtonElement | null;
+  const autoPruneCheck = document.getElementById(
+    "srv-storage-autoprune",
+  ) as HTMLInputElement | null;
+  const scratchStatusEl = document.getElementById("srv-scratch-status");
+
+  async function refreshStorage() {
+    try {
+      const data = await apiJson<ScratchStorageResponse>("/admin/storage/scratch");
+      if (autoPruneCheck) autoPruneCheck.checked = Boolean(data.autoPruneScratch);
+      const total = Math.max(
+        1,
+        data.disk?.totalBytes ??
+          data.mapsBytes + data.scratchBytes + (data.disk?.availableBytes ?? 0),
+      );
+      const mapsPct = Math.min(100, (100 * (data.mapsBytes ?? 0)) / total);
+      const scratchPct = Math.min(
+        100 - mapsPct,
+        (100 * (data.scratchBytes ?? 0)) / total,
+      );
+      const segMaps = document.getElementById("srv-disk-seg-maps");
+      const segScratch = document.getElementById("srv-disk-seg-scratch");
+      if (segMaps) segMaps.style.width = `${mapsPct.toFixed(1)}%`;
+      if (segScratch) segScratch.style.width = `${scratchPct.toFixed(1)}%`;
+
+      setText(
+        document.getElementById("srv-disk-maps"),
+        `${storageSize(data.mapsBytes ?? 0)} (${data.mapsCount ?? 0} maps)`,
+      );
+      setText(
+        document.getElementById("srv-disk-scratch"),
+        `${storageSize(data.scratchBytes ?? 0)} (${storageSize(data.prunableBytes ?? 0)} prunable)`,
+      );
+      setText(
+        document.getElementById("srv-disk-free"),
+        data.disk ? storageSize(data.disk.availableBytes) : "—",
+      );
+      if (pruneBtn) {
+        pruneBtn.disabled = (data.prunableBytes ?? 0) <= 0;
+      }
+      setText(
+        scratchStatusEl,
+        data.activeProtectedBytes > 0
+          ? `${storageSize(data.activeProtectedBytes)} in active/queued jobs is protected from pruning.`
+          : "All finished build scratch can be pruned safely.",
+      );
+    } catch (err) {
+      setText(scratchStatusEl, String(err));
+    }
+  }
+
+  pruneBtn?.addEventListener("click", async () => {
+    pruneBtn.disabled = true;
+    setText(scratchStatusEl, "Pruning finished build scratch…");
+    try {
+      const res = await apiPost<{ prunedBytes?: number; prunedEntries?: number }>(
+        "/admin/storage/prune-scratch",
+        { autoPruneScratch: Boolean(autoPruneCheck?.checked) },
+      );
+      const msg = `Pruned ${storageSize(res.prunedBytes ?? 0)} (${res.prunedEntries ?? 0} entries).`;
+      setText(scratchStatusEl, msg);
+      reportHostNotice(msg, "Storage");
+      await refreshStorage();
+    } catch (err) {
+      setText(scratchStatusEl, String(err));
+      reportHostError(err, "Prune scratch");
+    } finally {
+      pruneBtn.disabled = false;
+    }
+  });
+
+  autoPruneCheck?.addEventListener("change", async () => {
+    try {
+      await apiPost("/admin/storage/prune-scratch", {
+        autoPruneScratch: autoPruneCheck.checked,
+        prune: false,
+      });
+      reportHostNotice(
+        `Auto-prune scratch ${autoPruneCheck.checked ? "enabled" : "disabled"}.`,
+        "Storage",
+      );
+    } catch (err) {
+      reportHostError(err, "Storage preference");
+    }
+  });
+
+  // External / NAS workspace configuration
+  const wsForm = document.getElementById(
+    "srv-workspace-form",
+  ) as HTMLFormElement | null;
+  const wsExtra = document.getElementById("srv-work-extra");
+  const wsPathInput = document.getElementById(
+    "srv-work-path",
+  ) as HTMLInputElement | null;
+  const wsLabelInput = document.getElementById(
+    "srv-work-label",
+  ) as HTMLInputElement | null;
+  const wsCandidates = document.getElementById("srv-work-candidates");
+  const wsTestBtn = document.getElementById("srv-work-test");
+  const wsStatusEl = document.getElementById("srv-work-status");
+
+  const currentWsPolicy = () =>
+    document.querySelector<HTMLInputElement>(
+      'input[name="srv-work-policy"]:checked',
+    )?.value ?? "map-disk";
+
+  const syncWsExtra = () => {
+    if (wsExtra) wsExtra.hidden = currentWsPolicy() === "map-disk";
+  };
+
+  wsForm
+    ?.querySelectorAll<HTMLInputElement>('input[name="srv-work-policy"]')
+    .forEach((r) => r.addEventListener("change", syncWsExtra));
+
+  async function refreshWorkStorage() {
+    try {
+      const data = await apiJson<any>("/admin/preparations/work-storage");
+      const radio = document.querySelector<HTMLInputElement>(
+        `input[name="srv-work-policy"][value="${data.settings?.policy ?? "map-disk"}"]`,
+      );
+      if (radio) radio.checked = true;
+      if (wsPathInput) wsPathInput.value = data.settings?.location?.root ?? "";
+      if (wsLabelInput) wsLabelInput.value = data.settings?.location?.label ?? "";
+      syncWsExtra();
+      if (wsCandidates) {
+        wsCandidates.replaceChildren();
+        for (const c of data.candidates ?? []) {
+          const btn = createEl(
+            "button",
+            `${c.label} (${storageSize(c.availableBytes)} free)`,
+            "hc-chip",
+          );
+          btn.type = "button";
+          btn.onclick = () => {
+            if (wsPathInput) wsPathInput.value = c.path;
+            if (wsLabelInput) wsLabelInput.value = c.label;
+          };
+          wsCandidates.append(btn);
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  wsTestBtn?.addEventListener("click", async () => {
+    setText(wsStatusEl, "Testing folder permissions…");
+    try {
+      const d = await apiPost<any>("/admin/preparations/work-storage/test", {
+        path: wsPathInput?.value.trim() ?? "",
+        label: wsLabelInput?.value.trim() ?? "",
+      });
+      setText(
+        wsStatusEl,
+        `Writable · ${storageSize(d.availableBytes)} free (${d.kind}).`,
+      );
+    } catch (err) {
+      setText(wsStatusEl, String(err));
+      reportHostError(err, "Test workspace");
+    }
+  });
+
+  wsForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const policy = currentWsPolicy();
+    setText(wsStatusEl, "Saving workspace policy…");
+    try {
+      await apiPost("/admin/preparations/work-storage", {
+        policy,
+        path: policy === "map-disk" ? undefined : wsPathInput?.value.trim(),
+        label: wsLabelInput?.value.trim() || undefined,
+      });
+      setText(wsStatusEl, "Workspace settings saved.");
+      reportHostNotice("Build workspace saved.", "Storage");
+    } catch (err) {
+      setText(wsStatusEl, String(err));
+      reportHostError(err, "Save workspace");
+    }
+  });
+
+  // Operations toggle drawer (lazy-loaded on expand)
+  const opsDetails = document
+    .getElementById("srv-ops-list")
+    ?.closest("details");
+  opsDetails?.addEventListener("toggle", () => {
+    if (opsDetails.open && !opsLoaded) {
+      opsLoaded = true;
+      void refreshOperations();
+    }
+  });
+
+  async function refreshOperations() {
+    const listEl = document.getElementById("srv-ops-list");
+    const summaryEl = document.getElementById("srv-ops-summary");
+    if (!listEl) return;
+    try {
+      const data = await apiJson<{ plugins?: CatalogEntry[] }>("/admin/operations");
+      const plugins = data.plugins ?? [];
+      setText(
+        summaryEl,
+        `${plugins.filter((p) => p.enabled).length} of ${plugins.length} operations enabled for HTTP & ContextVM.`,
+      );
+      listEl.replaceChildren();
+      for (const p of plugins) {
+        const row = createEl("label", undefined, "hc-check");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = p.enabled;
+        cb.onchange = async () => {
+          cb.disabled = true;
+          try {
+            await apiPost("/admin/operations", {
+              id: p.id,
+              implementation: p.implementation,
+              enabled: cb.checked,
+            });
+          } catch (err) {
+            cb.checked = !cb.checked;
+            reportHostError(err, "Operations");
+          } finally {
+            cb.disabled = false;
+          }
+        };
+        const textWrap = createEl("span");
+        textWrap.append(
+          createEl("strong", p.title),
+          createEl("small", p.description),
+        );
+        row.append(cb, textWrap);
+        listEl.append(row);
+      }
+    } catch (err) {
+      setText(summaryEl, String(err));
+    }
+  }
+
+  async function refreshAll() {
+    await Promise.allSettled([
+      refreshIdentity(),
+      refreshFips(),
+      refreshHttps(),
+      refreshAnnouncements(),
+      refreshStorage(),
+      refreshWorkStorage(),
+    ]);
+  }
+
+  return {
+    refreshAll,
+    refreshIdentity,
+    refreshFips,
+    refreshHttps,
+    refreshAnnouncements,
+    refreshStorage,
+  };
+}

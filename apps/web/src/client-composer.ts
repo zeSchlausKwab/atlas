@@ -52,6 +52,11 @@ import {
   type MapOffer,
 } from "../../../packages/format/src/catalog";
 import type { ReadEvent } from "../../../packages/format/src/reader";
+import {
+  extractAnnouncementServerProfile,
+  parseServerProfile,
+  type ServerProfile,
+} from "./server-profile";
 const el = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(`composition-${id}`) as T;
 const text = (tag: string, value: string, cls?: string) => {
@@ -211,6 +216,7 @@ export async function createComposer(
     telemetry: (event: ReadEvent) => void;
     offline: () => boolean;
     changed: (sources: CompositionMapSource[], focused?: AtlasReader) => void;
+    onServerProfile?: (profile: ServerProfile) => void;
   },
 ) {
   const entries: Entry[] = [],
@@ -647,7 +653,7 @@ export async function createComposer(
     if (paused) return false;
     if (on && entries.filter((e) => e.enabled).length >= 8 && !entry.enabled) {
       message(
-        "This prototype supports eight active maps. Switch one off before adding another.",
+        "Up to eight maps can be active at once. Switch one off before adding another.",
       );
       return false;
     }
@@ -767,7 +773,7 @@ export async function createComposer(
         "p",
         entry.local
           ? "Local file · self-contained"
-          : `Hashtree · ${entry.offer.hashtree!.root.slice(0, 16)}…`,
+          : `Verified root · ${entry.offer.hashtree!.root.slice(0, 16)}…`,
         "quiet",
       ),
     );
@@ -1184,6 +1190,11 @@ export async function createComposer(
         )
           return;
         announcements.set(identity, { offer, event });
+        const announcedProfile = extractAnnouncementServerProfile(
+          event.content,
+          event.pubkey,
+        );
+        if (announcedProfile) options.onServerProfile?.(announcedProfile);
         addOffer(offer, true);
         const refreshed = entries.find(
           (e) => e.offer.hashtree?.root === offer.hashtree?.root,
@@ -1350,6 +1361,8 @@ export async function createComposer(
     options.signal.throwIfAborted();
     catalogs.add(url);
     knownTrustedAuthors.add(info.pubkey);
+    const discoveryProfile = parseServerProfile(info);
+    if (discoveryProfile) options.onServerProfile?.(discoveryProfile);
     if (typeof info.relay === "string" && info.relay.trim()) {
       try {
         knownRelays.add(relayUrl(info.relay));
@@ -1372,6 +1385,11 @@ export async function createComposer(
       if (parsed.event.pubkey !== info.pubkey)
         throw new Error("Publisher identity mismatch");
       announcements.set(`${parsed.event.pubkey}:${parsed.offer.id}`, parsed);
+      const announcedProfile = extractAnnouncementServerProfile(
+        parsed.event.content,
+        parsed.event.pubkey,
+      );
+      if (announcedProfile) options.onServerProfile?.(announcedProfile);
       addOffer(parsed.offer, initial, "trusted");
     }
     el<HTMLInputElement>("relay").value = info.relay ?? "";

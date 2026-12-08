@@ -1,4 +1,7 @@
 import { FipsHosting, mapRpcHandler } from "./fips-hosting";
+import { NativeFipsManager } from "./native-fips";
+import { ServerIdentity } from "./identity";
+import { HttpsDeliveryManager } from "./https-test";
 import { Federation } from "./federation";
 import { ArchiveUploads } from "./archive-uploads";
 import { IMAGE_MAX_BYTES } from "../../packages/raster/src/image-plan";
@@ -10,6 +13,7 @@ import { verifiedSources } from "./verified-sources";
 import { cachedSourceDate } from "../../packages/provisioning/src/cached-build";
 import {
   MapAccessStore,
+  type MapExposure,
   type SanitizedMapAccessPolicy,
 } from "./map-access";
 import {
@@ -40,6 +44,9 @@ import { corsPolicy, publicCors } from "./cors";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const dataDir = resolve(root, process.env.ATLAS_DATA_DIR ?? "data");
+const bindHost =
+  process.env.ATLAS_BIND?.trim() || process.env.HOST?.trim() || "127.0.0.1";
+const bindPort = Number(process.env.ATLAS_PORT ?? process.env.PORT ?? 3100);
 
 async function resolveInitialMapPath(): Promise<string | undefined> {
   if (process.env.ATLAS_FILE && process.env.ATLAS_FILE.trim()) {
@@ -208,12 +215,15 @@ const allServedMaps = (): Array<{
   })),
 ];
 
+const identity = await ServerIdentity.open(dataDir);
+
 const discovery = await MapDiscovery.open(
   resolve(dataDir, "hashtree"),
   access,
   allServedMaps,
-  { mapAccess },
+  { mapAccess, identity },
 );
+identity.setRelaysProvider(() => discovery.relayUrls);
 discovery.onChange = (reason, immediate) => {
   eventBus.emit("discovery", { reason, immediate });
 };
@@ -235,6 +245,34 @@ const federation = await Federation.open(
       })),
     storageDir: dataDir,
     defaultRelays: () => discovery.relayUrls,
+    localIdentity: () => ({
+      npub: identity.npub,
+      pubkeyHex: identity.pubkeyHex,
+      name: identity.profile.name,
+      ...(identity.profile.image ? { image: identity.profile.image } : {}),
+    }),
+    localV4Publications: () => discovery.v4ShardPublications(),
+    localRootManifests: () => discovery.publishedRootManifests(),
+    queueShardBuilds: async (req) => {
+      const template =
+        req.family === "full-stack"
+          ? "regional-full"
+          : req.family === "routing"
+            ? "regional-nav"
+            : "world-geometry";
+      const batch = await preparations.createBatch({
+        template,
+        shards: req.shards,
+        cachedSourceId: req.cachedSourceId,
+        autoPruneScratch: req.autoPruneScratch,
+        autoUpdateManifest: req.autoUpdateManifest,
+        allowStorageRisk: req.allowStorageRisk,
+      });
+      return {
+        queuedIds: batch.jobs.map((j) => j.id),
+        skipped: batch.skippedShards,
+      };
+    },
   },
 );
 federation.onChange = (reason, immediate) => {
@@ -249,15 +287,28 @@ preparations.beforeDelete = async (id) => {
 };
 
 const publicOrigin =
-  process.env.ATLAS_PUBLIC_URL ??
-  `http://${process.env.HOST === "0.0.0.0" ? "127.0.0.1" : (process.env.HOST ?? "127.0.0.1")}:${process.env.PORT ?? 3100}`;
+  process.env.ATLAS_PUBLIC_URL?.trim() ||
+  `http://${bindHost === "0.0.0.0" ? "127.0.0.1" : bindHost}:${bindPort}`;
+
+const nativeFips = await NativeFipsManager.open({
+  dataDir,
+  identity,
+  rpcUpstream: `http://127.0.0.1:${bindPort}`,
+  maps: allServedMaps,
+  onChange: (reason) => {
+    eventBus.emit("fips", { reason, immediate: true });
+  },
+});
+identity.getFipsNpub = () => nativeFips.observedFipsNpub;
+
 const fips = await FipsHosting.open({
   directory: resolve(dataDir, "fips"),
   origin: publicOrigin,
   discovery,
   access,
   mapAccess,
-  keyPath: process.env.ATLAS_FIPS_KEY_PATH,
+  native: nativeFips,
+  keyPath: process.env.ATLAS_FIPS_KEY_PATH ?? identity.keyPath,
   rpc: mapRpcHandler(
     discovery,
     async (request, remoteAddress) =>
@@ -268,6 +319,60 @@ const fips = await FipsHosting.open({
     mapAccess,
   ),
 });
+
+const httpsDelivery = await HttpsDeliveryManager.open({
+  dataDir,
+  port: bindPort,
+  fallbackOrigin: publicOrigin,
+  mapAccess,
+  maps: allServedMaps,
+  expectedNpub: () => identity.npub,
+  onConfigChange: async (cfg) => {
+    await fips.setHttpDelivery(
+      cfg.enabled,
+      cfg.publicUrl || publicOrigin,
+    );
+    eventBus.emit("https", { reason: "config", immediate: true });
+  },
+});
+if (httpsDelivery.config.enabled !== fips.httpEnabled) {
+  await fips.setHttpDelivery(
+    httpsDelivery.config.enabled,
+    httpsDelivery.effectivePublicUrl,
+  );
+}
+
+identity.onProfileChange = async () => {
+  await discovery.refreshAnnouncements(true);
+  nativeFips.reload();
+  eventBus.emit("identity", { reason: "profile", immediate: true });
+};
+identity.onKeyChange = async (newSecret) => {
+  await discovery.rotateIdentityKey(newSecret);
+  if (nativeFips.mode === "supervised" && nativeFips.isRunning) {
+    await nativeFips.restart().catch(console.error);
+  }
+  eventBus.emit("identity", { reason: "key-rotated", immediate: true });
+};
+
+preparations.onShardReady = async (job) => {
+  if (!job.batchMeta?.autoUpdateManifest) return;
+  try {
+    if (
+      !discovery.jobs.has(job.id) ||
+      discovery.jobs.get(job.id)?.state !== "ready"
+    ) {
+      await discovery.publish(job.id, httpsDelivery.effectivePublicUrl);
+      await discovery.settled();
+    }
+    await discovery.publishRootManifest({
+      collection: job.batchMeta.manifestCollection,
+      revision: job.batchMeta.manifestRevision,
+    });
+  } catch (error) {
+    console.error("Automatic kind:30065 root manifest update failed:", error);
+  }
+};
 
 const hostAssets = staticFiles(resolve(root, "dist/host"));
 if (!(await Bun.file(resolve(root, "dist/host/index.html")).exists()))
@@ -286,10 +391,11 @@ const clientChat = embedClient
     })
   : undefined;
 const clientUrl = serverAddress(
-  process.env.ATLAS_CLIENT_URL ??
+  process.env.ATLAS_CLIENT_URL?.trim() ||
     (embedClient
-      ? (process.env.ATLAS_PUBLIC_URL ??
-        `http://${process.env.HOST === "0.0.0.0" ? "127.0.0.1" : (process.env.HOST ?? "127.0.0.1")}:${process.env.PORT ?? 3100}/`)
+      ? (httpsDelivery.config.publicUrl ||
+        process.env.ATLAS_PUBLIC_URL?.trim() ||
+        `http://${bindHost === "0.0.0.0" ? "127.0.0.1" : bindHost}:${bindPort}/`)
       : "http://127.0.0.1:5173/"),
 );
 const origins = corsPolicy(process.env.ATLAS_CORS_ORIGINS ?? "*");
@@ -298,8 +404,8 @@ const nostrOrigins = corsPolicy(
 );
 
 const server = Bun.serve<DiscoveryPeerData>({
-  hostname: process.env.HOST ?? "127.0.0.1",
-  port: Number(process.env.PORT ?? 3100),
+  hostname: bindHost,
+  port: bindPort,
   maxRequestBodySize: IMAGE_MAX_BYTES + 16384,
   idleTimeout: 120,
   websocket: discovery.websocket,
@@ -318,15 +424,24 @@ const server = Bun.serve<DiscoveryPeerData>({
         pathname === "/admin/root-manifests" ||
         pathname === "/admin/fips/merkle-sync-plan"
           ? 512 * 1024
-          : pathname === "/admin/views"
-            ? 160 * 1024
-            : /^\/admin\/maps\/[^/]+\/access(?:\/|$)/.test(pathname)
-              ? 64 * 1024
-              : /(?:^|\/)api\/(?:members\/m[0-9]{1,3}\/)?chat_tools$/.test(
+          : pathname === "/admin/preparations/batch"
+            ? 256 * 1024
+            : pathname === "/admin/views" ||
+                pathname === "/admin/network/contribute"
+              ? 160 * 1024
+              : /^\/admin\/maps\/[^/]+\/(?:access|exposure)(?:\/|$)/.test(
                     pathname,
-                  )
-                ? 2 * 1024 * 1024
-                : 16384;
+                  ) ||
+                  pathname.startsWith("/admin/fips/") ||
+                  pathname.startsWith("/admin/network/") ||
+                  pathname.startsWith("/admin/identity/") ||
+                  pathname.startsWith("/admin/https/")
+                ? 64 * 1024
+                : /(?:^|\/)api\/(?:members\/m[0-9]{1,3}\/)?chat_tools$/.test(
+                      pathname,
+                    )
+                  ? 2 * 1024 * 1024
+                  : 16384;
       try {
         request = new Request(request, {
           body: await limitedBody(request, limit),
@@ -368,17 +483,35 @@ const server = Bun.serve<DiscoveryPeerData>({
             headers: { "Retry-After": "5", "Cache-Control": "no-store" },
           },
         );
+      const identityResponse = await identity.handle(
+        request,
+        remoteAddress,
+        access,
+      );
+      if (identityResponse) return identityResponse;
+      const httpsResponse = await httpsDelivery.handle(
+        request,
+        remoteAddress,
+        access,
+      );
+      if (httpsResponse) return httpsResponse;
       const fipsResponse = await fips.handle(request, remoteAddress);
       if (fipsResponse) return fipsResponse;
       const discovered = await discovery.handle(request, remoteAddress);
       if (discovered) return discovered;
-      if (path.startsWith("/admin/federation"))
+      if (
+        path.startsWith("/admin/federation") ||
+        path.startsWith("/admin/network")
+      )
         return federation.handle(request, remoteAddress);
       if (path.startsWith("/admin/imports"))
         return archiveUploads.handle(request, remoteAddress);
       if (path.startsWith("/admin/sources"))
         return sourceCache.handle(request, remoteAddress);
-      if (path.startsWith("/admin/preparations"))
+      if (
+        path.startsWith("/admin/preparations") ||
+        path.startsWith("/admin/storage/")
+      )
         return preparations.handle(request, remoteAddress);
       if (path === "/admin/maps/access" && request.method === "GET") {
         if (!access(request, remoteAddress))
@@ -390,11 +523,13 @@ const server = Bun.serve<DiscoveryPeerData>({
             true,
           );
         const policies: Record<string, SanitizedMapAccessPolicy> = {};
+        const exposures: Record<string, MapExposure> = {};
         for (const m of allServedMaps()) {
+          exposures[m.id] = mapAccess.getExposure(m.id);
           policies[m.id] = mapAccess.getSanitizedPolicy(m.id);
         }
         return Response.json(
-          { policies },
+          { policies, exposures },
           { headers: { "Cache-Control": "no-store" } },
         );
       }
@@ -418,7 +553,9 @@ const server = Bun.serve<DiscoveryPeerData>({
       ) {
         const cfg = {
           serverUrl: serverAddress(
-            process.env.ATLAS_PUBLIC_URL ?? new URL(request.url).origin,
+            httpsDelivery.config.publicUrl ||
+              process.env.ATLAS_PUBLIC_URL?.trim() ||
+              new URL(request.url).origin,
           ),
           transport:
             process.env.ATLAS_CLIENT_TRANSPORT === "fips" ||
@@ -441,7 +578,11 @@ const server = Bun.serve<DiscoveryPeerData>({
       if (path === "/catalog" && request.method === "GET") {
         const catalog = discovery.authorizedOffers(request, remoteAddress);
         return Response.json(
-          { maps: catalog.maps },
+          {
+            maps: catalog.maps,
+            serverProfile: identity.publicProfile(),
+            publicBaseUrl: httpsDelivery.effectivePublicUrl,
+          },
           { headers: catalog.headers },
         );
       }
@@ -516,6 +657,15 @@ const server = Bun.serve<DiscoveryPeerData>({
       const gateDemoPrivate = async (
         serve: () => Promise<Response> | Response,
       ): Promise<Response> => {
+        if (!mapAccess.isPrivate("demo") && mapAccess.isFipsOnly("demo")) {
+          return Response.json(
+            {
+              error:
+                "This map is configured for FIPS-only delivery. Use FIPS or change map exposure to FIPS + HTTPS.",
+            },
+            { status: 403, headers: { "Cache-Control": "no-store" } },
+          );
+        }
         if (!mapAccess.isPrivate("demo")) return serve();
         const explicitAdmin = access.authRequired ? access : undefined;
         const check = mapAccess.canAccessRequest(
@@ -572,12 +722,16 @@ const server = Bun.serve<DiscoveryPeerData>({
           ok: true,
           service: "atlas-server",
           release: process.env.ATLAS_RELEASE ?? null,
+          npub: identity.npub,
+          serverName: identity.profile.name,
           baseMap: !!snapshot,
           bytes: snapshot?.size ?? 0,
           etag,
           name: engine?.reader.index.manifest.name ?? null,
           contextvm: !!cvm,
           fips: fips.status().state,
+          fipsEngine: "native",
+          fipsMode: nativeFips.mode,
           httpDelivery: fips.httpEnabled,
           embeddedClient: embedClient,
         });
@@ -610,8 +764,13 @@ const server = Bun.serve<DiscoveryPeerData>({
         return Response.json(
           {
             clientUrl,
+            publicBaseUrl: httpsDelivery.effectivePublicUrl,
+            serverProfile: identity.publicProfile(),
+            fipsEngine: "native",
+            fipsMode: nativeFips.mode,
             discovery: {
               pubkey: discovery.pubkey,
+              npub: identity.npub,
               relays: discovery.relayUrls,
             },
             delivery: {
@@ -655,8 +814,11 @@ const server = Bun.serve<DiscoveryPeerData>({
 
 // Resolve ephemeral ports before publishing optional HTTP providers.
 const advertisedOrigin =
-  process.env.ATLAS_PUBLIC_URL ??
-  `http://${process.env.HOST === "0.0.0.0" ? "127.0.0.1" : (process.env.HOST ?? "127.0.0.1")}:${server.port}`;
+  httpsDelivery.config.publicUrl ||
+  process.env.ATLAS_PUBLIC_URL?.trim() ||
+  `http://${bindHost === "0.0.0.0" ? "127.0.0.1" : bindHost}:${server.port}`;
+httpsDelivery.updateFallbackOrigin(advertisedOrigin);
+nativeFips.updateRpcUpstream(`http://127.0.0.1:${server.port}`);
 await fips.updateOrigin(advertisedOrigin);
 if (process.env.ATLAS_DISCOVERY_AUTO !== "0")
   discovery.startAutomatic(advertisedOrigin);
@@ -673,6 +835,8 @@ function gracefulShutdown(signal: "SIGINT" | "SIGTERM") {
     console.log(`Received ${signal}; shutting down cleanly…`);
     eventBus.close();
     await fips.close();
+    await httpsDelivery.close();
+    await identity.close();
     await federation.close();
     await discovery.close();
     await mapAccess.close();

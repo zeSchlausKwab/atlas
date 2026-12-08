@@ -33,8 +33,25 @@ import {
 import { inspectRouting } from "../../packages/coverage/src/routing-inspection";
 import {
   TRANSPORT_MODES,
+  type Manifest,
   type TransportMode,
 } from "../../packages/format/src/index";
+import type { Event } from "nostr-tools/pure";
+import { verifyRootManifestEvent } from "../../packages/format/src/root-manifest";
+import {
+  isCanonicalZ5ShardId,
+  nostrTagToShardId,
+} from "../../packages/provisioning/src/shards";
+import {
+  CONTINENTS,
+  Z5_INHABITED_CELLS,
+  Z5_LAND_CELL_MAP,
+  estimateZ5ShardBytes,
+  isValidContinentId,
+  type ContinentId,
+  type CoverageFamilyFilter,
+} from "../../packages/provisioning/src/z5-land-mask";
+import { encodeNpub } from "./identity";
 import { limitedBody } from "./request-body";
 import {
   ADMIN_DENIED,
@@ -70,7 +87,124 @@ type CommunityEntry = Entry & {
   sourceSha256?: string;
   sourceDate?: string;
   canMirror: boolean;
+  serverName?: string;
+  serverImage?: string;
+  families?: string[];
+  shard?: string;
 };
+
+export interface ObservedRemoteShard {
+  shard: string;
+  pubkeyHex: string;
+  name?: string;
+  image?: string;
+  families: string[];
+  bytes?: number;
+  sourceId?: string;
+  canMirror: boolean;
+}
+
+export type NetworkContributeStrategy =
+  | "strengthen-fragile"
+  | "fill-gaps"
+  | "complete-continent"
+  | "complete-world"
+  | "balanced";
+
+export interface NetworkCoverageHoster {
+  pubkeyHex: string;
+  npub: string;
+  name: string;
+  image?: string;
+  local: boolean;
+  mapId?: string;
+  sourceId?: string;
+  families: string[];
+  bytes?: number;
+  canMirror: boolean;
+}
+
+export interface NetworkCoverageCell {
+  shard: string;
+  x: number;
+  y: number;
+  continent: ContinentId;
+  label: string;
+  bounds: [number, number, number, number];
+  hosterCount: number;
+  tier: "gap" | "fragile" | "growing" | "healthy";
+  localHosted: boolean;
+  localMapId?: string;
+  estimatedBytes: number;
+  estimatedGeometryBytes: number;
+  estimatedFullStackBytes: number;
+  canMirror: boolean;
+  canCompile: boolean;
+  mirrorSourceId?: string;
+  hosters: NetworkCoverageHoster[];
+}
+
+export interface NetworkCoverageView {
+  family: CoverageFamilyFilter;
+  updatedAt: string;
+  localNpub: string;
+  summary: {
+    totalInhabitedCells: number;
+    coveredCells: number;
+    uncoveredCells: number;
+    fragileCells: number;
+    growingCells: number;
+    healthyCells: number;
+    localHostedShards: number;
+    localHostedBytes: number;
+    singleHosterReliantCells: number;
+  };
+  continents: Array<{
+    id: ContinentId;
+    label: string;
+    totalCells: number;
+    coveredCells: number;
+    localHostedCells: number;
+    fragileCells: number;
+    estimatedGeometryBytes: number;
+  }>;
+  cells: NetworkCoverageCell[];
+  localPlanetPbfAvailable: boolean;
+  localPbfSources: Array<{
+    id: string;
+    name: string;
+    kind: string;
+    bytes: number;
+  }>;
+}
+
+export interface NetworkContributePlanItem {
+  shard: string;
+  continent: ContinentId;
+  label: string;
+  action: "mirror" | "compile";
+  reason: string;
+  hosterCount: number;
+  estimatedBytes: number;
+  family: CoverageFamilyFilter;
+  sourceId?: string;
+  peerNpub?: string;
+}
+
+export interface NetworkContributePlanResult {
+  budgetGb: number;
+  budgetBytes: number;
+  strategy: NetworkContributeStrategy;
+  family: CoverageFamilyFilter;
+  continent: ContinentId | null;
+  totalEstimatedBytes: number;
+  totalEstimatedGb: number;
+  mirrorCount: number;
+  compileCount: number;
+  freeDiskBytes: number | null;
+  items: NetworkContributePlanItem[];
+  impactSummary: string;
+}
 
 const CONTRIBUTION_STRATEGIES: readonly ContributionStrategy[] = [
   "balanced",
@@ -99,6 +233,183 @@ export interface FederationOptions {
   storageDir?: string;
   /** Default Nostr discovery relays used when community relays are enabled without custom URLs. */
   defaultRelays?: () => string[];
+  /** Local server identity & profile metadata for coverage attribution. */
+  localIdentity?: () => {
+    npub: string;
+    pubkeyHex: string;
+    name: string;
+    image?: string;
+  };
+  /** Local v4 shard publications (from MapDiscovery) for accurate family-level coverage. */
+  localV4Publications?: () => Array<{
+    id: string;
+    name: string;
+    shard?: string;
+    bytes: number;
+    families: Array<{ id: string }>;
+  }>;
+  /** Local signed `kind:30065` root manifests (from MapDiscovery). */
+  localRootManifests?: () => Event[];
+  /** Callback wired to Preparations batch queue when `/admin/network/contribute` queues compile shards. */
+  queueShardBuilds?: (request: {
+    shards: string[];
+    family: CoverageFamilyFilter;
+    cachedSourceId?: string;
+    autoPruneScratch?: boolean;
+    autoUpdateManifest?: boolean;
+    allowStorageRisk?: boolean;
+  }) => Promise<{ queuedIds: string[]; skipped: string[] }>;
+}
+
+const VALID_COVERAGE_FAMILIES: readonly CoverageFamilyFilter[] = [
+  "all",
+  "geometry",
+  "routing",
+  "full-stack",
+  "terrain",
+];
+
+function extractServerMetaFromEvent(event: Event): {
+  name?: string;
+  image?: string;
+} {
+  try {
+    const content = JSON.parse(event.content) as {
+      server?: { name?: unknown; image?: unknown };
+    };
+    const srv = content?.server;
+    if (!srv || typeof srv !== "object") return {};
+    return {
+      ...(typeof srv.name === "string" && srv.name.trim()
+        ? { name: srv.name.trim().slice(0, 80) }
+        : {}),
+      ...(typeof srv.image === "string" && srv.image.trim()
+        ? { image: srv.image.trim() }
+        : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function extractFamilyIdsFromEventAndManifest(
+  event?: Event,
+  manifest?: Manifest,
+): string[] {
+  const fams = new Set<string>();
+  if (event) {
+    for (const tag of event.tags) {
+      if (tag[0] === "family-root" && typeof tag[1] === "string" && tag[1]) {
+        fams.add(tag[1]);
+      }
+    }
+  }
+  if (manifest?.families?.length) {
+    for (const f of manifest.families) {
+      if (typeof f?.id === "string" && f.id) fams.add(f.id);
+    }
+  }
+  if (fams.size === 0 && manifest) {
+    for (const layer of manifest.tileLayers ?? []) fams.add(`tile:${layer}`);
+    if (manifest.transport?.profiles) {
+      for (const mode of Object.keys(manifest.transport.profiles)) {
+        fams.add(`routing:${mode}`);
+      }
+    }
+    for (const cap of manifest.capabilities ?? []) {
+      if (cap === "vector-rendering" && !manifest.tileLayers?.length) {
+        fams.add("tile:land");
+      } else if (cap.startsWith("routing:")) {
+        fams.add(cap);
+      } else if (cap.startsWith("routing-")) {
+        fams.add(`routing:${cap.slice("routing-".length)}`);
+      } else if (cap === "search" || cap === "address-search") {
+        fams.add("search:places");
+      } else if (cap === "ai-scene") {
+        fams.add("ai:scene");
+      } else if (cap === "feature-extraction") {
+        fams.add("features:objects");
+      } else if (cap === "terrain" || cap === "elevation") {
+        fams.add("dem:terrain");
+      }
+    }
+  }
+  return [...fams].sort();
+}
+
+function matchesCoverageFamily(
+  families: readonly string[],
+  filter: CoverageFamilyFilter,
+): boolean {
+  if (filter === "all") return true;
+  const hasGeometry = families.some(
+    (f) => f.startsWith("tile:") || f === "vector-rendering" || f === "geometry",
+  );
+  const hasRouting = families.some(
+    (f) => f.startsWith("routing:") || f.startsWith("routing-"),
+  );
+  const hasSearchOrObjects = families.some(
+    (f) =>
+      f.startsWith("search") ||
+      f.startsWith("features:") ||
+      f.startsWith("ai:") ||
+      f === "objects" ||
+      f.startsWith("poi:"),
+  );
+  const hasTerrain = families.some(
+    (f) => f.startsWith("dem:") || f === "terrain" || f === "elevation",
+  );
+  switch (filter) {
+    case "geometry":
+      return hasGeometry;
+    case "routing":
+      return hasRouting;
+    case "full-stack":
+      return hasGeometry && hasRouting && hasSearchOrObjects;
+    case "terrain":
+      return hasTerrain;
+    default:
+      return true;
+  }
+}
+
+function extractShardsFromOffer(
+  offer: MapOffer,
+  event?: Event,
+): string[] {
+  if (offer.manifest.shard && isCanonicalZ5ShardId(offer.manifest.shard)) {
+    return [offer.manifest.shard];
+  }
+  if (event) {
+    const tagged = event.tags
+      .filter((t) => t[0] === "t" && typeof t[1] === "string")
+      .map((t) => nostrTagToShardId(t[1]!))
+      .filter((s): s is string => Boolean(s));
+    if (tagged.length > 0 && tagged.length <= 4) {
+      return [...new Set(tagged)];
+    }
+  }
+  return [];
+}
+
+function normalizeContributeStrategy(raw: unknown): NetworkContributeStrategy {
+  if (raw === undefined || raw === null || raw === "") {
+    return "strengthen-fragile";
+  }
+  if (raw === "mirror-fragile") return "strengthen-fragile";
+  if (raw === "fill-gaps-near-region") return "fill-gaps";
+  if (
+    raw === "strengthen-fragile" ||
+    raw === "fill-gaps" ||
+    raw === "complete-continent" ||
+    raw === "complete-world" ||
+    raw === "balanced"
+  ) {
+    return raw;
+  }
+  throw new Error(
+    'Invalid strategy. Choose "strengthen-fragile", "fill-gaps", "complete-continent", "complete-world", or "balanced".',
+  );
 }
 
 const json = (data: unknown, status = 200) =>
@@ -114,6 +425,18 @@ export class Federation {
   private freeDiskBytes?: number;
   private acquisitions!: Acquisitions;
   private entries = new Map<string, Entry>();
+  private entryMeta = new Map<
+    string,
+    {
+      serverName?: string;
+      serverImage?: string;
+      families: string[];
+      shards: string[];
+    }
+  >();
+  private discoveredRootManifests = new Map<string, Event>();
+  private injectedObservations: ObservedRemoteShard[] = [];
+  private mirrorQueue: Array<{ sourceId: string; allowStorageRisk: boolean }> = [];
   private readers = new Map<string, AtlasReader>();
   private mirrors = new Map<string, Mirror>();
   private work?: Promise<void>;
@@ -308,7 +631,11 @@ export class Federation {
       throw Error(
         "Invalid discovery response (up to 100 publications per host)",
       );
-    return data as { pubkey: string; publications: unknown[] };
+    return data as {
+      pubkey: string;
+      publications: unknown[];
+      rootManifests?: unknown[];
+    };
   }
   async addPeer(value: string, publisher?: string) {
     if (this.work || this.inspecting)
@@ -433,6 +760,20 @@ export class Federation {
           const data = await this.announcements(peer.url, peer.pubkey);
           if (data.pubkey !== peer.pubkey)
             throw Error("Pinned publisher key changed");
+          if ("rootManifests" in data && Array.isArray(data.rootManifests)) {
+            for (const rawManifest of data.rootManifests) {
+              try {
+                const verified = verifyRootManifestEvent(rawManifest, {
+                  trustedPubkeys: [peer.pubkey],
+                  ignoreExpiration: true,
+                });
+                const key = `${verified.pubkey}:${verified.manifest.collection}/${verified.manifest.revision}`;
+                this.discoveredRootManifests.set(key, verified.event);
+              } catch {
+                /* Ignore invalid manifests. */
+              }
+            }
+          }
           const offers = new Map<string, ReturnType<typeof parseAnnouncement>>();
           for (const raw of data.publications) {
             const parsed = parseAnnouncement(raw);
@@ -447,13 +788,19 @@ export class Federation {
             )
               offers.set(parsed.offer.id, parsed);
           }
-          for (const { offer } of offers.values()) {
+          for (const { offer, event } of offers.values()) {
             if (this.closing) {
               disposeStaged();
               return;
             }
             const id = `${peer.pubkey}:${offer.id}`;
             if (nextEntries.has(id)) continue;
+            const srvMeta = extractServerMetaFromEvent(event);
+            this.entryMeta.set(id, {
+              ...srvMeta,
+              families: extractFamilyIdsFromEventAndManifest(event, offer.manifest),
+              shards: extractShardsFromOffer(offer, event),
+            });
             this.status = `Verifying ${offer.manifest.name} through Hashtree…`;
             const entry: Entry = {
               id,
@@ -554,6 +901,8 @@ export class Federation {
                     const id = `community:${event.pubkey}:${offer.id}`;
                     if (nextCommunity.size >= 100 && !nextCommunity.has(id))
                       return;
+                    const srvMeta = extractServerMetaFromEvent(event);
+                    const shards = extractShardsFromOffer(offer, event);
                     nextCommunity.set(id, {
                       id,
                       offer,
@@ -569,6 +918,12 @@ export class Federation {
                         meta.sourceDate ??
                         offer.manifest.source?.extraction?.sourceDate,
                       canMirror: Boolean(offer.hashtree),
+                      ...srvMeta,
+                      families: extractFamilyIdsFromEventAndManifest(
+                        event,
+                        offer.manifest,
+                      ),
+                      ...(shards.length === 1 ? { shard: shards[0] } : {}),
                     });
                   },
                   scanSignal,
@@ -871,8 +1226,631 @@ export class Federation {
       })
       .finally(() => {
         this.download = undefined;
+        if (!this.closing && this.mirrorQueue.length > 0) {
+          const next = this.mirrorQueue.shift()!;
+          void this.startMirror(next.sourceId, next.allowStorageRisk).catch(
+            (err) => console.error("Queued mirror failed:", err),
+          );
+        }
       });
     this.download = { id: m.id, abort, done };
+  }
+  /** Record signed `kind:30064` or `kind:30065` events (or synthetic observations) into global z5 coverage. */
+  ingestSignedAnnouncements(events: readonly Event[]) {
+    for (const ev of events) {
+      if (!ev || typeof ev !== "object") continue;
+      if (ev.kind === 30065) {
+        try {
+          const verified = verifyRootManifestEvent(ev, { ignoreExpiration: true });
+          const key = `${verified.pubkey}:${verified.manifest.collection}/${verified.manifest.revision}`;
+          this.discoveredRootManifests.set(key, verified.event);
+        } catch {
+          /* Ignore invalid root manifest. */
+        }
+      } else if (ev.kind === 30064) {
+        try {
+          const parsed = parseAnnouncement(ev);
+          const id = `community:${parsed.event.pubkey}:${parsed.offer.id}`;
+          const srvMeta = extractServerMetaFromEvent(parsed.event);
+          const shards = extractShardsFromOffer(parsed.offer, parsed.event);
+          this.communityEntries.set(id, {
+            id,
+            offer: parsed.offer,
+            manifest: parsed.offer.manifest,
+            location: "remote",
+            verified: true,
+            bytes: parsed.offer.bytes,
+            root: parsed.offer.hashtree?.root,
+            publisher: parsed.event.pubkey,
+            trust: "community",
+            sourceSha256:
+              parsed.meta.epoch ?? parsed.offer.manifest.source?.sha256,
+            sourceDate:
+              parsed.meta.sourceDate ??
+              parsed.offer.manifest.source?.extraction?.sourceDate,
+            canMirror: Boolean(parsed.offer.hashtree),
+            ...srvMeta,
+            families: extractFamilyIdsFromEventAndManifest(
+              parsed.event,
+              parsed.offer.manifest,
+            ),
+            ...(shards.length === 1 ? { shard: shards[0] } : {}),
+          });
+        } catch {
+          /* Ignore invalid map offer. */
+        }
+      }
+    }
+  }
+  /** Inject observed remote shard hosters directly (useful for testing or external relay sync). */
+  setObservedRemoteShards(observations: ObservedRemoteShard[]) {
+    this.injectedObservations = observations.map((o) => ({
+      ...o,
+      families: [...o.families],
+    }));
+  }
+  /** Compute global inhabited z5 coverage merging local v4 library + trusted peers + community relays + root manifests. */
+  async networkCoverage(
+    rawFamily: string = "all",
+  ): Promise<NetworkCoverageView> {
+    const family: CoverageFamilyFilter = VALID_COVERAGE_FAMILIES.includes(
+      rawFamily as CoverageFamilyFilter,
+    )
+      ? (rawFamily as CoverageFamilyFilter)
+      : "all";
+    const localId = this.options.localIdentity?.() ?? {
+      npub: "",
+      pubkeyHex: "0".repeat(64),
+      name: "This Server",
+    };
+    const hostersByShard = new Map<string, Map<string, NetworkCoverageHoster>>();
+    const addHoster = (shard: string, hoster: NetworkCoverageHoster) => {
+      if (!Z5_LAND_CELL_MAP.has(shard)) return;
+      if (!matchesCoverageFamily(hoster.families, family)) return;
+      let bucket = hostersByShard.get(shard);
+      if (!bucket) {
+        bucket = new Map();
+        hostersByShard.set(shard, bucket);
+      }
+      const existing = bucket.get(hoster.pubkeyHex);
+      if (!existing) {
+        bucket.set(hoster.pubkeyHex, hoster);
+      } else {
+        existing.families = [
+          ...new Set([...existing.families, ...hoster.families]),
+        ].sort();
+        existing.local = existing.local || hoster.local;
+        existing.canMirror = existing.canMirror || hoster.canMirror;
+        if (!existing.mapId && hoster.mapId) existing.mapId = hoster.mapId;
+        if (!existing.sourceId && hoster.sourceId) {
+          existing.sourceId = hoster.sourceId;
+        }
+        if (hoster.bytes && (!existing.bytes || hoster.bytes > existing.bytes)) {
+          existing.bytes = hoster.bytes;
+        }
+      }
+    };
+
+    // 1. Local served maps & v4 publications
+    const v4PubsById = new Map(
+      (this.options.localV4Publications?.() ?? []).map((p) => [p.id, p]),
+    );
+    let localHostedBytes = 0;
+    const localShardIds = new Set<string>();
+    for (const m of this.local()) {
+      const pub = v4PubsById.get(m.id);
+      const shard = pub?.shard ?? m.offer.manifest.shard;
+      if (!shard || !isCanonicalZ5ShardId(shard) || !Z5_LAND_CELL_MAP.has(shard)) {
+        continue;
+      }
+      const families = pub?.families?.length
+        ? pub.families.map((f) => f.id)
+        : extractFamilyIdsFromEventAndManifest(undefined, m.offer.manifest);
+      if (matchesCoverageFamily(families, family)) {
+        if (!localShardIds.has(shard)) {
+          localShardIds.add(shard);
+          localHostedBytes += m.offer.bytes;
+        }
+      }
+      addHoster(shard, {
+        pubkeyHex: localId.pubkeyHex,
+        npub: localId.npub || encodeNpub(localId.pubkeyHex),
+        name: localId.name,
+        ...(localId.image ? { image: localId.image } : {}),
+        local: true,
+        mapId: m.id,
+        families,
+        bytes: m.offer.bytes,
+        canMirror: false,
+      });
+    }
+
+    // 2. Local & remote signed kind:30065 root manifests
+    const allManifestEvents: Event[] = [
+      ...(this.options.localRootManifests?.() ?? []),
+      ...this.discoveredRootManifests.values(),
+    ];
+    for (const ev of allManifestEvents) {
+      try {
+        const verified = verifyRootManifestEvent(ev, { ignoreExpiration: true });
+        const srvMeta = extractServerMetaFromEvent(verified.event);
+        const isLocalPub = verified.pubkey === localId.pubkeyHex;
+        for (const [shard, famMap] of Object.entries(verified.manifest.shards)) {
+          const families = Object.keys(famMap);
+          const bytes = Object.values(famMap).reduce((s, f) => s + f.bytes, 0);
+          addHoster(shard, {
+            pubkeyHex: verified.pubkey,
+            npub: encodeNpub(verified.pubkey),
+            name: isLocalPub
+              ? localId.name
+              : (srvMeta.name ?? `Peer ${encodeNpub(verified.pubkey).slice(0, 14)}…`),
+            ...(srvMeta.image ? { image: srvMeta.image } : {}),
+            local: isLocalPub,
+            families,
+            bytes,
+            canMirror: false,
+          });
+        }
+      } catch {
+        /* Skip invalid manifest. */
+      }
+    }
+
+    // 3. Trusted peer entries
+    for (const entry of this.entries.values()) {
+      if (entry.location !== "remote" || !entry.publisher) continue;
+      const meta = this.entryMeta.get(entry.id);
+      const shards =
+        meta?.shards?.length
+          ? meta.shards
+          : entry.manifest.shard && isCanonicalZ5ShardId(entry.manifest.shard)
+            ? [entry.manifest.shard]
+            : [];
+      const families =
+        meta?.families?.length
+          ? meta.families
+          : extractFamilyIdsFromEventAndManifest(undefined, entry.manifest);
+      const isLocalPub = entry.publisher === localId.pubkeyHex;
+      for (const shard of shards) {
+        addHoster(shard, {
+          pubkeyHex: entry.publisher,
+          npub: encodeNpub(entry.publisher),
+          name:
+            meta?.serverName ??
+            `Peer ${encodeNpub(entry.publisher).slice(0, 14)}…`,
+          ...(meta?.serverImage ? { image: meta.serverImage } : {}),
+          local: isLocalPub,
+          sourceId: entry.id,
+          families,
+          bytes: entry.bytes,
+          canMirror: !isLocalPub && Boolean(entry.offer && entry.verified),
+        });
+      }
+    }
+
+    // 4. Community relay entries
+    for (const c of this.communityEntries.values()) {
+      if (!c.publisher) continue;
+      const shard =
+        c.shard ??
+        (c.manifest.shard && isCanonicalZ5ShardId(c.manifest.shard)
+          ? c.manifest.shard
+          : undefined);
+      if (!shard) continue;
+      const families =
+        c.families?.length
+          ? c.families
+          : extractFamilyIdsFromEventAndManifest(undefined, c.manifest);
+      const isLocalPub = c.publisher === localId.pubkeyHex;
+      addHoster(shard, {
+        pubkeyHex: c.publisher,
+        npub: encodeNpub(c.publisher),
+        name:
+          c.serverName ?? `Peer ${encodeNpub(c.publisher).slice(0, 14)}…`,
+        ...(c.serverImage ? { image: c.serverImage } : {}),
+        local: isLocalPub,
+        sourceId: c.id,
+        families,
+        bytes: c.bytes,
+        canMirror: !isLocalPub && c.canMirror,
+      });
+    }
+
+    // 5. Injected observations (e.g. external sync or tests)
+    for (const obs of this.injectedObservations) {
+      const isLocalPub = obs.pubkeyHex === localId.pubkeyHex;
+      addHoster(obs.shard, {
+        pubkeyHex: obs.pubkeyHex,
+        npub: encodeNpub(obs.pubkeyHex),
+        name:
+          obs.name ?? `Peer ${encodeNpub(obs.pubkeyHex).slice(0, 14)}…`,
+        ...(obs.image ? { image: obs.image } : {}),
+        local: isLocalPub,
+        ...(obs.sourceId ? { sourceId: obs.sourceId } : {}),
+        families: obs.families,
+        bytes: obs.bytes,
+        canMirror: !isLocalPub && obs.canMirror,
+      });
+    }
+
+    const localPbfs = (await this.options.localPbfs?.()) ?? [];
+    const localPlanetPbfAvailable = localPbfs.some((p) => p.kind === "planet");
+    const hasAnyPbf = localPbfs.length > 0;
+
+    let coveredCells = 0;
+    let fragileCells = 0;
+    let growingCells = 0;
+    let healthyCells = 0;
+    let singleHosterReliantCells = 0;
+    const continentStats = new Map<
+      ContinentId,
+      {
+        id: ContinentId;
+        label: string;
+        totalCells: number;
+        coveredCells: number;
+        localHostedCells: number;
+        fragileCells: number;
+        estimatedGeometryBytes: number;
+      }
+    >();
+    for (const c of CONTINENTS) {
+      continentStats.set(c.id, {
+        id: c.id,
+        label: c.label,
+        totalCells: 0,
+        coveredCells: 0,
+        localHostedCells: 0,
+        fragileCells: 0,
+        estimatedGeometryBytes: 0,
+      });
+    }
+
+    const cells: NetworkCoverageCell[] = Z5_INHABITED_CELLS.map((land) => {
+      const hosters = [...(hostersByShard.get(land.shard)?.values() ?? [])].sort(
+        (a, b) => Number(b.local) - Number(a.local) || a.name.localeCompare(b.name),
+      );
+      const hosterCount = hosters.length;
+      const tier: NetworkCoverageCell["tier"] =
+        hosterCount === 0
+          ? "gap"
+          : hosterCount === 1
+            ? "fragile"
+            : hosterCount === 2
+              ? "growing"
+              : "healthy";
+      const localHoster = hosters.find((h) => h.local);
+      const localHosted = Boolean(localHoster);
+      const mirrorCandidate = !localHosted
+        ? hosters.find((h) => !h.local && h.canMirror && h.sourceId)
+        : undefined;
+
+      const cStat = continentStats.get(land.continent)!;
+      cStat.totalCells++;
+      cStat.estimatedGeometryBytes += land.estimatedGeometryBytes;
+      if (hosterCount > 0) {
+        coveredCells++;
+        cStat.coveredCells++;
+      }
+      if (hosterCount === 1) {
+        fragileCells++;
+        cStat.fragileCells++;
+      } else if (hosterCount === 2) {
+        growingCells++;
+      } else if (hosterCount >= 3) {
+        healthyCells++;
+      }
+      if (localHosted) {
+        cStat.localHostedCells++;
+        if (hosterCount === 1) singleHosterReliantCells++;
+      }
+
+      return {
+        shard: land.shard,
+        x: land.x,
+        y: land.y,
+        continent: land.continent,
+        label: land.label,
+        bounds: land.bounds,
+        hosterCount,
+        tier,
+        localHosted,
+        ...(localHoster?.mapId ? { localMapId: localHoster.mapId } : {}),
+        estimatedBytes: estimateZ5ShardBytes(land, family),
+        estimatedGeometryBytes: land.estimatedGeometryBytes,
+        estimatedFullStackBytes: land.estimatedFullStackBytes,
+        canMirror: Boolean(mirrorCandidate),
+        canCompile: !localHosted && hasAnyPbf,
+        ...(mirrorCandidate?.sourceId
+          ? { mirrorSourceId: mirrorCandidate.sourceId }
+          : {}),
+        hosters,
+      };
+    });
+
+    return {
+      family,
+      updatedAt: new Date().toISOString(),
+      localNpub: localId.npub || encodeNpub(localId.pubkeyHex),
+      summary: {
+        totalInhabitedCells: cells.length,
+        coveredCells,
+        uncoveredCells: cells.length - coveredCells,
+        fragileCells,
+        growingCells,
+        healthyCells,
+        localHostedShards: localShardIds.size,
+        localHostedBytes,
+        singleHosterReliantCells,
+      },
+      continents: CONTINENTS.map((c) => continentStats.get(c.id)!),
+      cells,
+      localPlanetPbfAvailable,
+      localPbfSources: localPbfs.map((p) => ({
+        id: p.id,
+        name: p.name,
+        kind: p.kind,
+        bytes: p.bytes,
+      })),
+    };
+  }
+  /** Plan a "Donate X GB" contribution bundle across canonical inhabited `z5` cells. */
+  async planNetworkContribution(body: {
+    budgetGb?: unknown;
+    strategy?: unknown;
+    continent?: unknown;
+    family?: unknown;
+    preferMirror?: unknown;
+  }): Promise<NetworkContributePlanResult> {
+    const budgetGb = Number(body?.budgetGb);
+    if (!Number.isFinite(budgetGb) || budgetGb <= 0 || budgetGb > 100_000) {
+      throw new Error("budgetGb must be a positive number up to 100,000 GB");
+    }
+    const strategy = normalizeContributeStrategy(body?.strategy);
+    const family: CoverageFamilyFilter =
+      body?.family === undefined || body?.family === ""
+        ? "geometry"
+        : VALID_COVERAGE_FAMILIES.includes(body.family as CoverageFamilyFilter)
+          ? (body.family as CoverageFamilyFilter)
+          : (() => {
+              throw new Error("Invalid family filter");
+            })();
+    let continent: ContinentId | null = null;
+    if (
+      body?.continent !== undefined &&
+      body?.continent !== null &&
+      body?.continent !== "" &&
+      body?.continent !== "all" &&
+      body?.continent !== "world"
+    ) {
+      if (!isValidContinentId(body.continent)) {
+        throw new Error(`Invalid continent: ${String(body.continent)}`);
+      }
+      continent = body.continent;
+    }
+    const preferMirror = body?.preferMirror !== false;
+
+    const coverage = await this.networkCoverage(family);
+    const budgetBytes = Math.round(budgetGb * GIB);
+    const freeDiskBytes =
+      (
+        await readStorage(this.options.storageDir ?? this.directory).catch(
+          () => undefined,
+        )
+      )?.availableBytes ?? null;
+
+    const candidates = coverage.cells.filter(
+      (c) => !c.localHosted && (!continent || c.continent === continent),
+    );
+
+    const priorityScore = (c: NetworkCoverageCell): number => {
+      const mirrorBoost = preferMirror && c.canMirror ? 150 : 0;
+      const densityBoost = Math.min(80, Math.round(c.estimatedGeometryBytes / (128 * 1024 ** 2)));
+      if (strategy === "strengthen-fragile") {
+        if (c.hosterCount === 1) return 10_000 + mirrorBoost + densityBoost;
+        if (c.hosterCount === 0) return 5_000 + densityBoost;
+        if (c.hosterCount === 2) return 2_000 + mirrorBoost;
+        return 500;
+      }
+      if (strategy === "fill-gaps") {
+        if (c.hosterCount === 0) return 10_000 + densityBoost;
+        if (c.hosterCount === 1) return 5_000 + mirrorBoost + densityBoost;
+        return 1_000;
+      }
+      if (strategy === "complete-continent" || strategy === "complete-world") {
+        const missingBoost = c.hosterCount === 0 ? 4_000 : c.hosterCount === 1 ? 3_500 : 2_000;
+        return missingBoost + mirrorBoost + densityBoost;
+      }
+      // balanced
+      if (c.hosterCount === 1) return 8_000 + mirrorBoost + densityBoost;
+      if (c.hosterCount === 0) return 7_800 + densityBoost;
+      if (c.hosterCount === 2) return 2_500 + mirrorBoost;
+      return 400;
+    };
+
+    const sorted = [...candidates].sort(
+      (a, b) =>
+        priorityScore(b) - priorityScore(a) ||
+        a.estimatedBytes - b.estimatedBytes ||
+        a.shard.localeCompare(b.shard),
+    );
+
+    const items: NetworkContributePlanItem[] = [];
+    let totalEstimatedBytes = 0;
+    let mirrorCount = 0;
+    let compileCount = 0;
+    let fragileStrengthened = 0;
+    let gapsFilled = 0;
+
+    for (const cell of sorted) {
+      if (totalEstimatedBytes + cell.estimatedBytes > budgetBytes) continue;
+      const action: "mirror" | "compile" =
+        preferMirror && cell.canMirror ? "mirror" : "compile";
+      const mirrorHoster = cell.hosters.find(
+        (h) => !h.local && h.canMirror && h.sourceId,
+      );
+      const reason =
+        cell.hosterCount === 1
+          ? action === "mirror"
+            ? "Single hoster (fragile) — fast Merkle mirror raises redundancy to 2"
+            : "Single hoster (fragile) — compiling independent copy raises redundancy to 2"
+          : cell.hosterCount === 0
+            ? "Uncovered inhabited land cell (0 hosters) — fills a global gap"
+            : action === "mirror"
+              ? `Growing redundancy (${cell.hosterCount} hosters) — fast Merkle mirror`
+              : `Adds an independent hoster (${cell.hosterCount} existing)`;
+
+      items.push({
+        shard: cell.shard,
+        continent: cell.continent,
+        label: cell.label,
+        action,
+        reason,
+        hosterCount: cell.hosterCount,
+        estimatedBytes: cell.estimatedBytes,
+        family,
+        ...(action === "mirror" && mirrorHoster?.sourceId
+          ? { sourceId: mirrorHoster.sourceId, peerNpub: mirrorHoster.npub }
+          : {}),
+      });
+      totalEstimatedBytes += cell.estimatedBytes;
+      if (action === "mirror") mirrorCount++;
+      else compileCount++;
+      if (cell.hosterCount === 1) fragileStrengthened++;
+      else if (cell.hosterCount === 0) gapsFilled++;
+    }
+
+    const totalEstimatedGb = +(totalEstimatedBytes / GIB).toFixed(2);
+    const impactSummary =
+      items.length === 0
+        ? `No unhosted shards fit within ${budgetGb} GB for the selected scope.`
+        : `Adds ${items.length} shard${items.length === 1 ? "" : "s"} (${totalEstimatedGb} GiB): strengthens ${fragileStrengthened} fragile cell${fragileStrengthened === 1 ? "" : "s"} and fills ${gapsFilled} uncovered gap${gapsFilled === 1 ? "" : "s"} (${mirrorCount} mirror, ${compileCount} compile).`;
+
+    return {
+      budgetGb,
+      budgetBytes,
+      strategy,
+      family,
+      continent,
+      totalEstimatedBytes,
+      totalEstimatedGb,
+      mirrorCount,
+      compileCount,
+      freeDiskBytes,
+      items,
+      impactSummary,
+    };
+  }
+  /** Execute a confirmed contribution plan (mirrors via Federation + compiles via Preparations batch queue). */
+  async executeNetworkContribution(body: {
+    items?: unknown;
+    cachedSourceId?: string;
+    autoPruneScratch?: boolean;
+    autoUpdateManifest?: boolean;
+    allowStorageRisk?: boolean;
+  }): Promise<{
+    ok: boolean;
+    queuedMirrors: string[];
+    queuedBuilds: string[];
+    skipped: Array<{ shard: string; reason: string }>;
+  }> {
+    if (!Array.isArray(body?.items) || body.items.length === 0) {
+      throw new Error("Provide at least one contribution item");
+    }
+    if (body.items.length > 300) {
+      throw new Error("At most 300 contribution items per request");
+    }
+    const coverage = await this.networkCoverage("all");
+    const cellByShard = new Map(coverage.cells.map((c) => [c.shard, c]));
+
+    const queuedMirrors: string[] = [];
+    const compileByFamily = new Map<CoverageFamilyFilter, string[]>();
+    const skipped: Array<{ shard: string; reason: string }> = [];
+    const allowStorageRisk = body.allowStorageRisk === true;
+
+    for (const rawItem of body.items) {
+      if (!rawItem || typeof rawItem !== "object") continue;
+      const item = rawItem as Record<string, unknown>;
+      const shard = typeof item.shard === "string" ? item.shard : "";
+      if (!isCanonicalZ5ShardId(shard)) {
+        skipped.push({ shard: String(shard), reason: "Invalid canonical z5 shard ID" });
+        continue;
+      }
+      const action = item.action === "mirror" ? "mirror" : "compile";
+      const family: CoverageFamilyFilter = VALID_COVERAGE_FAMILIES.includes(
+        item.family as CoverageFamilyFilter,
+      )
+        ? (item.family as CoverageFamilyFilter)
+        : "geometry";
+      if (action === "mirror") {
+        const sourceId =
+          typeof item.sourceId === "string" && item.sourceId.trim()
+            ? item.sourceId.trim()
+            : cellByShard.get(shard)?.mirrorSourceId;
+        if (!sourceId) {
+          skipped.push({
+            shard,
+            reason: "No mirrorable remote offer found for this shard",
+          });
+          continue;
+        }
+        if (this.download) {
+          this.mirrorQueue.push({ sourceId, allowStorageRisk });
+          queuedMirrors.push(shard);
+        } else {
+          try {
+            const res = await this.startMirror(sourceId, allowStorageRisk);
+            if (res.ok) queuedMirrors.push(shard);
+            else {
+              const err = (await res.json().catch(() => ({}))) as {
+                error?: string;
+              };
+              skipped.push({
+                shard,
+                reason: err.error ?? `Mirror rejected (HTTP ${res.status})`,
+              });
+            }
+          } catch (error) {
+            skipped.push({
+              shard,
+              reason: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+      } else {
+        const list = compileByFamily.get(family) ?? [];
+        if (!list.includes(shard)) list.push(shard);
+        compileByFamily.set(family, list);
+      }
+    }
+
+    const queuedBuilds: string[] = [];
+    for (const [family, shards] of compileByFamily.entries()) {
+      if (!this.options.queueShardBuilds) {
+        for (const shard of shards) {
+          skipped.push({
+            shard,
+            reason: "Batch shard build queue is not attached on this server",
+          });
+        }
+        continue;
+      }
+      const result = await this.options.queueShardBuilds({
+        shards,
+        family,
+        cachedSourceId: body.cachedSourceId,
+        autoPruneScratch: body.autoPruneScratch ?? true,
+        autoUpdateManifest: body.autoUpdateManifest ?? true,
+        allowStorageRisk,
+      });
+      queuedBuilds.push(...result.queuedIds);
+      for (const s of result.skipped) {
+        skipped.push({ shard: s, reason: "Already hosted or queued" });
+      }
+    }
+
+    this.onChange?.("network-contribute", true);
+    return { ok: true, queuedMirrors, queuedBuilds, skipped };
   }
   async handle(request: Request, peer?: string) {
     if (!this.access(request, peer))
@@ -880,9 +1858,28 @@ export class Federation {
     if (request.method !== "GET" && !isSameOriginMutation(this.access, request))
       return json({ error: ADMIN_DENIED }, 403);
     try {
-      const action = new URL(request.url).pathname.slice(
-        "/admin/federation".length,
-      );
+      const url = new URL(request.url);
+      if (url.pathname.startsWith("/admin/network")) {
+        const netAction = url.pathname.slice("/admin/network".length);
+        if (request.method === "GET" && netAction === "/coverage") {
+          const family = url.searchParams.get("family") ?? "all";
+          return json(await this.networkCoverage(family));
+        }
+        if (request.method === "POST" && netAction === "/contribute-plan") {
+          const body = JSON.parse(
+            new TextDecoder().decode(await limitedBody(request, 64 * 1024)),
+          );
+          return json(await this.planNetworkContribution(body));
+        }
+        if (request.method === "POST" && netAction === "/contribute") {
+          const body = JSON.parse(
+            new TextDecoder().decode(await limitedBody(request, 128 * 1024)),
+          );
+          return json(await this.executeNetworkContribution(body), 202);
+        }
+        return json({ error: "Unknown network action" }, 404);
+      }
+      const action = url.pathname.slice("/admin/federation".length);
       if (request.method === "GET" && action === "") {
         this.freeDiskBytes = (
           await readStorage(this.options.storageDir ?? this.directory).catch(

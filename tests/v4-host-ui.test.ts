@@ -1029,38 +1029,41 @@ describe("Deliverable 5: Host Console HTML structure, accessibility & bundle hyg
     );
 
     for (const requiredId of [
-      'id="prepare-v4-profiles"',
-      'id="prepare-shard-panel"',
-      'id="prepare-shard-input"',
-      'id="prepare-shard-presets"',
-      'id="prepare-shard-preview"',
-      'id="root-manifests"',
-      'id="rm-publish-form"',
-      'id="rm-published-list"',
-      'id="rm-family-ads"',
-      'id="merkle-sync-card"',
-      'id="ms-plan-form"',
-      'id="v4-importers"',
-      'id="v4-importers-grid"',
-      'href="/root-manifests"',
+      'id="panel-maps"',
+      'id="panel-create"',
+      'id="panel-network"',
+      'id="panel-server"',
+      'id="create-template-grid"',
+      'id="create-continent-box"',
+      'id="create-area-box"',
+      'id="create-shard-input"',
+      'id="create-shard-shortcuts"',
+      'id="create-map-preview"',
+      'id="create-mirror-box"',
+      'id="create-optional-panel"',
+      'id="opt-importers-grid"',
+      'id="net-heatmap-container"',
+      'id="net-planner-form"',
+      'id="srv-identity-card"',
+      'id="srv-fips-card"',
+      'id="srv-https-card"',
+      'id="srv-announcements-card"',
+      'id="srv-publish-manifest-btn"',
+      'id="srv-announcements-list"',
+      'id="srv-storage-card"',
+      'id="hc-activity-drawer"',
+      'id="hc-configure-drawer"',
+      'id="hc-sources-drawer"',
     ]) {
       expect(html).toContain(requiredId);
     }
 
-    // Verify none of our new v4 accordion <details> place headings inside <summary>
-    const v4DetailsMatches = [
-      ...html.matchAll(
-        /<details\b[^>]*class="[^"]*v4-accordion[^"]*"[^>]*>[\s\S]*?<summary\b[^>]*>([\s\S]*?)<\/summary>/gi,
-      ),
+    // Verify no <details><summary> anywhere in Host Console v4 places headings inside <summary>
+    const allSummaries = [
+      ...html.matchAll(/<summary\b[^>]*>([\s\S]*?)<\/summary>/gi),
     ];
-    for (const match of v4DetailsMatches) {
-      expect(match[1]).not.toMatch(/<h[1-6]\b/i);
-    }
-    const rmSection = html.slice(html.indexOf('id="root-manifests"'));
-    const rmSummaries = [
-      ...rmSection.matchAll(/<summary\b[^>]*>([\s\S]*?)<\/summary>/gi),
-    ];
-    for (const match of rmSummaries) {
+    expect(allSummaries.length).toBeGreaterThanOrEqual(4);
+    for (const match of allSummaries) {
       expect(match[1]).not.toMatch(/<h[1-6]\b/i);
     }
   });

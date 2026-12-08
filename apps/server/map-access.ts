@@ -23,6 +23,7 @@ import {
 } from "./admin-access";
 
 export type MapVisibility = "public" | "private";
+export type MapExposure = "fips+https" | "fips-only" | "private";
 
 export interface MapAccessToken {
   id: string;
@@ -43,12 +44,14 @@ export interface MapAccessPolicy {
   visibility: MapVisibility;
   allowedPubkeys: string[];
   tokens: MapAccessToken[];
+  exposure?: Exclude<MapExposure, "private">;
 }
 
 export interface SanitizedMapAccessPolicy {
   visibility: MapVisibility;
   allowedPubkeys: string[];
   tokens: SanitizedMapAccessToken[];
+  exposure?: Exclude<MapExposure, "private">;
 }
 
 export interface AccessActor {
@@ -74,6 +77,7 @@ export type MapAccessChangeHandler = (
 
 export interface MapAccessStoreOptions {
   onChange?: MapAccessChangeHandler;
+  defaultExposure?: () => MapExposure;
 }
 
 const MAX_ALLOWED_PUBKEYS = 256;
@@ -268,6 +272,7 @@ function clonePolicy(policy: MapAccessPolicy): MapAccessPolicy {
     visibility: policy.visibility,
     allowedPubkeys: [...policy.allowedPubkeys],
     tokens: policy.tokens.map((t) => ({ ...t })),
+    ...(policy.exposure !== undefined ? { exposure: policy.exposure } : {}),
   };
 }
 
@@ -285,6 +290,7 @@ function sanitizePolicy(policy: MapAccessPolicy): SanitizedMapAccessPolicy {
     visibility: policy.visibility,
     allowedPubkeys: [...policy.allowedPubkeys],
     tokens: policy.tokens.map(sanitizeToken),
+    ...(policy.exposure !== undefined ? { exposure: policy.exposure } : {}),
   };
 }
 
@@ -297,6 +303,13 @@ function defaultSecretPath(filePath: string): string {
 function validateVisibility(value: unknown): MapVisibility {
   if (value !== "public" && value !== "private") {
     throw new Error('Visibility must be "public" or "private"');
+  }
+  return value;
+}
+
+export function validateMapExposure(value: unknown): MapExposure {
+  if (value !== "fips+https" && value !== "fips-only" && value !== "private") {
+    throw new Error('Exposure must be "fips+https", "fips-only", or "private"');
   }
   return value;
 }
@@ -407,6 +420,13 @@ function parsePersistedPolicies(raw: unknown): Map<string, MapAccessPolicy> {
       throw new Error(`Invalid access policy for map ${mapId}`);
     }
     const visibility = validateVisibility(entry.visibility);
+    let exposure: Exclude<MapExposure, "private"> | undefined;
+    if (entry.exposure !== undefined) {
+      if (entry.exposure !== "fips+https" && entry.exposure !== "fips-only") {
+        throw new Error(`Invalid exposure for map ${mapId}`);
+      }
+      if (visibility === "public") exposure = entry.exposure;
+    }
     const allowedPubkeys = validatePubkeyList(entry.allowedPubkeys ?? []);
     if (!Array.isArray(entry.tokens) || entry.tokens.length > MAX_TOKENS_PER_MAP) {
       throw new Error(`Invalid token list for map ${mapId}`);
@@ -440,7 +460,12 @@ function parsePersistedPolicies(raw: unknown): Map<string, MapAccessPolicy> {
         ...(expiresAt !== undefined ? { expiresAt } : {}),
       });
     }
-    result.set(mapId, { visibility, allowedPubkeys, tokens });
+    result.set(mapId, {
+      visibility,
+      allowedPubkeys,
+      tokens,
+      ...(exposure !== undefined ? { exposure } : {}),
+    });
   }
   return result;
 }
@@ -449,6 +474,7 @@ function parsePersistedPolicies(raw: unknown): Map<string, MapAccessPolicy> {
  * FIPS/Nostr pubkey allowlists, and scoped HMAC-hashed bearer tokens. */
 export class MapAccessStore {
   onChange?: MapAccessChangeHandler;
+  defaultExposureProvider?: () => MapExposure;
   private writes: Promise<unknown> = Promise.resolve();
 
   private constructor(
@@ -457,8 +483,10 @@ export class MapAccessStore {
     private secret: Uint8Array,
     private policies: Map<string, MapAccessPolicy>,
     onChange?: MapAccessChangeHandler,
+    defaultExposureProvider?: () => MapExposure,
   ) {
     this.onChange = onChange;
+    this.defaultExposureProvider = defaultExposureProvider;
   }
 
   static async open(
@@ -484,6 +512,7 @@ export class MapAccessStore {
       secret,
       policies,
       options.onChange,
+      options.defaultExposure,
     );
   }
 
@@ -511,6 +540,7 @@ export class MapAccessStore {
     )) {
       if (
         policy.visibility === "public" &&
+        policy.exposure === undefined &&
         policy.allowedPubkeys.length === 0 &&
         policy.tokens.length === 0
       ) {
@@ -549,7 +579,47 @@ export class MapAccessStore {
   }
 
   isPrivate(mapId: string): boolean {
-    return this.policies.get(mapId)?.visibility === "private";
+    const policy = this.policies.get(mapId);
+    if (policy) return policy.visibility === "private";
+    return this.defaultExposureProvider?.() === "private";
+  }
+
+  getExposure(mapId: string, fallback?: MapExposure): MapExposure {
+    const defaultExp = fallback ?? this.defaultExposureProvider?.() ?? "fips+https";
+    const policy = this.policies.get(mapId);
+    if (!policy) return defaultExp;
+    if (policy.visibility === "private") return "private";
+    if (policy.exposure !== undefined) return policy.exposure;
+    return defaultExp === "private" ? "fips+https" : defaultExp;
+  }
+
+  isFipsOnly(mapId: string, fallback?: MapExposure): boolean {
+    return this.getExposure(mapId, fallback) === "fips-only";
+  }
+
+  async setExposure(
+    mapId: string,
+    exposure: MapExposure,
+  ): Promise<{ exposure: MapExposure; policy: MapAccessPolicy }> {
+    assertValidMapId(mapId);
+    const valid = validateMapExposure(exposure);
+    return this.enqueue(async () => {
+      const next = this.cloneAllPolicies();
+      const policy = next.get(mapId) ?? defaultPolicy();
+      if (valid === "private") {
+        policy.visibility = "private";
+        delete policy.exposure;
+      } else {
+        policy.visibility = "public";
+        policy.exposure = valid;
+      }
+      next.set(mapId, policy);
+      await this.persistPolicies(next);
+      this.policies = next;
+      const snapshot = this.getPolicy(mapId);
+      await this.onChange?.(mapId, snapshot);
+      return { exposure: this.getExposure(mapId), policy: snapshot };
+    });
   }
 
   listPrivateMapIds(): string[] {
@@ -570,8 +640,10 @@ export class MapAccessStore {
       const next = this.cloneAllPolicies();
       const policy = next.get(mapId) ?? defaultPolicy();
       policy.visibility = validVisibility;
+      if (validVisibility === "private") delete policy.exposure;
       if (
         policy.visibility === "public" &&
+        policy.exposure === undefined &&
         policy.allowedPubkeys.length === 0 &&
         policy.tokens.length === 0
       ) {
@@ -599,6 +671,7 @@ export class MapAccessStore {
       policy.allowedPubkeys = normalized;
       if (
         policy.visibility === "public" &&
+        policy.exposure === undefined &&
         policy.allowedPubkeys.length === 0 &&
         policy.tokens.length === 0
       ) {
@@ -633,10 +706,14 @@ export class MapAccessStore {
     return this.enqueue(async () => {
       const next = this.cloneAllPolicies();
       const policy = next.get(mapId) ?? defaultPolicy();
-      if (validVisibility !== undefined) policy.visibility = validVisibility;
+      if (validVisibility !== undefined) {
+        policy.visibility = validVisibility;
+        if (validVisibility === "private") delete policy.exposure;
+      }
       if (validPubkeys !== undefined) policy.allowedPubkeys = validPubkeys;
       if (
         policy.visibility === "public" &&
+        policy.exposure === undefined &&
         policy.allowedPubkeys.length === 0 &&
         policy.tokens.length === 0
       ) {
@@ -702,6 +779,7 @@ export class MapAccessStore {
       }
       if (
         policy.visibility === "public" &&
+        policy.exposure === undefined &&
         policy.allowedPubkeys.length === 0 &&
         policy.tokens.length === 0
       ) {
@@ -835,6 +913,70 @@ export class MapAccessStore {
     lookupOffer?: (id: string) => MapOffer | undefined,
   ): Promise<Response | undefined> {
     const url = new URL(request.url);
+    const exposureMatch = /^\/admin\/maps\/([^/]+)\/exposure$/.exec(
+      url.pathname,
+    );
+    if (exposureMatch) {
+      const json = (body: unknown, status = 200) =>
+        Response.json(body, {
+          status,
+          headers: { "Cache-Control": "no-store" },
+        });
+      if (!access(request, remoteAddress)) {
+        return unauthorizedResponse(
+          access,
+          request,
+          remoteAddress,
+          ADMIN_DENIED,
+          true,
+        );
+      }
+      const mapId = exposureMatch[1]!;
+      if (!isValidMapId(mapId)) {
+        return json({ error: "Invalid map id" }, 400);
+      }
+      if (request.method === "GET") {
+        const policy = this.getSanitizedPolicy(mapId);
+        return json({
+          mapId,
+          exposure: this.getExposure(mapId),
+          visibility: policy.visibility,
+          policy,
+        });
+      }
+      if (request.method !== "POST") {
+        return json({ error: "Method not allowed" }, 405);
+      }
+      if (!isSameOriginMutation(access, request) || !isJsonContentType(request)) {
+        return json({ error: "Same-origin JSON request required" }, 403);
+      }
+      let body: unknown;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ error: "Invalid JSON body" }, 400);
+      }
+      if (!isPlainObject(body)) {
+        return json({ error: "Request body must be a JSON object" }, 400);
+      }
+      try {
+        const result = await this.setExposure(
+          mapId,
+          body.exposure as MapExposure,
+        );
+        return json({
+          mapId,
+          exposure: result.exposure,
+          visibility: result.policy.visibility,
+          policy: sanitizePolicy(result.policy),
+        });
+      } catch (error) {
+        return json(
+          { error: error instanceof Error ? error.message : String(error) },
+          400,
+        );
+      }
+    }
     const match = /^\/admin\/maps\/([^/]+)\/access(?:\/(.*))?$/.exec(
       url.pathname,
     );

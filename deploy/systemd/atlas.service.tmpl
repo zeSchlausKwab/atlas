@@ -1,0 +1,43 @@
+# Managed by Atlas bare-metal installer (deploy/install-ubuntu.sh)
+[Unit]
+Description=Atlas Map Server & Host Console
+Documentation=https://github.com/zeSchlausKwab/atlas
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User={{ATLAS_USER}}
+Group={{ATLAS_GROUP}}
+WorkingDirectory={{ATLAS_INSTALL_DIR}}
+EnvironmentFile={{ATLAS_DATA_DIR}}/server.env
+Environment="PATH={{ATLAS_BIN_DIR}}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart={{ATLAS_BUN_BIN}} apps/server/index.ts
+
+# Process supervision & graceful shutdown (allows active builds/writes to flush)
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=90
+KillMode=control-group
+
+# Filesystem & privilege hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths={{ATLAS_DATA_DIR}}
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+
+# Resource limits (adapts to VPS/GCP VM size while protecting OS stability)
+LimitNOFILE=65536
+MemoryHigh={{ATLAS_MEMORY_HIGH}}
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target

@@ -70,6 +70,40 @@ import {
   type FipsProvider,
 } from "../../packages/hashtree/src/offer";
 import type { MapAccessStore } from "./map-access";
+import {
+  encodeNpub,
+  type AnnouncementServerMeta,
+  type ServerIdentity,
+} from "./identity";
+
+export interface AnnouncementRelayStatus {
+  relay: string;
+  status: "ok" | "pending" | "error";
+  error?: string;
+}
+
+export interface AnnouncementRecord {
+  id: string;
+  kind: number;
+  dTag?: string;
+  mapId?: string;
+  title: string;
+  summary: string;
+  createdAt: number;
+  expiresAt?: number;
+  relayStatuses: AnnouncementRelayStatus[];
+  event: Event;
+}
+
+export interface AnnouncementsInspectorView {
+  npub: string;
+  pubkeyHex: string;
+  relays: string[];
+  kind0: AnnouncementRecord | null;
+  maps: AnnouncementRecord[];
+  rootManifests: AnnouncementRecord[];
+  lastPublishedAt: string | null;
+}
 
 export interface DiscoveryDelivery {
   origin: string;
@@ -238,36 +272,45 @@ async function inspectArchiveV4Families(
   }
 }
 
-/** Sign a `kind:30064` map offer, attaching deterministic v4 `family-root` tags when present. */
+/** Sign a `kind:30064` map offer, attaching deterministic v4 `family-root` tags and optional server profile metadata. */
 function signOfferWithV4Families(
   offer: MapOffer,
   secret: Uint8Array,
   time: number,
   families?: readonly DataFamilyV4[],
+  serverMeta?: AnnouncementServerMeta,
 ): Event {
   const base = mapAnnouncement(offer, secret, time);
-  if (!families?.length) return base;
+  if (!families?.length && !serverMeta) return base;
   const tags = base.tags.map((t) => [...t]);
-  if (offer.manifest.shard && isCanonicalZ5ShardId(offer.manifest.shard)) {
-    const shardTag = shardIdToNostrTag(offer.manifest.shard);
-    if (!tags.some((t) => t[0] === "t" && t[1] === shardTag)) {
-      tags.push(["t", shardTag]);
+  if (families?.length) {
+    if (offer.manifest.shard && isCanonicalZ5ShardId(offer.manifest.shard)) {
+      const shardTag = shardIdToNostrTag(offer.manifest.shard);
+      if (!tags.some((t) => t[0] === "t" && t[1] === shardTag)) {
+        tags.push(["t", shardTag]);
+      }
+    }
+    const sorted = [...families].sort((a, b) => compareUtf8(a.id, b.id));
+    const seen = new Set<string>();
+    for (const fam of sorted) {
+      const key = `${fam.id}\0${fam.merkleRoot}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      tags.push(["family-root", fam.id, fam.merkleRoot, fam.directoryRootHash]);
     }
   }
-  const sorted = [...families].sort((a, b) => compareUtf8(a.id, b.id));
-  const seen = new Set<string>();
-  for (const fam of sorted) {
-    const key = `${fam.id}\0${fam.merkleRoot}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    tags.push(["family-root", fam.id, fam.merkleRoot, fam.directoryRootHash]);
+  let content = base.content;
+  if (serverMeta) {
+    const parsed = JSON.parse(base.content) as Record<string, unknown>;
+    parsed.server = serverMeta;
+    content = JSON.stringify(parsed);
   }
   const event = finalizeEvent(
     {
       kind: base.kind,
       created_at: base.created_at,
       tags,
-      content: base.content,
+      content,
     },
     secret,
   );
@@ -374,6 +417,8 @@ export class MapDiscovery {
   private pendingWithdrawals = new Set<string>();
   private pendingViews = new Set<string>();
   private pendingRootManifests = new Set<string>();
+  private rootManifestRelayErrors = new Map<string, string[]>();
+  private lastPublishedAt: string | null = null;
   private relayWork = new Map<string, RelayWork>();
   private relayActive = new Map<RelayWork, Promise<void>>();
   private updateAnnouncements<T>(work: () => Promise<T>): Promise<T> {
@@ -386,6 +431,12 @@ export class MapDiscovery {
   }
   private isPrivate(id: string): boolean {
     return this.mapAccess?.isPrivate(id) ?? false;
+  }
+  private isFipsOnly(id: string): boolean {
+    return !this.isPrivate(id) && (this.mapAccess?.isFipsOnly(id) ?? false);
+  }
+  private serverMeta(): AnnouncementServerMeta | undefined {
+    return this.identity?.announcementServerMeta();
   }
   private isLive(job: Publication) {
     const live = this.maps().find((m) => m.id === job.id);
@@ -542,7 +593,7 @@ export class MapDiscovery {
           await this.save(job);
           this.onChange?.("access-private", true);
         }
-      } else if (!job.event) {
+      } else {
         const offer = this.offerFor(job, origin);
         if (offer) {
           job.offer = offer;
@@ -551,8 +602,10 @@ export class MapDiscovery {
             this.key,
             this.timestamp(job),
             job.families,
+            this.serverMeta(),
           );
           job.lastEventAt = job.event.created_at;
+          this.lastPublishedAt = new Date().toISOString();
           this.withdrawals.delete(job.id);
           this.pendingWithdrawals.delete(job.id);
           await this.saveWithdrawals();
@@ -560,6 +613,11 @@ export class MapDiscovery {
           this.announceMap(job);
           await this.save(job);
           this.onChange?.("access-public", true);
+        } else if (job.event) {
+          await this.withdraw(job);
+          job.message = "No active public transport for this map exposure.";
+          await this.save(job);
+          this.onChange?.("access-updated", true);
         }
       }
     });
@@ -679,9 +737,13 @@ export class MapDiscovery {
   }
   private announceRootManifest(key: string, event: Event) {
     this.pendingRootManifests.add(key);
+    this.rootManifestRelayErrors.set(key, []);
     this.queueRelay(`root-manifest:${key}`, event, async (errors) => {
       if (this.rootManifests.get(key)?.id !== event.id) return;
+      this.rootManifestRelayErrors.set(key, errors);
       if (!errors.length) this.pendingRootManifests.delete(key);
+      else this.pendingRootManifests.delete(key);
+      this.onChange?.("root-manifest-relay", true);
     });
   }
   private offerFor(job: Publication, origin: string): MapOffer | undefined {
@@ -697,10 +759,11 @@ export class MapDiscovery {
       relays: this.relayUrls,
       blossomUrls: [],
     };
+    const allowHttp = delivery.httpEnabled && !this.isFipsOnly(job.id);
     const blossomUrls = delivery.blossomUrls?.length
       ? parseBlossomUrls(delivery.blossomUrls)
       : [];
-    if (!delivery.httpEnabled && !delivery.fips.length && !blossomUrls.length)
+    if (!allowHttp && !delivery.fips.length && !blossomUrls.length)
       return;
     return parseCatalog(
       {
@@ -708,14 +771,14 @@ export class MapDiscovery {
           {
             ...live.offer,
             url:
-              delivery.fips.length || !delivery.httpEnabled
+              delivery.fips.length || !allowHttp
                 ? `htree://${tree.root}`
                 : live.offer.url,
-            api: delivery.httpEnabled ? live.offer.api : undefined,
+            api: allowHttp ? live.offer.api : undefined,
             hashtree: {
               ...tree,
               ...(fileHash ? { fileHash } : {}),
-              providers: delivery.httpEnabled
+              providers: allowHttp
                 ? [
                     `${delivery.origin.replace(/\/$/, "")}/hashtree/${tree.root}`,
                   ]
@@ -806,8 +869,10 @@ export class MapDiscovery {
           this.key,
           this.timestamp(job),
           job.families,
+          this.serverMeta(),
         );
         job.lastEventAt = job.event.created_at;
+        this.lastPublishedAt = new Date().toISOString();
         this.withdrawals.delete(job.id);
         this.pendingWithdrawals.delete(job.id);
         await this.saveWithdrawals();
@@ -878,6 +943,7 @@ export class MapDiscovery {
     private publishRelay: typeof publishAnnouncement,
     rateLimits: DiscoveryRateLimitOptions = {},
     private readonly mapAccess?: MapAccessStore,
+    private readonly identity?: ServerIdentity,
   ) {
     this.maxGlobalConnections =
       rateLimits.maxGlobalConnections ??
@@ -893,6 +959,75 @@ export class MapDiscovery {
   get pubkey() {
     return getPublicKey(this.key);
   }
+  get npub() {
+    return encodeNpub(this.pubkey);
+  }
+  /** Rotate the live signing key when ServerIdentity imports or generates a new key. */
+  async rotateIdentityKey(newKey: Uint8Array) {
+    await this.updateAnnouncements(async () => {
+      this.key = new Uint8Array(newKey);
+      // Re-sign all active root manifests under the new identity key.
+      const reSigned = new Map<string, Event>();
+      for (const [key, oldEvent] of this.rootManifests) {
+        try {
+          const parsed = JSON.parse(oldEvent.content) as Record<string, unknown>;
+          const normalized = validateRootManifestContent(parsed);
+          const createdAt = Math.max(
+            Math.floor(Date.now() / 1000),
+            oldEvent.created_at + 1,
+          );
+          const expirationTag = oldEvent.tags.find((t) => t[0] === "expiration")?.[1];
+          const expiration = expirationTag ? Number(expirationTag) : undefined;
+          const event = this.signRootManifestWithServerMeta(
+            normalized,
+            createdAt,
+            expiration && expiration > createdAt ? expiration : undefined,
+          );
+          reSigned.set(key, event);
+          this.broadcast(event);
+          this.announceRootManifest(key, event);
+        } catch {
+          /* Skip invalid legacy manifests. */
+        }
+      }
+      if (reSigned.size > 0 || this.rootManifests.size > 0) {
+        this.rootManifests.clear();
+        for (const [k, ev] of reSigned) this.rootManifests.set(k, ev);
+        const path = join(this.directory, "root-manifests.json");
+        await writeFile(
+          path + ".tmp",
+          JSON.stringify({ manifests: [...this.rootManifests.values()] }),
+        );
+        await rename(path + ".tmp", path);
+      }
+      await this.refreshAnnouncementsNow(true);
+      this.onChange?.("identity-rotated", true);
+    });
+  }
+  private signRootManifestWithServerMeta(
+    normalized: RootManifestContent,
+    createdAt: number,
+    expiration?: number,
+  ): Event {
+    const base = signRootManifest(normalized, this.key, {
+      createdAt,
+      expiration,
+    });
+    const meta = this.serverMeta();
+    if (!meta) return base;
+    const payload = { ...normalized, server: meta };
+    const event = finalizeEvent(
+      {
+        kind: base.kind,
+        created_at: base.created_at,
+        tags: base.tags.map((t) => [...t]),
+        content: JSON.stringify(payload),
+      },
+      this.key,
+    );
+    verifyRootManifestEvent(event, { now: createdAt, ignoreExpiration: true });
+    return event;
+  }
   static async open(
     directory: string,
     access: AdminAccess,
@@ -901,17 +1036,22 @@ export class MapDiscovery {
       publishRelay?: typeof publishAnnouncement;
       rateLimits?: DiscoveryRateLimitOptions;
       mapAccess?: MapAccessStore;
+      identity?: ServerIdentity;
     } = {},
   ) {
     await mkdir(directory, { recursive: true });
-    const keyPath = join(directory, "host-key");
     let key: Uint8Array;
-    try {
-      key = fromHex((await readFile(keyPath, "utf8")).trim());
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-      key = generateSecretKey();
-      await writeFile(keyPath, toHex(key), { flag: "wx", mode: 0o600 });
+    if (options.identity) {
+      key = options.identity.secretKey;
+    } else {
+      const keyPath = join(directory, "host-key");
+      try {
+        key = fromHex((await readFile(keyPath, "utf8")).trim());
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+        key = generateSecretKey();
+        await writeFile(keyPath, toHex(key), { flag: "wx", mode: 0o600 });
+      }
     }
     const d = new MapDiscovery(
       directory,
@@ -921,6 +1061,7 @@ export class MapDiscovery {
       options.publishRelay ?? publishAnnouncement,
       options.rateLimits,
       options.mapAccess,
+      options.identity,
     );
     if (d.mapAccess) {
       const previousOnChange = d.mapAccess.onChange;
@@ -985,6 +1126,7 @@ export class MapDiscovery {
                   (job.lastEventAt ?? job.event.created_at) + 1,
                 ),
                 job.families,
+                d.serverMeta(),
               );
               job.lastEventAt = job.event.created_at;
             }
@@ -1420,25 +1562,32 @@ export class MapDiscovery {
         );
       }
 
-      const key = `${options.collection}/${options.revision}`;
+      const collection =
+        options.collection === undefined ? "atlas-v4" : options.collection;
+      const revision =
+        options.revision === undefined
+          ? new Date().toISOString().slice(0, 10)
+          : options.revision;
+      const key = `${collection}/${revision}`;
       const previous = this.rootManifests.get(key);
       const createdAt =
         options.createdAt ??
         Math.max(Math.floor(Date.now() / 1000), (previous?.created_at ?? 0) + 1);
       const content = validateRootManifestContent({
         version: 4,
-        collection: options.collection,
-        revision: options.revision,
+        collection,
+        revision,
         createdAt,
         ...(options.baseWorldRoot !== undefined
           ? { baseWorldRoot: options.baseWorldRoot }
           : {}),
         shards,
       });
-      const event = signRootManifest(content, this.key, {
+      const event = this.signRootManifestWithServerMeta(
+        content,
         createdAt,
-        expiration: options.expiration,
-      });
+        options.expiration,
+      );
       const verified = verifyRootManifestEvent(event, {
         trustedPubkeys: [this.pubkey],
         now: createdAt,
@@ -1453,6 +1602,7 @@ export class MapDiscovery {
       );
       await rename(path + ".tmp", path);
       this.rootManifests.set(key, event);
+      this.lastPublishedAt = new Date().toISOString();
       this.broadcast(event);
       if (options.publish !== false) {
         this.announceRootManifest(key, event);
@@ -1543,8 +1693,10 @@ export class MapDiscovery {
               this.key,
               this.timestamp(job),
               job.families,
+              this.serverMeta(),
             );
             job.lastEventAt = job.event.created_at;
+            this.lastPublishedAt = new Date().toISOString();
             this.withdrawals.delete(job.id);
             await this.saveWithdrawals();
             this.broadcast(job.event);
@@ -1628,8 +1780,199 @@ export class MapDiscovery {
     }
     return null;
   }
+  private buildRelayStatuses(
+    pending: boolean,
+    errors: readonly string[] = [],
+  ): AnnouncementRelayStatus[] {
+    const errorByRelay = new Map<string, string>();
+    for (const raw of errors) {
+      const match = /^(wss?:\/\/\S+?):\s*(.*)$/.exec(raw);
+      if (match?.[1]) errorByRelay.set(match[1], match[2] ?? raw);
+    }
+    return this.relayUrls.map((relay) => {
+      if (pending) return { relay, status: "pending" as const };
+      const err = errorByRelay.get(relay);
+      if (err !== undefined) {
+        return { relay, status: "error" as const, error: err };
+      }
+      return { relay, status: "ok" as const };
+    });
+  }
+  /** Build structured inspector view of all signed Nostr announcements (`kind:0`, `kind:30064`, `kind:30065`). */
+  announcementsView(): AnnouncementsInspectorView {
+    const relays = [...this.relayUrls];
+    let latestSec = 0;
+
+    let kind0: AnnouncementRecord | null = null;
+    const k0Event = this.identity?.kind0Event ?? null;
+    if (k0Event) {
+      latestSec = Math.max(latestSec, k0Event.created_at);
+      const profile = this.identity!.profile;
+      const resultsByRelay = new Map(
+        this.identity!.relayResults.map((r) => [r.relay, r]),
+      );
+      const relayStatuses: AnnouncementRelayStatus[] = relays.map((relay) => {
+        const res = resultsByRelay.get(relay);
+        if (!res) return { relay, status: "pending" as const };
+        return res.ok
+          ? { relay, status: "ok" as const }
+          : { relay, status: "error" as const, error: res.error };
+      });
+      kind0 = {
+        id: k0Event.id,
+        kind: 0,
+        title: profile.name || "Server Profile",
+        summary: profile.description
+          ? `${profile.name} — ${profile.description.slice(0, 120)}`
+          : `Nostr profile metadata for ${profile.name}`,
+        createdAt: k0Event.created_at,
+        relayStatuses,
+        event: k0Event,
+      };
+    }
+
+    const maps: AnnouncementRecord[] = [];
+    for (const job of this.jobs.values()) {
+      if (!this.isLive(job) || this.isPrivate(job.id) || !job.event || !job.offer) {
+        continue;
+      }
+      latestSec = Math.max(latestSec, job.event.created_at);
+      const dTag = job.event.tags.find((t) => t[0] === "d")?.[1];
+      const expRaw = job.event.tags.find((t) => t[0] === "expiration")?.[1];
+      const expiresAt = expRaw && /^\d+$/.test(expRaw) ? Number(expRaw) : undefined;
+      const famCount = job.families?.length ?? 0;
+      const shardLabel = job.offer.manifest.shard ? ` · ${job.offer.manifest.shard}` : "";
+      const mb = (job.offer.bytes / (1024 * 1024)).toFixed(1);
+      maps.push({
+        id: job.event.id,
+        kind: job.event.kind,
+        ...(dTag ? { dTag } : {}),
+        mapId: job.id,
+        title: job.offer.manifest.name,
+        summary: `${famCount > 0 ? `v4 · ${famCount} families` : "v3"}${shardLabel} · ${mb} MiB · z${job.offer.manifest.minZoom}–${job.offer.manifest.maxZoom}`,
+        createdAt: job.event.created_at,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+        relayStatuses: this.buildRelayStatuses(
+          Boolean(job.relayPending),
+          job.relayErrors ?? [],
+        ),
+        event: structuredClone(job.event),
+      });
+    }
+    maps.sort((a, b) => b.createdAt - a.createdAt);
+
+    const rootManifests: AnnouncementRecord[] = [];
+    for (const [key, event] of this.rootManifests.entries()) {
+      latestSec = Math.max(latestSec, event.created_at);
+      const dTag = event.tags.find((t) => t[0] === "d")?.[1];
+      const expRaw = event.tags.find((t) => t[0] === "expiration")?.[1];
+      const expiresAt = expRaw && /^\d+$/.test(expRaw) ? Number(expRaw) : undefined;
+      let shardCount = 0;
+      let familyCount = 0;
+      try {
+        const parsed = JSON.parse(event.content) as {
+          shards?: Record<string, Record<string, unknown>>;
+        };
+        const shardEntries = Object.values(parsed.shards ?? {});
+        shardCount = shardEntries.length;
+        for (const fams of shardEntries) {
+          familyCount += Object.keys(fams ?? {}).length;
+        }
+      } catch {
+        /* Keep summary graceful. */
+      }
+      rootManifests.push({
+        id: event.id,
+        kind: event.kind,
+        ...(dTag ? { dTag } : {}),
+        title: `Root Manifest · ${key}`,
+        summary: `${shardCount} shard${shardCount === 1 ? "" : "s"} · ${familyCount} Merkle family root${familyCount === 1 ? "" : "s"}`,
+        createdAt: event.created_at,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+        relayStatuses: this.buildRelayStatuses(
+          this.pendingRootManifests.has(key),
+          this.rootManifestRelayErrors.get(key) ?? [],
+        ),
+        event: structuredClone(event),
+      });
+    }
+    rootManifests.sort((a, b) => b.createdAt - a.createdAt);
+
+    const lastPublishedAt =
+      this.lastPublishedAt ??
+      (latestSec > 0 ? new Date(latestSec * 1000).toISOString() : null);
+
+    return {
+      npub: this.npub,
+      pubkeyHex: this.pubkey,
+      relays,
+      kind0,
+      maps,
+      rootManifests,
+      lastPublishedAt,
+    };
+  }
+  /** Republish `kind:0` server profile, all public `kind:30064` maps, and active `kind:30065` root manifests. */
+  async republishAll(): Promise<
+    AnnouncementsInspectorView & {
+      republished: { kind0: boolean; maps: number; rootManifests: number };
+    }
+  > {
+    let kind0Published = false;
+    if (this.identity) {
+      const { event } = await this.identity.publishKind0({
+        relays: this.relayUrls,
+      });
+      this.broadcast(event);
+      kind0Published = true;
+    }
+    await this.refreshAnnouncements(true);
+    this.lastPublishedAt = new Date().toISOString();
+    const view = this.announcementsView();
+    return {
+      ...view,
+      republished: {
+        kind0: kind0Published,
+        maps: view.maps.length,
+        rootManifests: view.rootManifests.length,
+      },
+    };
+  }
   async handle(request: Request, peer?: string): Promise<Response | undefined> {
     const u = new URL(request.url);
+    if (
+      u.pathname === "/admin/announcements" ||
+      u.pathname === "/admin/announcements/republish"
+    ) {
+      const json = (body: unknown, status = 200) =>
+        Response.json(body, {
+          status,
+          headers: { "Cache-Control": "no-store" },
+        });
+      if (!this.access(request, peer)) {
+        return unauthorizedResponse(this.access, request, peer, ADMIN_DENIED, true);
+      }
+      if (u.pathname === "/admin/announcements") {
+        if (request.method !== "GET") {
+          return json({ error: "Method not allowed" }, 405);
+        }
+        return json(this.announcementsView());
+      }
+      if (request.method !== "POST") {
+        return json({ error: "Method not allowed" }, 405);
+      }
+      if (!isSameOriginMutation(this.access, request)) {
+        return json({ error: "Same-origin request required" }, 403);
+      }
+      try {
+        return json(await this.republishAll());
+      } catch (error) {
+        return json(
+          { error: error instanceof Error ? error.message : String(error) },
+          500,
+        );
+      }
+    }
     if (u.pathname === "/discovery")
       return Response.json({
         relay: `${u.protocol === "https:" ? "wss:" : "ws:"}//${u.host}/nostr`,
@@ -1737,10 +2080,16 @@ export class MapDiscovery {
       const matchingJobs = this.liveJobsByRoot(blob[1]!);
       if (!matchingJobs.length) return new Response(null, { status: 404 });
       const publicJob = matchingJobs.find(
-        (j) => !this.isPrivate(j.id) && j.event,
+        (j) => !this.isPrivate(j.id) && !this.isFipsOnly(j.id) && j.event,
       );
       let isPrivateResponse = false;
       if (!publicJob) {
+        if (matchingJobs.some((j) => this.isFipsOnly(j.id))) {
+          return new Response(
+            "This map is configured for FIPS-only delivery",
+            { status: 403 },
+          );
+        }
         const privateJobs = matchingJobs.filter((j) => this.isPrivate(j.id));
         if (!privateJobs.length || !this.mapAccess)
           return new Response(null, { status: 404 });
@@ -1839,7 +2188,7 @@ export class MapDiscovery {
     try {
       const { id } = await request.json();
       return Response.json(
-        await this.publish(id, process.env.ATLAS_PUBLIC_URL ?? u.origin),
+        await this.publish(id, process.env.ATLAS_PUBLIC_URL?.trim() || u.origin),
         { status: 202 },
       );
     } catch (e) {
@@ -1964,6 +2313,8 @@ export class MapDiscovery {
         )
           throw new Error();
         ws.data.subscriptions.set(sub, filters);
+        const k0 = this.identity?.kind0Event;
+        if (k0) this.send(ws, sub, filters, k0);
         for (const job of this.jobs.values())
           if (this.isLive(job) && !this.isPrivate(job.id) && job.event)
             this.send(ws, sub, filters, job.event);

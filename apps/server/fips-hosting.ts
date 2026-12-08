@@ -22,6 +22,7 @@ import type {
   PublishRootManifestOptions,
 } from "./discovery";
 import type { MapAccessStore } from "./map-access";
+import type { NativeFipsManager, NativeFipsView } from "./native-fips";
 
 export interface FipsHostingSettings {
   enabled: boolean;
@@ -104,9 +105,10 @@ export class FipsHosting {
       peerId: string,
       signal: AbortSignal,
     ) => Promise<FipsRpcResponse>,
-    private start: StartRuntime,
+    private start: StartRuntime | undefined,
     public settings: FipsHostingSettings,
     private readonly mapAccess?: MapAccessStore,
+    private readonly native?: NativeFipsManager,
   ) {}
   static async open(options: {
     directory: string;
@@ -115,6 +117,7 @@ export class FipsHosting {
     discovery: MapDiscovery;
     access: AdminAccess;
     mapAccess?: MapAccessStore;
+    native?: NativeFipsManager;
     rpc: (
       request: FipsRpcRequest,
       peerId: string,
@@ -160,6 +163,12 @@ export class FipsHosting {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
+    // Promote native Rust atlas-peer as sole FIPS engine unless a legacy JS start runtime is explicitly provided.
+    const startRuntime =
+      options.start ??
+      (options.native && process.env.ATLAS_LEGACY_JS_FIPS !== "1"
+        ? undefined
+        : startFipsServer);
     const hosting = new FipsHosting(
       options.directory,
       options.origin,
@@ -167,9 +176,10 @@ export class FipsHosting {
       options.discovery,
       options.access,
       options.rpc,
-      options.start ?? startFipsServer,
+      startRuntime,
       settings,
       options.mapAccess,
+      options.native,
     );
     await hosting.apply(settings);
     return hosting;
@@ -178,6 +188,26 @@ export class FipsHosting {
     if (origin === this.origin) return;
     this.origin = origin;
     await this.apply(this.settings);
+  }
+  async setHttpDelivery(httpEnabled: boolean, origin?: string) {
+    const nextOrigin = origin && origin.trim() ? origin.trim() : this.origin;
+    const nextSettings: FipsHostingSettings = {
+      ...this.settings,
+      httpEnabled,
+    };
+    const change = this.writes.then(async () => {
+      this.origin = nextOrigin;
+      const path = join(this.directory, "settings.json");
+      await writeFile(
+        path + ".tmp",
+        JSON.stringify(nextSettings, null, 2) + "\n",
+        { mode: 0o600 },
+      );
+      await rename(path + ".tmp", path);
+      await this.apply(nextSettings);
+    });
+    this.writes = change.catch(() => {});
+    await change;
   }
   get httpEnabled() {
     return this.settings.httpEnabled;
@@ -194,7 +224,7 @@ export class FipsHosting {
     }
     this.settings = settings;
     this.error = undefined;
-    if (settings.enabled && !this.runtime) {
+    if (settings.enabled && !this.runtime && this.start) {
       try {
         await mkdir(dirname(this.keyPath), { recursive: true });
         this.runtime = await this.start({
@@ -217,7 +247,18 @@ export class FipsHosting {
             rpcPort: 39019,
           },
         ]
-      : [];
+      : this.native && settings.enabled
+        ? [
+            {
+              peerId: `02${this.discovery.pubkey}`,
+              seedUrls: settings.seedUrls.length
+                ? settings.seedUrls
+                : ["wss://fips1.iris.to/fips"],
+              servicePort: 39018,
+              rpcPort: 39019,
+            },
+          ]
+        : [];
     await this.discovery.setDelivery({
       origin: this.origin,
       httpEnabled: settings.httpEnabled,
@@ -344,12 +385,118 @@ export class FipsHosting {
       }),
     };
   }
+  async statusAsync(nativeView?: NativeFipsView) {
+    const base = this.status();
+    if (!this.native) {
+      return {
+        engine: "native" as const,
+        ...base,
+      };
+    }
+    const native = nativeView ?? (await this.native.view());
+    const mappedState =
+      native.health.status === "online"
+        ? "connected"
+        : native.health.status === "starting"
+          ? "connecting"
+          : native.health.status === "degraded"
+            ? "degraded"
+            : "stopped";
+    return {
+      ...base,
+      ...native,
+      engine: "native" as const,
+      state: mappedState,
+      peerId: native.identity.fipsNpub ?? native.identity.npub,
+      connectedPeers: (native.telemetry?.uplinks ?? [])
+        .filter((u) => u.connected)
+        .map((u) => u.npub || u.address),
+      counters: {
+        blobLookups: native.telemetry?.datagram.requests ?? base.counters.blobLookups,
+        blobBytes: native.telemetry?.datagram.bytesSent ?? base.counters.blobBytes,
+        rpcRequests: native.telemetry?.rpc.requests ?? base.counters.rpcRequests,
+        websocket: base.counters.websocket,
+      },
+    };
+  }
   async handle(request: Request, peer?: string): Promise<Response | undefined> {
     const path = new URL(request.url).pathname;
     if (path === "/fips-status.json" && request.method === "GET")
-      return Response.json(this.status(), {
+      return Response.json(await this.statusAsync(), {
         headers: { "Cache-Control": "no-store" },
       });
+    if (
+      path === "/admin/fips/start" ||
+      path === "/admin/fips/stop" ||
+      path === "/admin/fips/restart" ||
+      path === "/admin/fips/config" ||
+      path === "/admin/fips/probe"
+    ) {
+      const json = (body: unknown, status = 200) =>
+        Response.json(body, {
+          status,
+          headers: { "Cache-Control": "no-store" },
+        });
+      if (!this.access(request, peer))
+        return unauthorizedResponse(this.access, request, peer, ADMIN_DENIED, true);
+      if (request.method !== "POST")
+        return json({ error: "Method not allowed" }, 405);
+      if (!isSameOriginMutation(this.access, request))
+        return json({ error: "Same-origin request required" }, 403);
+      if (!this.native) {
+        return json(
+          { error: "Native atlas-peer manager is not attached on this instance." },
+          501,
+        );
+      }
+      try {
+        if (path === "/admin/fips/start") {
+          const nativeView = await this.native.start();
+          return json(await this.statusAsync(nativeView));
+        }
+        if (path === "/admin/fips/stop") {
+          const nativeView = await this.native.stop();
+          return json(await this.statusAsync(nativeView));
+        }
+        if (path === "/admin/fips/restart") {
+          const nativeView = await this.native.restart();
+          return json(await this.statusAsync(nativeView));
+        }
+        if (path === "/admin/fips/probe") {
+          return json(await this.native.probe());
+        }
+        if (
+          request.headers
+            .get("Content-Type")
+            ?.split(";")[0]
+            ?.trim()
+            .toLowerCase() !== "application/json"
+        ) {
+          return json({ error: "Same-origin JSON request required" }, 403);
+        }
+        const body = (await request.json()) as Record<string, unknown>;
+        const nativeView = await this.native.updateConfig(body);
+        if (typeof body.enabled === "boolean" && body.enabled !== this.settings.enabled) {
+          await this.apply({ ...this.settings, enabled: body.enabled });
+        }
+        return json(await this.statusAsync(nativeView));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const sidecarErr = message.includes("ATLAS_FIPS_MODE=sidecar");
+        return json(
+          {
+            error: message,
+            ...(sidecarErr
+              ? {
+                  managedExternally: true,
+                  command: "sudo systemctl restart atlas-peer.service",
+                }
+              : {}),
+          },
+          sidecarErr ? 409 : 400,
+        );
+      }
+    }
     if (path === "/admin/fips/root-manifest") {
       if (!this.access(request, peer))
         return unauthorizedResponse(this.access, request, peer, ADMIN_DENIED, true);
@@ -406,7 +553,10 @@ export class FipsHosting {
     if (path !== "/admin/fips") return;
     if (!this.access(request, peer))
       return unauthorizedResponse(this.access, request, peer, ADMIN_DENIED, true);
-    if (request.method === "GET") return Response.json(this.status());
+    if (request.method === "GET")
+      return Response.json(await this.statusAsync(), {
+        headers: { "Cache-Control": "no-store" },
+      });
     if (
       request.method !== "POST" ||
       !isSameOriginMutation(this.access, request) ||
@@ -440,6 +590,7 @@ export class FipsHosting {
     this.closed = true;
     await this.writes;
     await this.runtime?.stop();
+    await this.native?.close();
   }
 }
 

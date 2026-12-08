@@ -89,6 +89,7 @@ export class HostedLibrary {
     )
       return new Response("Map not found", { status: 404 });
     const isPrivate = Boolean(this.mapAccess?.isPrivate(id));
+    const isFipsOnly = Boolean(!isPrivate && this.mapAccess?.isFipsOnly(id));
     const applyPrivateHeaders = (response: Response): Response => {
       if (!isPrivate || !this.mapAccess) return response;
       const existing: Record<string, string> = {};
@@ -110,6 +111,15 @@ export class HostedLibrary {
     const bypassPrivate =
       options.internalAdmin === true ||
       Boolean(options.remoteAddress?.startsWith("fips:"));
+    if (isFipsOnly && !bypassPrivate) {
+      return Response.json(
+        {
+          error:
+            "This map is configured for FIPS-only delivery. Use FIPS or change map exposure to FIPS + HTTPS.",
+        },
+        { status: 403, headers: { "Cache-Control": "no-store" } },
+      );
+    }
     if (isPrivate && !bypassPrivate && this.mapAccess) {
       const explicitAdmin = this.adminAccess?.authRequired
         ? this.adminAccess

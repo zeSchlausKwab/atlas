@@ -1,0 +1,63 @@
+# Managed by Atlas bare-metal installer (deploy/install-ubuntu.sh)
+# Automatic Let's Encrypt HTTPS reverse proxy for {{ATLAS_PUBLIC_DOMAIN}}
+# Preserves Atlas v4 206 Partial Content byte ranges, CORS, SSE (/admin/events),
+# Nostr WebSocket (/nostr), and large archive uploads (/admin/imports).
+{{ATLAS_CADDY_GLOBAL_BLOCK}}
+{{ATLAS_PUBLIC_DOMAIN}} {
+    # Baseline transport & content-type hardening (no cross-origin admin leaks)
+    header {
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        -Server
+    }
+
+    # Compress HTML/JS/CSS/JSON/WASM only — NEVER compress .atlas packages,
+    # Range requests, or SSE event streams (preserves raw 206 Partial Content bytes)
+    @compressible {
+        not path *.atlas
+        not path /admin/events
+        not header Range *
+    }
+    encode @compressible zstd gzip
+
+    # Public metadata CORS fallback (atlas-server enforces per-map CORS on /maps/*
+    # and strict same-origin on /admin/*; '?' sets header only when upstream omits it)
+    @public_meta {
+        path /health /catalog /discovery
+    }
+    header @public_meta {
+        ?Access-Control-Allow-Origin "*"
+        ?Access-Control-Allow-Methods "GET, HEAD, OPTIONS"
+        ?Access-Control-Allow-Headers "Authorization, Content-Type, Range, If-Match, If-Range, If-None-Match"
+        ?Access-Control-Expose-Headers "Content-Range, Content-Length, ETag, Accept-Ranges"
+    }
+
+    # Advertise byte-range support on hosted .atlas v4 packages
+    @atlas_packages {
+        path /maps/*.atlas
+    }
+    header @atlas_packages {
+        ?Accept-Ranges "bytes"
+    }
+
+    # Allow multi-GB .atlas / MBTiles / GeoTIFF archive uploads in /host
+    request_body {
+        max_size 20GB
+    }
+
+    reverse_proxy 127.0.0.1:{{ATLAS_PORT}} {
+        # Stream 206 byte ranges and /admin/events SSE immediately without buffering
+        flush_interval -1
+
+        header_up Host {http.request.host}
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto {http.request.scheme}
+        header_up X-Forwarded-Host {http.request.host}
+
+        transport http {
+            dial_timeout 10s
+            response_header_timeout 120s
+        }
+    }
+}

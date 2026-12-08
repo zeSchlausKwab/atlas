@@ -10,7 +10,11 @@ export type AdminEventTopic =
   | "uploads"
   | "discovery"
   | "federation"
-  | "policy";
+  | "policy"
+  | "identity"
+  | "fips"
+  | "https"
+  | "storage";
 
 export interface AdminEventPayload {
   topic: AdminEventTopic;

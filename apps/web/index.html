@@ -3,9 +3,44 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <meta name="theme-color" content="#f4f7fb" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var s = JSON.parse(
+          localStorage.getItem("atlas-appearance-v1") || "null",
+        );
+        if (
+          s &&
+          s.mode !== "auto" &&
+          s.style &&
+          typeof s.style.background === "string" &&
+          /^#[0-9a-f]{6}$/i.test(s.style.background)
+        ) {
+          var bg = s.style.background;
+          var lum =
+            (0.2126 * parseInt(bg.slice(1, 3), 16) +
+              0.7152 * parseInt(bg.slice(3, 5), 16) +
+              0.0722 * parseInt(bg.slice(5, 7), 16)) /
+            255;
+          var scheme = lum < 0.22 ? "dark" : "light";
+          var m = document.querySelector('meta[name="color-scheme"]');
+          if (m) m.content = scheme;
+          document.documentElement.setAttribute("data-theme", scheme);
+        }
+      } catch (e) {}
+    </script>
+    <meta
+      name="theme-color"
+      content="#f4f7fb"
+      media="(prefers-color-scheme: light)"
+    />
+    <meta
+      name="theme-color"
+      content="#0d1520"
+      media="(prefers-color-scheme: dark)"
+    />
     <link rel="icon" type="image/svg+xml" href="/atlas-meridian.svg" />
-    <title>Atlas — a geographic format experiment</title>
+    <title>Atlas — Interactive Maps</title>
     <link rel="stylesheet" href="/tokens.css" />
     <link rel="stylesheet" href="/client.css" />
   </head>
@@ -31,7 +66,6 @@
             height="22" /></span
         >atlas<span class="brand-dot">.</span></a
       >
-      <span class="masthead-note">CLIENT DEMO · independent map consumer</span>
       <div class="masthead-right">
         <button
           id="toggle-inspector"
@@ -62,7 +96,6 @@
           rel="noopener"
           >Host console ↗</a
         >
-        <span class="prototype">PROTOTYPE 009</span>
         <a
           class="masthead-link"
           href="https://www.openstreetmap.org/copyright"
@@ -81,8 +114,7 @@
       >
         <div class="workspace-heading">
           <div>
-            <p class="eyebrow">ATLAS / FIELD TOOLS</p>
-            <h1>Map workspace.</h1>
+            <h1>Map workspace</h1>
           </div>
           <button
             id="close-sidebar"
@@ -110,8 +142,8 @@
             role="tab"
             data-tab="composer"
             aria-controls="panel-composer"
-            aria-selected="false"
-            tabindex="-1"
+            aria-selected="true"
+            tabindex="0"
           >
             Composer
           </button>
@@ -216,36 +248,14 @@
             data-panel="composer"
             aria-labelledby="tab-composer"
             tabindex="0"
-            hidden
           >
             <section class="client-composer">
               <p class="eyebrow">MANY SOURCES / ONE VIEW</p>
               <h2>Map sources.</h2>
-              <form id="server-form" class="host-field">
-                <label for="server-address"
-                  >HTTP discovery bootstrap (optional)</label
-                >
-                <input
-                  id="server-address"
-                  type="url"
-                  required
-                  placeholder="https://maps.example/"
-                />
-                <button type="submit" class="secondary-button">
-                  Connect to server
-                </button>
-              </form>
-              <p id="server-status" class="quiet" role="status">
-                Connecting to the map server…
-              </p>
-              <p class="section-copy">
-                Choose maps and the data each one supplies. Routes can cross
-                compatible chunks; nothing is downloaded in full.
-              </p>
               <div id="composition-single" hidden>
                 <p class="quiet">
-                  You are viewing one map. Open Map → Sources to combine the
-                  hosted maps.
+                  You are viewing one map. Open Map → Sources to combine hosted
+                  maps.
                 </p>
                 <a
                   id="compose-all"
@@ -255,154 +265,229 @@
                 >
               </div>
               <div id="composition-controls">
-                <div class="composition-rule">
-                  <label for="composition-transport">Map delivery</label>
-                  <select id="composition-transport">
-                    <option value="fips">FIPS · verified peer delivery</option>
-                    <option value="http">HTTP · explicit alternative</option>
-                  </select>
-                  <label
-                    ><input id="composition-http-fallback" type="checkbox" />Allow
-                    HTTP fallback for map reads</label
-                  >
-                  <p class="quiet">
-                    FIPS is the default. Only selected layers are read; server
-                    tools use the selected transport too.
-                  </p>
-                </div>
                 <div class="composition-actions">
-                  <button id="composition-fit">Fit selected</button
-                  ><button id="composition-share">Copy view link</button>
+                  <button id="composition-fit" type="button">
+                    Fit selected
+                  </button>
+                  <button id="composition-share" type="button">
+                    Copy view link
+                  </button>
+                  <label class="composition-outline-toggle"
+                    ><input id="composition-coverage" type="checkbox" checked />
+                    Coverage outlines</label
+                  >
                 </div>
                 <p id="composition-message" role="status" class="quiet">
-                  Reading signed Hashtree announcements…
+                  Loading available maps…
                 </p>
-                <div class="composition-rule">
-                  <p>
-                    <strong>Top source wins, per layer.</strong> Lower maps fill
-                    the remaining coverage. Use ↑ and ↓ to reorder source
-                    priority. Layers &amp; data choices apply to all sources.
-                  </p>
-                  <label
-                    ><input id="composition-coverage" type="checkbox" checked />
-                    Show coverage outlines</label
-                  >
-                </div>
                 <p id="composition-routing" role="status" class="quiet"></p>
-                <details class="composition-rule">
-                  <summary>Capability coverage</summary>
-                  <label
-                    >Capability<select id="composition-family"></select
-                  ></label>
-                  <button id="composition-check-coverage">
-                    Check current view
-                  </button>
-                  <p
-                    id="composition-coverage-report"
-                    role="status"
-                    class="quiet"
-                  >
-                    Inspect the selected maps at this view’s zoom. This checks
-                    archive scope, not route connectivity.
-                  </p>
-                </details>
                 <div id="composition-sources"></div>
-                <form id="composition-nostr-form" class="composition-rule">
-                  <label for="composition-relay">Discover through Nostr</label>
-                  <input
-                    id="composition-relay"
-                    type="url"
-                    placeholder="wss://relay.example"
-                    required
-                  />
-                  <label for="composition-publisher"
-                    >Publisher public key (hex)</label
-                  >
-                  <input
-                    id="composition-publisher"
-                    pattern="[a-f0-9]{64}"
-                    required
-                  />
-                  <button type="submit">Listen for maps</button>
-                </form>
-                <div
-                  class="composition-rule composer-hook-card composer-hook-discovery"
-                >
-                  <div class="composer-hook-head">
-                    <span class="composer-hook-badge badge-violet"
-                      >Discovery</span
-                    >
-                    <strong>Nearby community maps</strong>
-                  </div>
-                  <label
-                    class="composer-toggle-row"
-                    for="composer-discover-nearby"
-                  >
-                    <input id="composer-discover-nearby" type="checkbox" />
-                    <span>Discover community maps in current view</span>
-                  </label>
-                  <p id="composer-discover-status" role="status" class="quiet">
-                    Off · showing trusted &amp; configured sources only.
-                  </p>
-                </div>
-                <div
-                  class="composition-rule composer-hook-card composer-hook-blossom"
-                >
-                  <div class="composer-hook-head">
-                    <span class="composer-hook-badge badge-cyan">Blossom</span>
-                    <label for="composer-blossom-url"
-                      >Local Blossom mirror</label
-                    >
-                  </div>
-                  <div class="composer-hook-row">
-                    <input
-                      id="composer-blossom-url"
-                      type="url"
-                      placeholder="http://127.0.0.1:3000"
-                      autocomplete="off"
-                    />
-                    <button id="composer-blossom-save" type="button">
-                      Save
-                    </button>
-                  </div>
-                  <p id="composer-blossom-status" role="status" class="quiet">
-                    Optional local or offline blob mirror tried before remote
-                    peers.
-                  </p>
-                </div>
-                <div
-                  class="composition-rule composer-hook-card composer-hook-private"
-                >
-                  <div class="composer-hook-head">
-                    <span class="composer-hook-badge badge-coral">Private</span>
-                    <label for="composer-private-invite"
-                      >Private map invite or token</label
-                    >
-                  </div>
-                  <div class="composer-hook-row">
-                    <input
-                      id="composer-private-invite"
-                      type="text"
-                      placeholder="Paste invite JSON or atlas_tok_…"
-                      autocomplete="off"
-                      spellcheck="false"
-                    />
-                    <button id="composer-private-add" type="button">
-                      Add map
-                    </button>
-                  </div>
-                  <p id="composer-private-status" role="status" class="quiet">
-                    Connect to a private map using an invite descriptor or
-                    access token.
-                  </p>
-                </div>
-                <p class="quiet">
-                  Cross-map routing requires compatible OSM source revisions and
-                  routing contracts. Independently compiled maps can connect. 3D
-                  building extrusion works in both single-map and composed
-                  views. The host library can pack selected maps into one file.
-                </p>
               </div>
+              <details
+                id="connection-diagnostics"
+                class="connection-diagnostics"
+              >
+                <summary>Connection &amp; Diagnostics</summary>
+                <div class="connection-diagnostics-body">
+                  <form id="server-form" class="host-field">
+                    <label for="server-address"
+                      >HTTP discovery bootstrap (optional)</label
+                    >
+                    <input
+                      id="server-address"
+                      type="url"
+                      required
+                      placeholder="https://maps.example/"
+                    />
+                    <button type="submit" class="secondary-button">
+                      Connect to server
+                    </button>
+                  </form>
+                  <p id="server-status" class="quiet" role="status">
+                    Connecting to the map server…
+                  </p>
+                  <div class="composition-rule">
+                    <label for="composition-transport">Map delivery</label>
+                    <select id="composition-transport">
+                      <option value="fips">
+                        FIPS · verified peer delivery
+                      </option>
+                      <option value="http">HTTP · explicit alternative</option>
+                    </select>
+                    <label
+                      ><input
+                        id="composition-http-fallback"
+                        type="checkbox"
+                      />Allow HTTP fallback for map reads</label
+                    >
+                    <p class="quiet">
+                      Only selected layers are read; server tools use the
+                      selected transport too.
+                    </p>
+                  </div>
+                  <div class="composition-rule diagnostics-toggles">
+                    <span class="diagnostics-group-label"
+                      >Map overlays &amp; cache</span
+                    >
+                    <div class="transport-toggles">
+                      <label
+                        ><input id="tile-grid" type="checkbox" /> Tile
+                        boundaries</label
+                      >
+                      <label
+                        ><input id="cache-view" type="checkbox" /> Cache
+                        coverage</label
+                      >
+                      <label
+                        ><input id="offline" type="checkbox" /> Cache
+                        only</label
+                      >
+                    </div>
+                    <div id="cache-legend" class="cache-legend" hidden>
+                      <label
+                        >Inspect tile detail
+                        <select
+                          id="cache-depth"
+                          aria-label="Cache inspection depth"
+                        >
+                          <option value="0">Current zoom</option>
+                          <option value="1">1 level deeper</option>
+                          <option value="2" selected>2 levels deeper</option>
+                          <option value="3">3 levels deeper</option>
+                        </select></label
+                      >
+                      <span id="cache-detail-zoom"></span>
+                      <span class="cache-ramp" aria-hidden="true"></span>
+                      <span>0% → 100% cached</span>
+                      <p>
+                        Blue shows cached display geometry in memory or on disk.
+                        Dashed cells have incomplete directory information. ∅
+                        means no geometry. Inspection stops at each map’s
+                        available detail and does not download tiles.
+                      </p>
+                    </div>
+                  </div>
+                  <details class="composition-rule">
+                    <summary>Capability coverage</summary>
+                    <label
+                      >Capability<select id="composition-family"></select
+                    ></label>
+                    <button id="composition-check-coverage" type="button">
+                      Check current view
+                    </button>
+                    <p
+                      id="composition-coverage-report"
+                      role="status"
+                      class="quiet"
+                    >
+                      Inspect the selected maps at this view’s zoom. This checks
+                      archive scope, not route connectivity.
+                    </p>
+                  </details>
+                  <form id="composition-nostr-form" class="composition-rule">
+                    <label for="composition-relay">Discover through Nostr</label>
+                    <input
+                      id="composition-relay"
+                      type="url"
+                      placeholder="wss://relay.example"
+                      required
+                    />
+                    <label for="composition-publisher"
+                      >Publisher public key (hex)</label
+                    >
+                    <input
+                      id="composition-publisher"
+                      pattern="[a-f0-9]{64}"
+                      required
+                    />
+                    <button type="submit">Listen for maps</button>
+                  </form>
+                  <div
+                    class="composition-rule composer-hook-card composer-hook-discovery"
+                  >
+                    <div class="composer-hook-head">
+                      <span class="composer-hook-badge badge-violet"
+                        >Discovery</span
+                      >
+                      <strong>Nearby community maps</strong>
+                    </div>
+                    <label
+                      class="composer-toggle-row"
+                      for="composer-discover-nearby"
+                    >
+                      <input id="composer-discover-nearby" type="checkbox" />
+                      <span>Discover community maps in current view</span>
+                    </label>
+                    <p
+                      id="composer-discover-status"
+                      role="status"
+                      class="quiet"
+                    >
+                      Off · showing trusted &amp; configured sources only.
+                    </p>
+                  </div>
+                  <div
+                    class="composition-rule composer-hook-card composer-hook-blossom"
+                  >
+                    <div class="composer-hook-head">
+                      <span class="composer-hook-badge badge-cyan"
+                        >Blossom</span
+                      >
+                      <label for="composer-blossom-url"
+                        >Local Blossom mirror</label
+                      >
+                    </div>
+                    <div class="composer-hook-row">
+                      <input
+                        id="composer-blossom-url"
+                        type="url"
+                        placeholder="http://127.0.0.1:3000"
+                        autocomplete="off"
+                      />
+                      <button id="composer-blossom-save" type="button">
+                        Save
+                      </button>
+                    </div>
+                    <p id="composer-blossom-status" role="status" class="quiet">
+                      Optional local or offline blob mirror tried before remote
+                      peers.
+                    </p>
+                  </div>
+                  <div
+                    class="composition-rule composer-hook-card composer-hook-private"
+                  >
+                    <div class="composer-hook-head">
+                      <span class="composer-hook-badge badge-coral"
+                        >Private</span
+                      >
+                      <label for="composer-private-invite"
+                        >Private map invite or token</label
+                      >
+                    </div>
+                    <div class="composer-hook-row">
+                      <input
+                        id="composer-private-invite"
+                        type="text"
+                        placeholder="Paste invite JSON or atlas_tok_…"
+                        autocomplete="off"
+                        spellcheck="false"
+                      />
+                      <button id="composer-private-add" type="button">
+                        Add map
+                      </button>
+                    </div>
+                    <p id="composer-private-status" role="status" class="quiet">
+                      Connect to a private map using an invite descriptor or
+                      access token.
+                    </p>
+                  </div>
+                  <p class="quiet">
+                    Top source wins per layer; use ↑ and ↓ to reorder source
+                    priority. Cross-map routing works across compatible OSM
+                    revisions.
+                  </p>
+                </div>
+              </details>
             </section>
           </div>
           <div id="tool-panels">
@@ -984,28 +1069,54 @@
                   A different palette. A quieter street. Make this map your own.
                 </p>
                 <div class="style-presets" aria-label="Style presets">
-                  <button data-preset="paper" aria-pressed="true">
+                  <button
+                    type="button"
+                    class="preset-auto-button"
+                    data-preset="auto"
+                    aria-pressed="true"
+                  >
+                    <span
+                      class="preset-swatch swatch-auto"
+                      aria-hidden="true"
+                    ></span
+                    ><span class="preset-auto-label"
+                      >Match OS (Light · Paper)</span
+                    >
+                  </button>
+                  <button type="button" data-preset="paper" aria-pressed="true">
                     <span
                       class="preset-swatch swatch-paper"
                       aria-hidden="true"
                     ></span
                     >Paper
                   </button>
-                  <button data-preset="midnight" aria-pressed="false">
+                  <button
+                    type="button"
+                    data-preset="midnight"
+                    aria-pressed="false"
+                  >
                     <span
                       class="preset-swatch swatch-midnight"
                       aria-hidden="true"
                     ></span
                     >Midnight
                   </button>
-                  <button data-preset="alpine" aria-pressed="false">
+                  <button
+                    type="button"
+                    data-preset="alpine"
+                    aria-pressed="false"
+                  >
                     <span
                       class="preset-swatch swatch-alpine"
                       aria-hidden="true"
                     ></span
                     >Alpine Topo
                   </button>
-                  <button data-preset="blueprint" aria-pressed="false">
+                  <button
+                    type="button"
+                    data-preset="blueprint"
+                    aria-pressed="false"
+                  >
                     <span
                       class="preset-swatch swatch-blueprint"
                       aria-hidden="true"
@@ -1172,7 +1283,7 @@
                 <p id="style-status" class="style-note" role="status"></p>
               </section>
               <section class="scene-section" aria-labelledby="scene-title">
-                <p class="eyebrow">THE THIRD DIMENSION / EXPERIMENT 01</p>
+                <p class="eyebrow">3D BUILDINGS</p>
                 <h2 id="scene-title">Give the city depth.</h2>
                 <p class="style-intro">
                   Tilt the ground. Turn the city. Raise its footprints into
@@ -1466,10 +1577,6 @@
             </div>
           </div>
         </div>
-        <div class="sidebar-foot">
-          <span class="status-dot"></span
-          ><span>Selected data · many possibilities</span><span>v0.2</span>
-        </div>
         <div
           id="sidebar-resizer"
           class="sidebar-resizer"
@@ -1577,33 +1684,6 @@
             ><span id="ready-state">Opening</span>
           </div>
           <p id="transport-detail">Only the bytes needed for this view.</p>
-          <div class="transport-toggles">
-            <label
-              ><input id="tile-grid" type="checkbox" /> Tile boundaries</label
-            ><label
-              ><input id="cache-view" type="checkbox" /> Cache coverage</label
-            ><label><input id="offline" type="checkbox" /> Cache only</label>
-          </div>
-          <div id="cache-legend" class="cache-legend" hidden>
-            <label
-              >Inspect tile detail
-              <select id="cache-depth" aria-label="Cache inspection depth">
-                <option value="0">Current zoom</option>
-                <option value="1">1 level deeper</option>
-                <option value="2" selected>2 levels deeper</option>
-                <option value="3">3 levels deeper</option>
-              </select></label
-            >
-            <span id="cache-detail-zoom"></span>
-            <span class="cache-ramp" aria-hidden="true"></span
-            ><span>0% → 100% cached</span>
-            <p>
-              Blue shows cached display geometry in memory or on disk. Dashed
-              cells have incomplete directory information. ∅ means no geometry.
-              Inspection stops at each map’s available detail and does not
-              download tiles.
-            </p>
-          </div>
         </div>
         <div id="cache-paused" class="cache-paused" hidden>
           <p id="cache-purge-status" role="status"></p>
@@ -1618,10 +1698,6 @@
             >OpenStreetMap contributors</a
           >
           · ODbL
-        </div>
-        <div class="map-hint">
-          DRAG TO PAN <span>·</span> SCROLL / DBL-CLICK TO ZOOM <span>·</span> ⌘
-          / RIGHT-DRAG TO TILT
         </div>
       </section>
       <aside
@@ -1799,13 +1875,14 @@
           <p>Every fetched block is checked<br />against its SHA-256 hash.</p>
         </div>
         <details class="limitations">
-          <summary>What this prototype includes</summary>
+          <summary>About Atlas</summary>
           <p>
-            Vector and raster layers, Hashtree delivery, portable local files,
-            walking/cycling/driving routes, location and address search,
-            nearest-street lookup, retained boundaries and selectable source
-            geometry. Map tools and AI analysis can run on this device. Data
-            blocks are fetched on demand; capabilities depend on each package.
+            Verified vector and raster layers, peer-to-peer FIPS and HTTPS
+            delivery, portable local files, walking/cycling/driving routes,
+            location and address search, nearest-street lookup, retained
+            boundaries, and selectable source geometry. Map tools and AI
+            analysis can run on this device. Data blocks are fetched on demand;
+            capabilities depend on each package.
           </p>
         </details>
       </aside>
@@ -1822,7 +1899,6 @@
         ><span>CPU DRAW <b id="draw-stat">—</b></span
         ><span class="label-metric">NAMES <b id="labels-stat">—</b></span>
       </div>
-      <span class="footer-note">Geography, packaged.</span>
     </footer>
     <dialog
       id="purge-caches-dialog"

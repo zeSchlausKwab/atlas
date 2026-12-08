@@ -267,7 +267,7 @@ export async function createPreview(
   map.on("error", () =>
     status(
       world
-        ? "World preview could not load. Retry the preview or use the Britain rectangle."
+        ? "World preview could not load. Retry the preview or select a canonical z5 shard."
         : "Preview data could not load. Select the Atlas preview to use this dataset.",
     ),
   );

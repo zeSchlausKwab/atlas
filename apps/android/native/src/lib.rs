@@ -351,4 +351,7 @@ pub mod host_store;
 pub mod server;
 
 #[cfg(not(target_os = "android"))]
+pub mod telemetry;
+
+#[cfg(not(target_os = "android"))]
 pub mod uplinks;

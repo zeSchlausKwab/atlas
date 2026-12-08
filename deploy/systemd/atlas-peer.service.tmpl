@@ -1,0 +1,50 @@
+# Managed by Atlas bare-metal installer (deploy/install-ubuntu.sh)
+[Unit]
+Description=Atlas Native FIPS Mesh Peer (atlas-peer)
+Documentation=https://github.com/zeSchlausKwab/atlas
+Wants=network-online.target atlas.service
+After=network-online.target atlas.service
+
+[Service]
+Type=simple
+User={{ATLAS_USER}}
+Group={{ATLAS_GROUP}}
+WorkingDirectory={{ATLAS_INSTALL_DIR}}
+ExecStart={{ATLAS_PEER_BIN}} serve {{ATLAS_FIPS_TRANSPORT}} {{ATLAS_FIPS_BIND}} {{ATLAS_FIPS_VISIBLE}} {{ATLAS_DATA_DIR}}/fips \
+  --identity-key {{ATLAS_DATA_DIR}}/identity.key \
+  --host-data {{ATLAS_DATA_DIR}} \
+  --rpc-upstream http://127.0.0.1:{{ATLAS_PORT}} \
+  --status-file {{ATLAS_DATA_DIR}}/fips/native-status.json \
+  --server-profile {{ATLAS_DATA_DIR}}/server-profile.json \
+  --uplinks {{ATLAS_DATA_DIR}}/fips/uplinks.json
+ExecReload=/bin/kill -HUP $MAINPID
+
+# Process supervision & clean shutdown
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+KillSignal=SIGTERM
+KillMode=control-group
+
+# Filesystem & privilege hardening (read-only access to /var/lib/atlas, write only to /var/lib/atlas/fips)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths={{ATLAS_DATA_DIR}}/fips
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+UMask=0077
+
+# Resource limits (lean native Rust daemon)
+LimitNOFILE=65536
+MemoryHigh={{ATLAS_PEER_MEMORY_HIGH}}
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

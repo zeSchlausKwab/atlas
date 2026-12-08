@@ -18,6 +18,7 @@ use crate::{
         RPC_MAX_SERVER_ACTIVE, RpcRequest, RpcResponse, RpcUpstream, encode_rpc_response_payload,
         validate_rpc_request,
     },
+    telemetry::{PeerTelemetry, ServerProfile, SharedServerProfile},
 };
 use anyhow::{Context, Result, bail, ensure};
 use fips_core::FipsEndpoint;
@@ -41,16 +42,19 @@ const MAX_ACTIVE_RPC_CONNS: usize = 32;
 const V1_TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 const V2_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Sign a slice of map offers (preserving optional spatial Nostr tags) into a `kind:30064` catalog.
-pub fn signed_catalog_with_tags(
+/// Sign a slice of map offers (preserving optional spatial Nostr tags and optional server profile
+/// metadata) into a `kind:30064` catalog.
+pub fn signed_catalog_with_profile(
     offers: &[CatalogOffer],
     peer: &str,
     secret: [u8; 32],
+    server_profile: Option<&ServerProfile>,
 ) -> Result<(String, Vec<u8>)> {
     let secp = Secp256k1::new();
     let key = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&secret)?);
     let publisher = key.x_only_public_key().0.to_string();
     let time = now();
+    let server_json = server_profile.and_then(ServerProfile::to_catalog_json);
     let events: Vec<Event> = offers
         .iter()
         .map(|entry| -> Result<Event> {
@@ -111,14 +115,21 @@ pub fn signed_catalog_with_tags(
                     tags.push(extra.clone());
                 }
             }
+            let mut content = json!({
+                "version": 1,
+                "nativeProfile": "atlas-native-v1",
+                "map": offer
+            });
+            if let Some(ref srv) = server_json {
+                content["server"] = srv.clone();
+            }
             let mut event = Event {
                 id: String::new(),
                 pubkey: publisher.clone(),
                 created_at: time,
                 kind: 30064,
                 tags,
-                content: json!({"version":1,"nativeProfile":"atlas-native-v1","map":offer})
-                    .to_string(),
+                content: content.to_string(),
                 sig: String::new(),
             };
             let digest = event.digest()?;
@@ -130,6 +141,15 @@ pub fn signed_catalog_with_tags(
         })
         .collect::<Result<_>>()?;
     Ok((publisher, serde_json::to_vec(&events)?))
+}
+
+/// Sign a slice of map offers (preserving optional spatial Nostr tags) into a `kind:30064` catalog.
+pub fn signed_catalog_with_tags(
+    offers: &[CatalogOffer],
+    peer: &str,
+    secret: [u8; 32],
+) -> Result<(String, Vec<u8>)> {
+    signed_catalog_with_profile(offers, peer, secret, None)
 }
 
 pub fn signed_catalog(offers: &[Value], peer: &str, secret: [u8; 32]) -> Result<(String, Vec<u8>)> {
@@ -155,6 +175,8 @@ pub struct BlobServerConfig {
     pub static_catalog_payload: Vec<u8>,
     pub catalog_secret: [u8; 32],
     pub corrupt: bool,
+    pub server_profile: Option<SharedServerProfile>,
+    pub telemetry: Option<Arc<PeerTelemetry>>,
 }
 
 pub(crate) enum BlobSource {
@@ -254,6 +276,9 @@ async fn apply_blob_work_outcome(
                     resp.extend_from_slice(&[0x48, 0x01, if found { 1 } else { 0 }]);
                     resp.extend_from_slice(&(data.len() as u32).to_be_bytes());
                     resp.extend_from_slice(&data);
+                    if let Some(t) = &cfg.telemetry {
+                        t.record_blob_bytes_sent(resp.len());
+                    }
                     conn.write_queue.push(None, resp);
                     eprintln!(
                         "{}",
@@ -308,6 +333,9 @@ async fn apply_blob_work_outcome(
                         if !outcome.is_catalog {
                             conn.record_v2_blob_served(bytes.len());
                         }
+                        if let Some(t) = &cfg.telemetry {
+                            t.record_blob_bytes_sent(bytes.len());
+                        }
                         encode_mux_frame(req_id, BLOB_KIND_FOUND, &bytes)
                     }
                 }
@@ -339,8 +367,18 @@ pub(crate) fn load_blob_or_catalog(
             } else {
                 cfg.static_offers.clone()
             };
+            let profile = cfg
+                .server_profile
+                .as_ref()
+                .and_then(|p| p.read().ok().and_then(|g| g.clone()));
             Ok(Some(
-                signed_catalog_with_tags(&offers, peer_npub, cfg.catalog_secret)?.1,
+                signed_catalog_with_profile(
+                    &offers,
+                    peer_npub,
+                    cfg.catalog_secret,
+                    profile.as_ref(),
+                )?
+                .1,
             ))
         }
         BlobSource::Blob(requested) => {
@@ -407,6 +445,9 @@ pub async fn run_blob_server(
                 continue;
             };
             active.insert(id, BlobConnection::new(peer.pubkey().to_string()));
+            if let Some(t) = &cfg.telemetry {
+                t.set_blob_active_conns(active.len());
+            }
         }
 
         // 2. Drain any completed background disk/catalog lookups immediately.
@@ -462,6 +503,9 @@ pub async fn run_blob_server(
                                 "Unsupported native v1 resource request"
                             );
                             conn.v1_dispatched = true;
+                            if let Some(t) = &cfg.telemetry {
+                                t.record_blob_request();
+                            }
                             let hash_label = hex::encode(&req[4..]);
                             let source = if is_catalog {
                                 BlobSource::Catalog
@@ -523,6 +567,9 @@ pub async fn run_blob_server(
                                         continue;
                                     }
                                     let requested = hex::encode(&payload[1..33]);
+                                    if let Some(t) = &cfg.telemetry {
+                                        t.record_blob_request();
+                                    }
                                     let cancel_flag = Arc::new(AtomicBool::new(false));
                                     conn.active_v2.insert(hdr.req_id, cancel_flag.clone());
                                     let cfg_c = cfg.clone();
@@ -571,6 +618,9 @@ pub async fn run_blob_server(
                                         continue;
                                     }
                                     let cancel_flag = Arc::new(AtomicBool::new(false));
+                                    if let Some(t) = &cfg.telemetry {
+                                        t.record_blob_request();
+                                    }
                                     conn.active_v2.insert(hdr.req_id, cancel_flag.clone());
                                     let cfg_c = cfg.clone();
                                     let host_npub_c = host_npub.clone();
@@ -650,10 +700,15 @@ pub async fn run_blob_server(
                 }
             }
         }
-        for id in remove {
-            if let Some(mut conn) = active.remove(&id) {
-                conn.log_v2_closed();
-                conn.cancel_all();
+        if !remove.is_empty() {
+            for id in remove {
+                if let Some(mut conn) = active.remove(&id) {
+                    conn.log_v2_closed();
+                    conn.cancel_all();
+                }
+            }
+            if let Some(t) = &cfg.telemetry {
+                t.set_blob_active_conns(active.len());
             }
         }
 
@@ -682,6 +737,9 @@ pub async fn run_blob_server(
         conn.log_v2_closed();
         conn.cancel_all();
         let _ = tcp.abort(id).await;
+    }
+    if let Some(t) = &cfg.telemetry {
+        t.set_blob_active_conns(0);
     }
     Ok(())
 }
@@ -727,6 +785,18 @@ pub async fn run_rpc_server(
     rpc_port: u16,
     upstream: RpcUpstream,
     host_store: Arc<Mutex<HostStore>>,
+    shutdown: Arc<AtomicBool>,
+) -> Result<()> {
+    run_rpc_server_with_telemetry(endpoint, rpc_port, upstream, host_store, None, shutdown).await
+}
+
+/// Event-driven port 39019 Atlas FIPS RPC server with optional live `PeerTelemetry` counters.
+pub async fn run_rpc_server_with_telemetry(
+    endpoint: Arc<FipsEndpoint>,
+    rpc_port: u16,
+    upstream: RpcUpstream,
+    host_store: Arc<Mutex<HostStore>>,
+    telemetry: Option<Arc<PeerTelemetry>>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     let mut tcp = FipsTcpEndpoint::bind(
@@ -775,6 +845,11 @@ pub async fn run_rpc_server(
             }
             total_active_rpcs = total_active_rpcs.saturating_sub(1);
             conn.last_activity = Instant::now();
+            if outcome.response.status >= 400
+                && let Some(t) = &telemetry
+            {
+                t.record_rpc_error();
+            }
             eprintln!(
                 "{}",
                 json!({
@@ -822,9 +897,15 @@ pub async fn run_rpc_server(
                             conn.write_queue.cancel_req(hdr.req_id);
                         }
                         RPC_KIND_REQUEST => {
+                            if let Some(t) = &telemetry {
+                                t.record_rpc_request();
+                            }
                             if conn.active.contains_key(&hdr.req_id)
                                 || total_active_rpcs >= RPC_MAX_SERVER_ACTIVE
                             {
+                                if let Some(t) = &telemetry {
+                                    t.record_rpc_error();
+                                }
                                 let busy = RpcResponse::json_error(
                                     503,
                                     "FIPS server operation queue is full",
@@ -842,6 +923,9 @@ pub async fn run_rpc_server(
                             let req = match parsed {
                                 Ok(v) => v,
                                 Err(err) => {
+                                    if let Some(t) = &telemetry {
+                                        t.record_rpc_error();
+                                    }
                                     let bad = RpcResponse::json_error(400, err.to_string());
                                     enqueue_rpc_response(conn, hdr.req_id, &bad)?;
                                     continue;
@@ -922,6 +1006,10 @@ pub async fn run_rpc_server(
                 Ok(true) => remove.push(id),
                 Ok(false) => {}
                 Err(e) => {
+                    if let Some(t) = &telemetry {
+                        t.record_rpc_error();
+                        t.push_event("warn", format!("RPC client error: {e}"));
+                    }
                     eprintln!(
                         "{}",
                         json!({"stage": "rpc-client-error", "message": e.to_string()})
@@ -952,6 +1040,11 @@ pub async fn run_rpc_server(
                         if conn.active.remove(&outcome.req_id).is_some() {
                             total_active_rpcs = total_active_rpcs.saturating_sub(1);
                             conn.last_activity = Instant::now();
+                            if outcome.response.status >= 400
+                                && let Some(t) = &telemetry
+                            {
+                                t.record_rpc_error();
+                            }
                             eprintln!(
                                 "{}",
                                 json!({
@@ -1264,6 +1357,8 @@ mod tests {
             static_catalog_payload: Vec::new(),
             catalog_secret: server_secret,
             corrupt: false,
+            server_profile: None,
+            telemetry: None,
         };
         let blob_task = tokio::spawn(run_blob_server(
             server_endpoint.clone(),
@@ -1529,5 +1624,218 @@ mod tests {
             v2.v2_closed_summary(),
             Some(json!({"stage": "v2-closed", "blobs": 2, "bytes": 20480}))
         );
+    }
+
+    #[tokio::test]
+    async fn server_profile_catalog_embedding_live_reload_and_rpc_telemetry() {
+        let dir = std::env::temp_dir().join(format!(
+            "atlas-srv-profile-tel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for p in ["hashtree", "hosted", "fips"] {
+            std::fs::create_dir_all(dir.join(p)).unwrap();
+        }
+        std::fs::write(dir.join("fips/settings.json"), r#"{"enabled":true}"#).unwrap();
+
+        let blob = vec![0x5a; 20_000];
+        let (public_root, _) = write_host_map(&dir, PUBLIC_ID, "Alpine Node Map", &[(&blob, false)], true);
+
+        // Verify signed_catalog_with_profile embeds "server" cleanly and omits it when None.
+        let secret = [51u8; 32];
+        let mut store_check = HostStore::open(&dir).unwrap();
+        let offers = store_check.catalog_offers_for_peer(None);
+        let initial_profile = ServerProfile {
+            name: Some("Alpine Host".into()),
+            image: Some("https://maps.example.com/alpine.png".into()),
+            description: Some("European v4 mirror".into()),
+            website: Some("https://maps.example.com".into()),
+            region: Some("eu-central".into()),
+        };
+        let (pub_hex, with_srv_bytes) =
+            signed_catalog_with_profile(&offers, "npub1peer", secret, Some(&initial_profile))
+                .unwrap();
+        let policy_with = Policy::discover(&with_srv_bytes, &pub_hex, "npub1peer", now()).unwrap();
+        let srv = policy_with.server.as_ref().expect("embedded server profile");
+        assert_eq!(srv["name"], "Alpine Host");
+        assert_eq!(srv["image"], "https://maps.example.com/alpine.png");
+        assert_eq!(srv["description"], "European v4 mirror");
+        assert_eq!(srv["website"], "https://maps.example.com");
+        assert_eq!(srv["region"], "eu-central");
+
+        let (_, without_srv_bytes) =
+            signed_catalog_with_profile(&offers, "npub1peer", secret, None).unwrap();
+        let policy_without =
+            Policy::discover(&without_srv_bytes, &pub_hex, "npub1peer", now()).unwrap();
+        assert_eq!(policy_without.server, None);
+
+        // Now verify live server profile reload over a single persistent v2 connection
+        // AND real RPC request/error counters via run_rpc_server_with_telemetry!
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = http_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    if sock.read(&mut buf).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let body = r#"{"version":1,"operations":["search"]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let probe_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fips_bind = probe_sock.local_addr().unwrap().to_string();
+        drop(probe_sock);
+
+        let server_ep = Arc::new(
+            FipsEndpoint::builder()
+                .config(config("tcp", Some(&fips_bind)).unwrap())
+                .identity_nsec(hex::encode(secret))
+                .without_system_tun()
+                .bind()
+                .await
+                .unwrap(),
+        );
+        let server_npub = server_ep.npub().to_string();
+
+        let shared_profile: SharedServerProfile =
+            Arc::new(std::sync::RwLock::new(Some(initial_profile)));
+        let telemetry = Arc::new(PeerTelemetry::default());
+        let store = Arc::new(Mutex::new(HostStore::open(&dir).unwrap()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let blob_cfg = BlobServerConfig {
+            service_port: SERVICE_PORT,
+            directory: dir.clone(),
+            transport_label: "tcp".into(),
+            host_store: Some(store.clone()),
+            static_offers: Vec::new(),
+            static_catalog_hash: String::new(),
+            static_catalog_payload: Vec::new(),
+            catalog_secret: secret,
+            corrupt: false,
+            server_profile: Some(shared_profile.clone()),
+            telemetry: Some(telemetry.clone()),
+        };
+        let blob_task = tokio::spawn(run_blob_server(
+            server_ep.clone(),
+            blob_cfg,
+            shutdown.clone(),
+        ));
+        let upstream = RpcUpstream::parse(&format!("http://{http_addr}")).unwrap();
+        let rpc_task = tokio::spawn(run_rpc_server_with_telemetry(
+            server_ep.clone(),
+            FIPS_RPC_PORT,
+            upstream,
+            store,
+            Some(telemetry.clone()),
+            shutdown.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let settings = Settings {
+            transport: "tcp".into(),
+            address: String::new(),
+            peer: server_npub.clone(),
+            catalog: String::new(),
+            publisher: String::new(),
+            bootstrap: Some(crate::atlas::Bootstrap {
+                peer: server_npub.clone(),
+                address: fips_bind,
+            }),
+        };
+        let cancel = AtomicBool::new(false);
+        let mut link = Link::open(&settings, &cancel, &mut |_| {}).await.unwrap();
+        let mut v2 = link.open_v2_session(&cancel).await.unwrap();
+
+        let cat1 = v2.catalog(&cancel).await.unwrap();
+        let p1 = Policy::discover(
+            &cat1,
+            &settings.trusted_publisher().unwrap(),
+            &settings.peer,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(p1.server.as_ref().unwrap()["name"], "Alpine Host");
+
+        // Live-update profile without dropping the active v2 session!
+        *shared_profile.write().unwrap() = Some(ServerProfile {
+            name: Some("Danube Reloaded".into()),
+            image: None,
+            description: Some("Updated live without restart".into()),
+            website: None,
+            region: Some("eu-west".into()),
+        });
+
+        let cat2 = v2.catalog(&cancel).await.unwrap();
+        let p2 = Policy::discover(
+            &cat2,
+            &settings.trusted_publisher().unwrap(),
+            &settings.peer,
+            now(),
+        )
+        .unwrap();
+        assert_eq!(p2.server.as_ref().unwrap()["name"], "Danube Reloaded");
+        assert_eq!(p2.server.as_ref().unwrap()["region"], "eu-west");
+        assert!(telemetry.blob_requests() >= 2);
+        assert!(telemetry.blob_bytes_sent() >= (cat1.len() + cat2.len()) as u64);
+        v2.close().await;
+
+        // Exercise RPC success (200) and error (404 unknown root) and check atomic counters.
+        let mut rpc = FipsRpcClient::open(link.endpoint(), link.peer(), Duration::from_secs(10))
+            .await
+            .unwrap();
+        let ok_resp = rpc
+            .request(
+                RpcRequest {
+                    root: public_root,
+                    path: "capabilities".into(),
+                    method: "GET".into(),
+                    body: None,
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status, 200);
+        let err_resp = rpc
+            .request(
+                RpcRequest {
+                    root: "99".repeat(32),
+                    path: "capabilities".into(),
+                    method: "GET".into(),
+                    body: None,
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(err_resp.status, 404);
+        let rpc_stats = telemetry.rpc_snapshot();
+        assert_eq!(rpc_stats.port, FIPS_RPC_PORT);
+        assert_eq!(rpc_stats.requests, 2);
+        assert_eq!(rpc_stats.errors, 1);
+
+        rpc.close().await;
+        link.close().await;
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = server_ep.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), blob_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), rpc_task).await;
+        http_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

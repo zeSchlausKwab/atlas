@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { mkdir, readdir, rename, rm, stat, statfs } from "node:fs/promises";
+import { lstat, mkdir, readdir, rename, rm, stat, statfs } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileHash } from "../../cli/src/source";
@@ -32,6 +32,59 @@ export interface PreparedLease {
   lease: LeaseMode;
   release(): void;
 }
+export interface ScratchStoreEntrySummary {
+  id: string;
+  stage?: string;
+  bytes: number;
+  locked: boolean;
+  protected: boolean;
+  createdAt?: string;
+}
+
+export interface ScratchStoreInspection {
+  root: string;
+  totalBytes: number;
+  prunableBytes: number;
+  protectedBytes: number;
+  entries: ScratchStoreEntrySummary[];
+}
+
+export interface ScratchPruneResult {
+  prunedBytes: number;
+  prunedEntries: number;
+  skippedProtected: number;
+}
+
+export async function directorySizeBytes(
+  dirPath: string,
+  excludeNames?: ReadonlySet<string>,
+): Promise<number> {
+  let total = 0;
+  let items: string[];
+  try {
+    items = await readdir(dirPath);
+  } catch {
+    return 0;
+  }
+  for (const name of items) {
+    if (excludeNames?.has(name)) continue;
+    const full = join(dirPath, name);
+    try {
+      const st = await lstat(full);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        total += await directorySizeBytes(full);
+      } else if (st.isFile()) {
+        total += st.size;
+      }
+    } catch {
+      /* Ignore concurrently removed files. */
+    }
+  }
+  return total;
+}
+
+const LEASE_FILES = new Set(["lease.sqlite", "lease.sqlite-journal"]);
 const digest = /^[a-f0-9]{64}$/;
 function canonical(value: Json): string {
   if (value === null || typeof value !== "object") {
@@ -365,5 +418,138 @@ export class PreparationStore {
     } finally {
       lease.release();
     }
+  }
+  /** Non-blocking probe checking whether another process currently holds a shared or exclusive lease on `id`. */
+  private async isEntryLocked(id: string): Promise<boolean> {
+    const dbPath = join(this.directory(id), "lease.sqlite");
+    if (!(await Bun.file(dbPath).exists())) return false;
+    const db = new Database(dbPath);
+    try {
+      db.run("PRAGMA busy_timeout=0;");
+      db.run("BEGIN EXCLUSIVE");
+      db.run("ROLLBACK");
+      return false;
+    } catch (error) {
+      try {
+        db.run("ROLLBACK");
+      } catch {}
+      return /locked|busy/i.test(String(error));
+    } finally {
+      db.close();
+    }
+  }
+  /** Inspect `.osm-preparation` scratch entries, distinguishing active/protected vs prunable bytes. */
+  async inspectScratch(
+    options: { keepIds?: ReadonlySet<string> } = {},
+  ): Promise<ScratchStoreInspection> {
+    const names = await readdir(this.root).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      },
+    );
+    const entries: ScratchStoreEntrySummary[] = [];
+    let totalBytes = 0;
+    let prunableBytes = 0;
+    let protectedBytes = 0;
+
+    for (const id of names.sort().filter((name) => digest.test(name))) {
+      const dir = this.directory(id);
+      const bytes = await directorySizeBytes(dir, LEASE_FILES);
+      if (bytes === 0) continue;
+      const locked = await this.isEntryLocked(id);
+      const isProtected = locked || Boolean(options.keepIds?.has(id));
+      let stage: string | undefined;
+      let createdAt: string | undefined;
+      try {
+        const receipt = await Bun.file(join(dir, "receipt.json")).json();
+        if (typeof receipt?.recipe?.stage === "string") {
+          stage = receipt.recipe.stage;
+        }
+        if (typeof receipt?.createdAt === "string") {
+          createdAt = receipt.createdAt;
+        }
+      } catch {
+        /* Unfinished/work-only entry has no receipt.json yet. */
+      }
+      entries.push({
+        id,
+        ...(stage ? { stage } : {}),
+        bytes,
+        locked,
+        protected: isProtected,
+        ...(createdAt ? { createdAt } : {}),
+      });
+      totalBytes += bytes;
+      if (isProtected) protectedBytes += bytes;
+      else prunableBytes += bytes;
+    }
+
+    return {
+      root: this.root,
+      totalBytes,
+      prunableBytes,
+      protectedBytes,
+      entries,
+    };
+  }
+  /** Safely prune unused `.osm-preparation` scratch entries while NEVER touching locked or protected entries. */
+  async pruneUnused(
+    options: { keepIds?: ReadonlySet<string> } = {},
+  ): Promise<ScratchPruneResult> {
+    const names = await readdir(this.root).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      },
+    );
+    let prunedBytes = 0;
+    let prunedEntries = 0;
+    let skippedProtected = 0;
+
+    for (const id of names.sort().filter((name) => digest.test(name))) {
+      const dir = this.directory(id);
+      const bytes = await directorySizeBytes(dir, LEASE_FILES);
+      if (bytes === 0) continue;
+      if (options.keepIds?.has(id)) {
+        skippedProtected++;
+        continue;
+      }
+      let lease: InternalLease | undefined;
+      try {
+        lease = await this.lock(
+          id,
+          "exclusive",
+          new AbortController().signal,
+          false,
+          () => {},
+        );
+      } catch {
+        // Actively held by a running build; never touch it.
+        skippedProtected++;
+        continue;
+      }
+      try {
+        const currentBytes = await directorySizeBytes(
+          lease.directory,
+          LEASE_FILES,
+        );
+        for (const name of await readdir(lease.directory)) {
+          if (LEASE_FILES.has(name)) continue;
+          await rm(join(lease.directory, name), {
+            force: true,
+            recursive: true,
+          });
+        }
+        if (currentBytes > 0) {
+          prunedBytes += currentBytes;
+          prunedEntries++;
+        }
+      } finally {
+        lease.release();
+      }
+    }
+
+    return { prunedBytes, prunedEntries, skippedProtected };
   }
 }

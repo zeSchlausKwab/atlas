@@ -1,0 +1,1251 @@
+import type { MapLayer, TransportMode } from "../../../packages/format/src/index";
+import type { FeatureKind } from "../../../packages/features/src/index";
+import type { Polygon } from "../../../packages/offline/src/geometry";
+import {
+  isCanonicalZ5ShardId,
+  shardPolygon,
+  shardsForBounds,
+} from "../../../packages/provisioning/src/shards";
+import type { SourceJob } from "../../../packages/provisioning/src/source-cache";
+import {
+  apiJson,
+  copyToClipboard,
+  createEl,
+  type CoverageCell,
+  type NetworkCoverageResponse,
+  type PreparationsPayload,
+} from "./host-api";
+import { storageSize } from "./host-budget";
+import { patchKeyedList, setText } from "./host-dom";
+import { createPreview, type HostPreview } from "./host-preview";
+import {
+  openActivityDrawer,
+  publishActivityGroup,
+  switchTab,
+  type DrawerHandle,
+} from "./host-shell";
+import { storageRequest } from "./host-storage";
+import { reportHostError, reportHostNotice } from "./host-toast";
+import {
+  buildCogImportCommand,
+  buildDemImportCommand,
+  buildGtfsImportCommand,
+  buildPoiImportCommand,
+  describeCanonicalZ5Shard,
+} from "./host-v4-helpers";
+import type { ValidationController } from "./host-validation";
+
+export type CreateTemplateId =
+  | "world-overview"
+  | "world-geometry"
+  | "regional-nav"
+  | "regional-full"
+  | "optional-upload";
+
+export type SourceMode = "compile" | "mirror";
+type AreaPickMode = "shard" | "rect" | "polygon";
+
+const CONTINENT_ESTIMATES: Record<string, string> = {
+  all: "All Inhabited · ~270 shards · ~100 GiB",
+  europe: "Europe · ~35 GiB",
+  "north-america": "North America · ~24 GiB",
+  asia: "Asia · ~25 GiB",
+  "south-america": "South America · ~8 GiB",
+  africa: "Africa · ~7 GiB",
+  oceania: "Oceania · ~3 GiB",
+};
+
+const TEMPLATE_DEFAULTS: Record<
+  Exclude<CreateTemplateId, "optional-upload">,
+  {
+    minZoom: number;
+    maxZoom: number;
+    ocean: boolean;
+    props: Record<string, boolean>;
+  }
+> = {
+  "world-overview": {
+    minZoom: 0,
+    maxZoom: 6,
+    ocean: false,
+    props: {
+      "layer-land": true,
+      "layer-water": true,
+      "layer-roads": false,
+      "layer-railways": false,
+      "layer-buildings": false,
+      "layer-peaks": false,
+      places: true,
+      streets: false,
+      pois: false,
+      search: false,
+      reverse: false,
+      "query-peaks": false,
+      "profile-walking": false,
+      "profile-cycling": false,
+      "profile-driving": false,
+      "ai-scene": false,
+      "feature-boundaries": true,
+      "feature-objects": false,
+    },
+  },
+  "world-geometry": {
+    minZoom: 5,
+    maxZoom: 16,
+    ocean: false,
+    props: {
+      "layer-land": true,
+      "layer-water": true,
+      "layer-roads": true,
+      "layer-railways": true,
+      "layer-buildings": true,
+      "layer-peaks": true,
+      places: true,
+      streets: true,
+      pois: true,
+      search: false,
+      reverse: false,
+      "query-peaks": false,
+      "profile-walking": false,
+      "profile-cycling": false,
+      "profile-driving": false,
+      "ai-scene": false,
+      "feature-boundaries": false,
+      "feature-objects": false,
+    },
+  },
+  "regional-nav": {
+    minZoom: 5,
+    maxZoom: 16,
+    ocean: false,
+    props: {
+      "layer-land": true,
+      "layer-water": true,
+      "layer-roads": true,
+      "layer-railways": true,
+      "layer-buildings": true,
+      "layer-peaks": true,
+      places: true,
+      streets: true,
+      pois: true,
+      search: true,
+      reverse: true,
+      "query-peaks": true,
+      "profile-walking": true,
+      "profile-cycling": true,
+      "profile-driving": true,
+      "ai-scene": false,
+      "feature-boundaries": false,
+      "feature-objects": false,
+    },
+  },
+  "regional-full": {
+    minZoom: 5,
+    maxZoom: 16,
+    ocean: false,
+    props: {
+      "layer-land": true,
+      "layer-water": true,
+      "layer-roads": true,
+      "layer-railways": true,
+      "layer-buildings": true,
+      "layer-peaks": true,
+      places: true,
+      streets: true,
+      pois: true,
+      search: true,
+      reverse: true,
+      "query-peaks": true,
+      "profile-walking": true,
+      "profile-cycling": true,
+      "profile-driving": true,
+      "ai-scene": true,
+      "feature-boundaries": true,
+      "feature-objects": true,
+    },
+  },
+};
+
+export function createBuilderController(options: {
+  validation: ValidationController;
+  sourcesDrawer: DrawerHandle;
+  refreshPreparations: () => Promise<void>;
+}) {
+  let activeTemplate: CreateTemplateId = "regional-nav";
+  let sourceMode: SourceMode = "compile";
+  let selectedContinent = "europe";
+  let pickMode: AreaPickMode = "shard";
+  let selectedShard: string | null = "z5/17/11";
+  let points: Polygon = shardPolygon(5, 17, 11);
+  let closed = true;
+  let rectCorner: [number, number] | null = null;
+  let preview: HostPreview | undefined;
+  let previewInitialized = false;
+  let coverageData: NetworkCoverageResponse | null = null;
+  let cachedSources: NonNullable<PreparationsPayload["cachedSources"]> = [];
+  let sourcePlanInspect: { id: string; name: string; bytes: number } | null =
+    null;
+
+  const templateButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>("[data-template]"),
+  );
+  const sourceModeButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>("[data-source-mode]"),
+  );
+  const continentButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>("[data-continent]"),
+  );
+
+  const buildForm = document.getElementById(
+    "create-build-form",
+  ) as HTMLFormElement | null;
+  const optionalPanel = document.getElementById("create-optional-panel");
+  const worldOverviewBox = document.getElementById("create-world-overview-box");
+  const continentBox = document.getElementById("create-continent-box");
+  const mirrorBox = document.getElementById("create-mirror-box");
+  const areaBox = document.getElementById("create-area-box");
+  const customizeDetails = document.getElementById(
+    "create-customize",
+  ) as HTMLDetailsElement | null;
+  const submitBtn = document.getElementById(
+    "create-submit-btn",
+  ) as HTMLButtonElement | null;
+  const buildMessage = document.getElementById("create-build-message");
+  const storageSummary = document.getElementById("create-storage-summary");
+  const continentEstimateEl = document.getElementById(
+    "create-continent-estimate",
+  );
+  const mirrorCountEl = document.getElementById("create-mirror-count");
+  const mirrorPeersEl = document.getElementById("create-mirror-peers");
+
+  const mapNameInput = document.getElementById(
+    "create-map-name",
+  ) as HTMLInputElement | null;
+  const worldNameInput = document.getElementById(
+    "create-world-name",
+  ) as HTMLInputElement | null;
+  const shardInput = document.getElementById(
+    "create-shard-input",
+  ) as HTMLInputElement | null;
+  const sourceSelect = document.getElementById(
+    "create-source-select",
+  ) as HTMLSelectElement | null;
+  const minZoomInput = document.getElementById(
+    "create-min-zoom",
+  ) as HTMLInputElement | null;
+  const maxZoomInput = document.getElementById(
+    "create-max-zoom",
+  ) as HTMLInputElement | null;
+  const paddingSelect = document.getElementById(
+    "create-padding",
+  ) as HTMLSelectElement | null;
+  const oceanToggle = document.getElementById(
+    "create-ocean-toggle",
+  ) as HTMLInputElement | null;
+  const autoPruneToggle = document.getElementById(
+    "create-auto-prune",
+  ) as HTMLInputElement | null;
+  const autoManifestToggle = document.getElementById(
+    "create-auto-manifest",
+  ) as HTMLInputElement | null;
+
+  const modeShardBtn = document.getElementById("create-mode-shard");
+  const modeRectBtn = document.getElementById("create-mode-rect");
+  const modePolyBtn = document.getElementById("create-mode-poly");
+  const areaFitBtn = document.getElementById("create-area-fit");
+  const areaClearBtn = document.getElementById("create-area-clear");
+  const previewContainer = document.getElementById("create-map-preview");
+  const previewStatusEl = document.getElementById("create-preview-status");
+  const previewProvider = document.getElementById(
+    "create-preview-provider",
+  ) as HTMLSelectElement | null;
+
+  function applyTemplateDefaults(template: CreateTemplateId) {
+    if (template === "optional-upload") return;
+    const def = TEMPLATE_DEFAULTS[template];
+    if (minZoomInput) minZoomInput.value = String(def.minZoom);
+    if (maxZoomInput) maxZoomInput.value = String(def.maxZoom);
+    if (oceanToggle) oceanToggle.checked = def.ocean;
+    for (const [key, checked] of Object.entries(def.props)) {
+      const cb = document.querySelector<HTMLInputElement>(
+        `input[data-prop="${key}"]`,
+      );
+      if (cb) cb.checked = checked;
+    }
+  }
+
+  function mirrorableCells(): CoverageCell[] {
+    return (coverageData?.cells ?? []).filter(
+      (c) => c.canMirror && !c.localHosted,
+    );
+  }
+
+  function updateMirrorSummary() {
+    const mirrorable = mirrorableCells();
+    if (mirrorCountEl) {
+      mirrorCountEl.hidden = mirrorable.length === 0;
+      setText(mirrorCountEl, `${mirrorable.length} peers`);
+    }
+    if (!mirrorPeersEl) return;
+    if (selectedShard) {
+      const cell = coverageData?.cells?.find((c) => c.shard === selectedShard);
+      if (cell && cell.canMirror) {
+        const names = cell.hosters
+          .filter((h) => !h.local)
+          .map((h) => h.name || h.npub.slice(0, 12))
+          .slice(0, 3)
+          .join(", ");
+        setText(
+          mirrorPeersEl,
+          `Shard ${selectedShard} (${cell.label}) available from ${cell.hosterCount} ${cell.hosterCount === 1 ? "hoster" : "hosters"}${names ? `: ${names}` : ""}.`,
+        );
+        return;
+      }
+      setText(
+        mirrorPeersEl,
+        `No remote peer currently offers ${selectedShard}. Switch to "Compile from OSM PBF" or pick a shard offered on Network & Contribute.`,
+      );
+    } else if (activeTemplate === "world-geometry") {
+      const scopeCells = mirrorable.filter(
+        (c) => selectedContinent === "all" || c.continent === selectedContinent,
+      );
+      setText(
+        mirrorPeersEl,
+        `${scopeCells.length} canonical z5 shards in ${selectedContinent === "all" ? "all continents" : selectedContinent} can be mirrored immediately via Merkle Delta-Sync.`,
+      );
+    } else {
+      setText(
+        mirrorPeersEl,
+        mirrorable.length
+          ? `${mirrorable.length} canonical z5 shards available for instant Merkle Delta-Sync mirroring.`
+          : "No remote mirror peers discovered yet. You can compile from OSM PBF now.",
+      );
+    }
+  }
+
+  function syncViewState() {
+    const isOptional = activeTemplate === "optional-upload";
+    const isWorldOverview = activeTemplate === "world-overview";
+    const isContinent = activeTemplate === "world-geometry";
+    const isRegional =
+      activeTemplate === "regional-nav" || activeTemplate === "regional-full";
+
+    for (const btn of templateButtons) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.template === activeTemplate));
+    }
+    for (const btn of sourceModeButtons) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.sourceMode === sourceMode));
+    }
+    for (const btn of continentButtons) {
+      btn.setAttribute(
+        "aria-pressed",
+        String(btn.dataset.continent === selectedContinent),
+      );
+    }
+
+    if (buildForm) buildForm.hidden = isOptional;
+    if (optionalPanel) optionalPanel.hidden = !isOptional;
+    if (worldOverviewBox) worldOverviewBox.hidden = !isWorldOverview;
+    if (continentBox) continentBox.hidden = !isContinent;
+    if (areaBox) areaBox.hidden = !isRegional;
+    if (mirrorBox) mirrorBox.hidden = isOptional || sourceMode !== "mirror";
+    if (customizeDetails) customizeDetails.hidden = isOptional || isWorldOverview;
+
+    if (continentEstimateEl) {
+      const match = coverageData?.continents?.find(
+        (c) => c.id === selectedContinent,
+      );
+      if (match?.estimatedGeometryBytes) {
+        setText(
+          continentEstimateEl,
+          `${match.label ?? match.name ?? selectedContinent} · ${match.totalCells ?? "?"} shards · ~${storageSize(match.estimatedGeometryBytes)}`,
+        );
+      } else {
+        setText(
+          continentEstimateEl,
+          CONTINENT_ESTIMATES[selectedContinent] ?? selectedContinent,
+        );
+      }
+    }
+
+    if (submitBtn) {
+      if (sourceMode === "mirror") {
+        submitBtn.textContent = isContinent
+          ? "Mirror Continent Shards"
+          : "Mirror Selected Shard";
+      } else if (isWorldOverview) {
+        submitBtn.textContent = "Queue World Overview";
+      } else if (isContinent) {
+        submitBtn.textContent = "Queue Continent Batch";
+      } else {
+        submitBtn.textContent = "Queue Build";
+      }
+    }
+
+    updateMirrorSummary();
+    if (isRegional && previewInitialized) {
+      requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+    }
+  }
+
+  function applyShardSelection(shard: string, fit = true) {
+    const desc = describeCanonicalZ5Shard(shard);
+    if (!desc) return;
+    selectedShard = desc.shard;
+    points = desc.polygon;
+    closed = true;
+    rectCorner = null;
+    if (shardInput) shardInput.value = desc.shard;
+    if (mapNameInput) {
+      mapNameInput.value = desc.preset
+        ? `${desc.preset.title} (${desc.shard})`
+        : `Shard ${desc.shard}`;
+    }
+    setText(
+      document.getElementById("create-area-summary"),
+      `${desc.shard} · ${desc.boundsText} · ${desc.contractText}`,
+    );
+    preview?.selection(points, true);
+    if (fit) preview?.fitArea(desc.bounds);
+    updateMirrorSummary();
+  }
+
+  function setPickMode(next: AreaPickMode) {
+    pickMode = next;
+    rectCorner = null;
+    modeShardBtn?.setAttribute("aria-pressed", String(next === "shard"));
+    modeRectBtn?.setAttribute("aria-pressed", String(next === "rect"));
+    modePolyBtn?.setAttribute("aria-pressed", String(next === "polygon"));
+    preview?.picking(true);
+    setText(
+      previewStatusEl,
+      next === "shard"
+        ? "Click anywhere on the map to snap to a canonical z5 shard."
+        : next === "rect"
+          ? "Click two opposite corners to draw a rectangle."
+          : "Click corners to trace a polygon; press Enter to close.",
+    );
+  }
+
+  async function initMapPreview() {
+    if (!previewContainer) return;
+    preview?.destroy();
+    preview = undefined;
+    previewInitialized = true;
+    const initialBounds: [number, number, number, number] = [5, 45, 20, 52];
+    try {
+      preview = await createPreview(
+        previewContainer,
+        previewProvider?.value ?? "openfreemap",
+        initialBounds,
+        (pos) => {
+          if (pickMode === "shard") {
+            const [lon, lat] = pos;
+            const hit = shardsForBounds([lon, lat, lon, lat], 5)[0];
+            if (hit) applyShardSelection(hit, false);
+          } else if (pickMode === "rect") {
+            if (!rectCorner) {
+              rectCorner = pos;
+              selectedShard = null;
+              if (shardInput) shardInput.value = "";
+              setText(previewStatusEl, "Click the opposite corner to finish rectangle.");
+            } else {
+              const w = Math.min(rectCorner[0], pos[0]);
+              const e = Math.max(rectCorner[0], pos[0]);
+              const s = Math.min(rectCorner[1], pos[1]);
+              const n = Math.max(rectCorner[1], pos[1]);
+              points = [
+                [w, s],
+                [e, s],
+                [e, n],
+                [w, n],
+              ];
+              closed = true;
+              rectCorner = null;
+              preview?.selection(points, true);
+              setText(
+                document.getElementById("create-area-summary"),
+                `Custom rectangle: ${w.toFixed(2)}° to ${e.toFixed(2)}°, ${s.toFixed(2)}° to ${n.toFixed(2)}°`,
+              );
+              setText(previewStatusEl, "Rectangle set. Click again to redraw.");
+            }
+          } else {
+            selectedShard = null;
+            if (shardInput) shardInput.value = "";
+            if (closed) {
+              points = [];
+              closed = false;
+            }
+            points.push(pos);
+            preview?.selection(points, false);
+            setText(
+              previewStatusEl,
+              `${points.length} ${points.length === 1 ? "vertex" : "vertices"} placed. Press Enter to close polygon.`,
+            );
+          }
+        },
+        () => {
+          if (pickMode === "polygon" && points.length >= 3) {
+            closed = true;
+            preview?.selection(points, true);
+            setText(previewStatusEl, `Polygon closed (${points.length} vertices).`);
+          }
+        },
+        () => {
+          rectCorner = null;
+          setText(previewStatusEl, "Drawing cancelled.");
+        },
+        (msg) => setText(previewStatusEl, msg),
+        true,
+      );
+      preview.picking(true);
+      if (points.length) {
+        preview.selection(points, closed);
+        if (selectedShard) {
+          const desc = describeCanonicalZ5Shard(selectedShard);
+          if (desc) preview.fitArea(desc.bounds);
+        }
+      }
+    } catch (err) {
+      setText(previewStatusEl, `Preview unavailable: ${String(err)}`);
+    }
+  }
+
+  function collectOverrides() {
+    const prop = (key: string) =>
+      Boolean(
+        document.querySelector<HTMLInputElement>(`input[data-prop="${key}"]`)
+          ?.checked,
+      );
+    const layers: MapLayer[] = [];
+    for (const l of [
+      "land",
+      "water",
+      "roads",
+      "railways",
+      "buildings",
+      "peaks",
+    ] as const) {
+      if (prop(`layer-${l}`)) layers.push(l);
+    }
+    const profiles: TransportMode[] = [];
+    for (const p of ["walking", "cycling", "driving"] as const) {
+      if (prop(`profile-${p}`)) profiles.push(p);
+    }
+    const featureKinds: FeatureKind[] = [];
+    if (prop("feature-boundaries")) featureKinds.push("boundaries");
+    if (prop("feature-objects")) featureKinds.push("objects");
+
+    return {
+      minZoom: Number(minZoomInput?.value ?? 5),
+      maxZoom: Number(maxZoomInput?.value ?? 16),
+      paddingCells: Number(paddingSelect?.value ?? 1),
+      layers,
+      profiles,
+      featureKinds,
+      placeNames: prop("places"),
+      streetNames: prop("streets"),
+      pois: prop("pois"),
+      search: prop("search"),
+      reverse: prop("reverse"),
+      peaks: prop("query-peaks"),
+      aiScene: prop("ai-scene"),
+    };
+  }
+
+  // Event listeners for template / mode / continent / area
+  for (const btn of templateButtons) {
+    btn.addEventListener("click", () => {
+      activeTemplate = btn.dataset.template as CreateTemplateId;
+      applyTemplateDefaults(activeTemplate);
+      syncViewState();
+    });
+  }
+
+  for (const btn of sourceModeButtons) {
+    btn.addEventListener("click", () => {
+      sourceMode = btn.dataset.sourceMode as SourceMode;
+      syncViewState();
+    });
+  }
+
+  for (const btn of continentButtons) {
+    btn.addEventListener("click", () => {
+      selectedContinent = btn.dataset.continent ?? "europe";
+      syncViewState();
+    });
+  }
+
+  for (const btn of document.querySelectorAll<HTMLButtonElement>(
+    "[data-quick-shard]",
+  )) {
+    btn.addEventListener("click", () => {
+      const shard = btn.dataset.quickShard;
+      if (shard) applyShardSelection(shard, true);
+    });
+  }
+
+  shardInput?.addEventListener("change", () => {
+    const raw = shardInput.value.trim();
+    if (isCanonicalZ5ShardId(raw)) {
+      applyShardSelection(raw, true);
+    }
+  });
+
+  modeShardBtn?.addEventListener("click", () => setPickMode("shard"));
+  modeRectBtn?.addEventListener("click", () => setPickMode("rect"));
+  modePolyBtn?.addEventListener("click", () => setPickMode("polygon"));
+  areaFitBtn?.addEventListener("click", () => preview?.fit());
+  areaClearBtn?.addEventListener("click", () => {
+    selectedShard = null;
+    points = [];
+    closed = false;
+    rectCorner = null;
+    if (shardInput) shardInput.value = "";
+    preview?.selection([], false);
+    setText(
+      document.getElementById("create-area-summary"),
+      "Area cleared. Click a z5 shard or draw a region.",
+    );
+  });
+  previewProvider?.addEventListener("change", () => {
+    void initMapPreview();
+  });
+
+  // Main build/mirror submission
+  buildForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!submitBtn || submitBtn.disabled) return;
+    if (!options.validation.validateForm(buildForm)) return;
+
+    const cachedValue = sourceSelect?.value ?? "";
+    const cachedSourceId = cachedValue.startsWith("cached:")
+      ? cachedValue.slice("cached:".length)
+      : undefined;
+    const includeOcean = Boolean(oceanToggle?.checked);
+    const autoPruneScratch = autoPruneToggle ? autoPruneToggle.checked : true;
+    const autoUpdateManifest = autoManifestToggle
+      ? autoManifestToggle.checked
+      : true;
+
+    submitBtn.disabled = true;
+    setText(buildMessage, "Submitting to server queue…");
+
+    try {
+      if (sourceMode === "mirror") {
+        const mirrorable = mirrorableCells();
+        const targetItems =
+          activeTemplate === "world-geometry"
+            ? mirrorable
+                .filter(
+                  (c) =>
+                    selectedContinent === "all" ||
+                    c.continent === selectedContinent,
+                )
+                .map((c) => ({
+                  shard: c.shard,
+                  action: "mirror" as const,
+                  sourceId: c.mirrorSourceId,
+                }))
+            : selectedShard
+              ? (() => {
+                  const hit = coverageData?.cells?.find(
+                    (c) => c.shard === selectedShard && c.canMirror,
+                  );
+                  return hit
+                    ? [
+                        {
+                          shard: hit.shard,
+                          action: "mirror" as const,
+                          sourceId: hit.mirrorSourceId,
+                        },
+                      ]
+                    : [];
+                })()
+              : [];
+
+        if (!targetItems.length) {
+          throw new Error(
+            "No mirrorable remote shard matched your current selection. Switch to Compile from OSM PBF or choose a covered shard.",
+          );
+        }
+
+        await storageRequest("/admin/network/contribute", {
+          items: targetItems,
+          autoPruneScratch,
+          autoUpdateManifest,
+        });
+        setText(
+          buildMessage,
+          `Queued ${targetItems.length} mirror ${targetItems.length === 1 ? "shard" : "shards"} via Merkle Delta-Sync.`,
+        );
+        reportHostNotice(
+          `Queued ${targetItems.length} mirror ${targetItems.length === 1 ? "shard" : "shards"}.`,
+          "Mirror",
+        );
+        await options.refreshPreparations();
+        openActivityDrawer();
+        return;
+      }
+
+      if (activeTemplate === "world-overview") {
+        const name =
+          worldNameInput?.value.trim() || "World Overview (z0–6)";
+        await storageRequest("/admin/preparations/batch", {
+          template: "world-overview",
+          name,
+          cachedSourceId,
+          autoPruneScratch,
+          autoUpdateManifest,
+        });
+        setText(buildMessage, "Queued World Overview (z0–6).");
+        reportHostNotice("World Overview queued.", "Create");
+      } else if (activeTemplate === "world-geometry") {
+        const res = await storageRequest("/admin/preparations/batch", {
+          template: "world-geometry",
+          scope: selectedContinent === "all" ? "world" : "continent",
+          continent:
+            selectedContinent === "all" ? undefined : selectedContinent,
+          cachedSourceId,
+          includeOcean,
+          autoPruneScratch,
+          autoUpdateManifest,
+          skipExistingShards: true,
+          overrides: collectOverrides(),
+        });
+        const count = res?.queuedCount ?? res?.jobs?.length ?? 0;
+        setText(
+          buildMessage,
+          `Queued ${count} canonical z5 shards (${selectedContinent}).`,
+        );
+        reportHostNotice(`Queued ${count} batch shards.`, "Create");
+      } else {
+        if (!selectedShard && (!closed || points.length < 3)) {
+          throw new Error("Select a canonical z5 shard or close an area first.");
+        }
+        const name =
+          mapNameInput?.value.trim() ||
+          (selectedShard ? `Shard ${selectedShard}` : "Regional Map");
+        await storageRequest("/admin/preparations/batch", {
+          template: activeTemplate,
+          shards: selectedShard ? [selectedShard] : undefined,
+          polygon: selectedShard ? undefined : points,
+          name,
+          cachedSourceId,
+          includeOcean,
+          autoPruneScratch,
+          autoUpdateManifest,
+          overrides: collectOverrides(),
+        });
+        setText(buildMessage, `Queued "${name}".`);
+        reportHostNotice(`Queued "${name}".`, "Create");
+      }
+
+      await options.refreshPreparations();
+      openActivityDrawer();
+    } catch (err) {
+      setText(buildMessage, String(err));
+      reportHostError(err, "Create map");
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+
+  // =========================================================================
+  // Template 5: Optional Family Upload (.atlas / MBTiles) & v4 CLI Importers
+  // =========================================================================
+  function initOptionalUploadsAndImporters() {
+    const fileInput = document.getElementById(
+      "opt-upload-input",
+    ) as HTMLInputElement | null;
+    const startBtn = document.getElementById(
+      "opt-upload-start",
+    ) as HTMLButtonElement | null;
+    const statusEl = document.getElementById("opt-upload-status");
+    const listEl = document.getElementById("opt-upload-list");
+
+    type QueueRow = {
+      file: File;
+      progress: number;
+      status: string;
+      done?: boolean;
+      error?: boolean;
+    };
+    const rows: QueueRow[] = [];
+    let uploading = false;
+
+    const renderUploads = () => {
+      if (startBtn) {
+        startBtn.disabled = uploading || !rows.some((r) => !r.done);
+      }
+      if (!listEl) return;
+      listEl.replaceChildren();
+      for (const row of rows) {
+        const card = createEl("div", undefined, "hc-job-card");
+        card.append(
+          createEl(
+            "strong",
+            `${row.file.name} (${storageSize(row.file.size)})`,
+          ),
+          createEl(
+            "p",
+            row.status,
+            row.error ? "hc-inline-alert hc-inline-alert-danger" : "hc-muted hc-text-sm",
+          ),
+        );
+        const prog = document.createElement("progress");
+        prog.max = row.file.size || 1;
+        prog.value = row.progress;
+        card.append(prog);
+        listEl.append(card);
+      }
+      publishActivityGroup(
+        "Upload",
+        rows
+          .filter((r) => !r.done)
+          .map((r, i) => ({
+            id: `${r.file.name}-${i}`,
+            group: "Upload",
+            name: r.file.name,
+            state: r.error ? "failed" : uploading ? "uploading" : "waiting",
+            message: r.status,
+            percent: r.file.size ? (100 * r.progress) / r.file.size : 0,
+          })),
+      );
+    };
+
+    fileInput?.addEventListener("change", () => {
+      for (const file of Array.from(fileInput.files ?? [])) {
+        if (!/\.(atlas|mbtiles)$/i.test(file.name)) {
+          setText(
+            statusEl,
+            `Unsupported file "${file.name}". Select .atlas or .mbtiles archives.`,
+          );
+          continue;
+        }
+        rows.push({ file, progress: 0, status: "Ready to upload" });
+      }
+      fileInput.value = "";
+      renderUploads();
+    });
+
+    startBtn?.addEventListener("click", async () => {
+      if (uploading) return;
+      uploading = true;
+      renderUploads();
+      try {
+        for (const row of rows.filter((r) => !r.done)) {
+          row.error = false;
+          row.status = "Initializing upload…";
+          renderUploads();
+          try {
+            const init = await storageRequest("/admin/imports", {
+              filename: row.file.name,
+              size: row.file.size,
+              modified: row.file.lastModified,
+            });
+            let offset = Number(init.offset ?? 0);
+            const chunkBytes = Number(init.chunkBytes ?? 4 * 1024 * 1024);
+            while (offset < row.file.size) {
+              const slice = row.file.slice(offset, offset + chunkBytes);
+              const putRes = await fetch(
+                `/admin/imports/${encodeURIComponent(init.id)}?offset=${offset}`,
+                {
+                  method: "PUT",
+                  headers: { "Content-Type": "application/octet-stream" },
+                  body: slice,
+                },
+              );
+              const putData = await putRes.json().catch(() => ({}));
+              if (!putRes.ok) {
+                throw new Error(putData.error ?? `Upload failed (${putRes.status})`);
+              }
+              offset = Number(putData.offset ?? offset + slice.size);
+              row.progress = offset;
+              row.status = `Uploaded ${storageSize(offset)} / ${storageSize(row.file.size)}`;
+              renderUploads();
+            }
+            const fin = await fetch(
+              `/admin/imports/${encodeURIComponent(init.id)}/finish`,
+              { method: "POST" },
+            );
+            if (!fin.ok) throw new Error("Could not finalize archive import.");
+            row.done = true;
+            row.progress = row.file.size;
+            row.status = "Imported and queued for checksum verification.";
+            reportHostNotice(`Uploaded ${row.file.name}.`, "Upload");
+            await options.refreshPreparations();
+          } catch (err) {
+            row.error = true;
+            row.status = String(err);
+            reportHostError(err, "Upload");
+          }
+          renderUploads();
+        }
+      } finally {
+        uploading = false;
+        renderUploads();
+      }
+    });
+
+    // Optional v4 family CLI cards (DEM1, POI1/KNO1, COG WebP/AVIF, GTF1)
+    const grid = document.getElementById("opt-importers-grid");
+    if (!grid) return;
+    grid.replaceChildren();
+    const recipes = [
+      {
+        badge: "DEM1 · Terrain",
+        title: "GeoTIFF Terrain (Copernicus GLO-30)",
+        summary:
+          "Build 1px-overlapped DEM1 terrain tiles for 3D elevation, contours, hillshade, and slope-aware routing.",
+        cmd: buildDemImportCommand({
+          input: "data/copernicus-glo30.tif",
+          output: "data/terrain-glo30.atlas",
+          id: "glo30",
+          maxZoom: "12",
+          shard: "z5/17/11",
+        }),
+      },
+      {
+        badge: "POI1 / KNO1",
+        title: "Rich POI Metadata & Wikidata",
+        summary:
+          "Extract opening hours, phone, website, wheelchair, alpine huts, and offline multilingual Wikidata summaries.",
+        cmd: buildPoiImportCommand({
+          source: "data/source.sqlite",
+          wikidata: "data/wikidata-summaries.jsonl",
+          output: "data/poi-knowledge.atlas",
+          shard: "z5/17/11",
+        }),
+      },
+      {
+        badge: "COG · WebP / AVIF",
+        title: "Satellite & Aerial Imagery (GeoTIFF/COG)",
+        summary:
+          "Tile EPSG:4326/3857/UTM GeoTIFFs (e.g. Sentinel-2 Cloudless) into compact WebP/AVIF raster layers.",
+        cmd: buildCogImportCommand({
+          preset: "sentinel2",
+          input: "data/sentinel2-cloudless.tif",
+          output: "data/sentinel2-cloudless.atlas",
+          encoding: "webp",
+        }),
+      },
+      {
+        badge: "GTF1 · Transit",
+        title: "Public Transit Timetables (GTFS)",
+        summary:
+          "Compile GTFS feeds with validUntil rotation for offline RAPTOR transit routing without touching OSM roots.",
+        cmd: buildGtfsImportCommand({
+          input: "data/wiener-linien-gtfs.zip",
+          output: "data/transit-vienna.atlas",
+          feed: "wiener-linien",
+          attribution: "Wiener Linien",
+          license: "CC-BY-4.0",
+        }),
+      },
+    ];
+
+    for (const r of recipes) {
+      const card = createEl("article", undefined, "hc-card hc-card-compact");
+      card.append(
+        createEl("span", r.badge, "hc-pill hc-pill-info"),
+        createEl("strong", r.title),
+        createEl("p", r.summary, "hc-muted hc-text-sm"),
+        createEl("pre", r.cmd, "hc-code-block"),
+      );
+      const copyBtn = createEl(
+        "button",
+        "Copy CLI Command",
+        "hc-btn hc-btn-secondary hc-btn-sm",
+      );
+      copyBtn.type = "button";
+      copyBtn.onclick = async () => {
+        if (await copyToClipboard(r.cmd)) {
+          copyBtn.textContent = "Copied";
+          setTimeout(() => {
+            copyBtn.textContent = "Copy CLI Command";
+          }, 1800);
+        }
+      };
+      card.append(copyBtn);
+      grid.append(card);
+    }
+  }
+
+  // =========================================================================
+  // Slide-over Source Files Drawer (#hc-sources-drawer)
+  // =========================================================================
+  async function refreshSourcesDrawer() {
+    const spaceEl = document.getElementById("src-space");
+    const jobsEl = document.getElementById("src-jobs");
+    const locSelect = document.getElementById(
+      "src-location-id",
+    ) as HTMLSelectElement | null;
+    try {
+      const data = await apiJson<{
+        storage?: { availableBytes: number };
+        reserveBytes?: number;
+        jobs?: SourceJob[];
+      }>("/admin/sources");
+      if (data.storage) {
+        setText(
+          spaceEl,
+          `${storageSize(data.storage.availableBytes)} free on server (${storageSize(data.reserveBytes ?? 0)} reserve).`,
+        );
+      }
+      const list = data.jobs ?? [];
+      publishActivityGroup(
+        "Source",
+        list
+          .filter((j) => j.state !== "ready")
+          .map((j) => ({
+            id: j.id,
+            group: "Source",
+            name: j.name,
+            state: j.state,
+            message: j.error ?? j.message,
+            percent: j.bytes ? (100 * j.completed) / j.bytes : undefined,
+          })),
+      );
+      if (jobsEl) {
+        patchKeyedList(jobsEl, list, {
+          key: (j) => j.id,
+          create: () => createEl("div", undefined, "hc-job-card"),
+          update: (node, job) => {
+            node.replaceChildren();
+            const head = createEl("div", undefined, "hc-card-head");
+            head.append(
+              createEl("strong", job.name),
+              createEl(
+                "span",
+                job.state.toUpperCase(),
+                job.state === "ready" ? "hc-pill hc-pill-ok" : "hc-pill",
+              ),
+            );
+            node.append(
+              head,
+              createEl(
+                "p",
+                job.state === "ready"
+                  ? `${storageSize(job.bytes)} · verified reusable PBF`
+                  : `${job.error ?? job.message} · ${storageSize(job.completed)} / ${storageSize(job.bytes)}`,
+                "hc-muted hc-text-sm",
+              ),
+            );
+            const actions = createEl("div", undefined, "hc-row");
+            if (job.state === "ready") {
+              const useBtn = createEl(
+                "button",
+                "Use in Create",
+                "hc-btn hc-btn-primary hc-btn-sm",
+              );
+              useBtn.type = "button";
+              useBtn.onclick = () => {
+                if (sourceSelect) sourceSelect.value = `cached:${job.id}`;
+                options.sourcesDrawer.close();
+              };
+              actions.append(useBtn);
+            } else {
+              const isPaused = ["paused", "failed"].includes(job.state);
+              const toggleBtn = createEl(
+                "button",
+                isPaused ? "Resume" : "Pause",
+                "hc-btn hc-btn-secondary hc-btn-sm",
+              );
+              toggleBtn.type = "button";
+              toggleBtn.onclick = async () => {
+                await storageRequest(
+                  `/admin/sources/${isPaused ? "resume" : "pause"}`,
+                  { id: job.id },
+                );
+                await refreshSourcesDrawer();
+              };
+              actions.append(toggleBtn);
+            }
+            if (["ready", "paused", "failed"].includes(job.state)) {
+              const delBtn = createEl(
+                "button",
+                "Delete",
+                "hc-btn hc-btn-danger hc-btn-sm",
+              );
+              delBtn.type = "button";
+              delBtn.onclick = async () => {
+                await storageRequest("/admin/sources/delete", { id: job.id });
+                await refreshSourcesDrawer();
+                await options.refreshPreparations();
+              };
+              actions.append(delBtn);
+            }
+            node.append(actions);
+          },
+          empty: () =>
+            createEl(
+              "p",
+              "No cached PBF files yet. Inspect and download one above, or let Geofabrik fetch regional extracts automatically.",
+              "hc-muted hc-text-sm",
+            ),
+        });
+      }
+      if (locSelect) {
+        const ready = list.filter((j) => j.state === "ready");
+        locSelect.replaceChildren(
+          ...ready.map((j) => new Option(j.name, j.id)),
+        );
+      }
+    } catch (err) {
+      setText(spaceEl, String(err));
+    }
+  }
+
+  function wireSourcesDrawer() {
+    const kindSel = document.getElementById(
+      "src-kind",
+    ) as HTMLSelectElement | null;
+    const inspectBtn = document.getElementById(
+      "src-inspect",
+    ) as HTMLButtonElement | null;
+    const startBtn = document.getElementById(
+      "src-start",
+    ) as HTMLButtonElement | null;
+    const planEl = document.getElementById("src-plan");
+    const regBtn = document.getElementById(
+      "src-location-register",
+    ) as HTMLButtonElement | null;
+    const locIdSel = document.getElementById(
+      "src-location-id",
+    ) as HTMLSelectElement | null;
+    const locPathInput = document.getElementById(
+      "src-location-path",
+    ) as HTMLInputElement | null;
+    const locStatusEl = document.getElementById("src-location-status");
+
+    inspectBtn?.addEventListener("click", async () => {
+      if (!kindSel) return;
+      inspectBtn.disabled = true;
+      sourcePlanInspect = null;
+      if (startBtn) startBtn.disabled = true;
+      setText(planEl, "Inspecting dated source checksum…");
+      try {
+        const res = await storageRequest("/admin/sources/inspect", {
+          kind: kindSel.value,
+        });
+        sourcePlanInspect = res;
+        setText(
+          planEl,
+          `${res.name} · ${storageSize(res.bytes)} · ready to download.`,
+        );
+        if (startBtn) startBtn.disabled = false;
+      } catch (err) {
+        setText(planEl, String(err));
+        reportHostError(err, "Inspect source");
+      } finally {
+        inspectBtn.disabled = false;
+      }
+    });
+
+    startBtn?.addEventListener("click", async () => {
+      if (!sourcePlanInspect) return;
+      startBtn.disabled = true;
+      try {
+        await storageRequest("/admin/sources/start", {
+          id: sourcePlanInspect.id,
+        });
+        setText(planEl, "Download started on server.");
+        await refreshSourcesDrawer();
+      } catch (err) {
+        setText(planEl, String(err));
+        reportHostError(err, "Start download");
+        startBtn.disabled = false;
+      }
+    });
+
+    regBtn?.addEventListener("click", async () => {
+      if (!locIdSel || !locPathInput) return;
+      regBtn.disabled = true;
+      try {
+        const res = await storageRequest("/admin/sources/location", {
+          id: locIdSel.value,
+          path: locPathInput.value.trim(),
+        });
+        setText(locStatusEl, res.message ?? "Registered.");
+        await refreshSourcesDrawer();
+      } catch (err) {
+        setText(locStatusEl, String(err));
+        reportHostError(err, "Register PBF");
+      } finally {
+        regBtn.disabled = false;
+      }
+    });
+
+    document
+      .getElementById("create-sources-trigger")
+      ?.addEventListener("click", () => {
+        void refreshSourcesDrawer();
+      });
+  }
+
+  function updateFromPreparations(data: PreparationsPayload) {
+    cachedSources = data.cachedSources ?? [];
+    if (sourceSelect) {
+      const prev = sourceSelect.value;
+      sourceSelect.replaceChildren();
+      const sorted = [...cachedSources].sort(
+        (a, b) => Number(b.kind === "planet") - Number(a.kind === "planet"),
+      );
+      for (const s of sorted) {
+        sourceSelect.add(
+          new Option(`${s.name} · ${storageSize(s.bytes)} (cached PBF)`, `cached:${s.id}`),
+        );
+      }
+      sourceSelect.add(
+        new Option("Auto-select covering Geofabrik PBF", "geofabrik"),
+      );
+      if ([...sourceSelect.options].some((o) => o.value === prev)) {
+        sourceSelect.value = prev;
+      }
+    }
+    if (data.storage) {
+      setText(
+        storageSummary,
+        `${storageSize(data.storage.availableBytes)} free of ${storageSize(data.storage.totalBytes)}`,
+      );
+    }
+  }
+
+  function updateFromCoverage(data: NetworkCoverageResponse) {
+    coverageData = data;
+    syncViewState();
+  }
+
+  function preloadShardForCompile(shard: string, template: CreateTemplateId = "regional-nav") {
+    activeTemplate = template;
+    sourceMode = "compile";
+    applyTemplateDefaults(template);
+    applyShardSelection(shard, true);
+    syncViewState();
+    switchTab("create");
+    void ensurePreview();
+  }
+
+  async function ensurePreview() {
+    if (!previewInitialized) {
+      await initMapPreview();
+    } else {
+      requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+    }
+  }
+
+  initOptionalUploadsAndImporters();
+  wireSourcesDrawer();
+  applyTemplateDefaults(activeTemplate);
+  applyShardSelection("z5/17/11", false);
+  syncViewState();
+
+  return {
+    updateFromPreparations,
+    updateFromCoverage,
+    refreshSourcesDrawer,
+    preloadShardForCompile,
+    ensurePreview,
+  };
+}

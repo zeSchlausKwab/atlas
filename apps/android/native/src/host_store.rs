@@ -676,6 +676,8 @@ pub struct HostStore {
     hashtree_dir_stamp: Option<FileStamp>,
     settings_stamp: Option<FileStamp>,
     fips_enabled: bool,
+    allow_missing_settings: bool,
+    had_skipped_maps: bool,
     access_stamp: Option<FileStamp>,
     access: AccessPolicies,
     last_checked: Instant,
@@ -685,6 +687,16 @@ pub struct HostStore {
 
 impl HostStore {
     pub fn open(directory: &Path) -> Result<Self> {
+        Self::open_internal(directory, false)
+    }
+
+    /// Open a host data directory allowing zero hosted maps at startup (for fresh installs)
+    /// and treating a not-yet-created `fips/settings.json` as enabled until explicitly written.
+    pub fn open_allow_empty(directory: &Path) -> Result<Self> {
+        Self::open_internal(directory, true)
+    }
+
+    fn open_internal(directory: &Path, allow_empty: bool) -> Result<Self> {
         let directory = directory.canonicalize()?;
         let mut store = Self {
             directory,
@@ -694,7 +706,9 @@ impl HostStore {
             hosted_dir_stamp: None,
             hashtree_dir_stamp: None,
             settings_stamp: None,
-            fips_enabled: false,
+            fips_enabled: allow_empty,
+            allow_missing_settings: allow_empty,
+            had_skipped_maps: false,
             access_stamp: None,
             access: AccessPolicies::default(),
             last_checked: Instant::now() - DEFAULT_REFRESH_TTL,
@@ -703,21 +717,23 @@ impl HostStore {
         };
         store.scan_maps()?;
         store.refresh_now();
-        let has_any_v3_live = store.maps.iter().any(|m| {
-            store.fips_enabled
-                && m.job_live
-                && m.pub_live
-                && m.fingerprint_ok
-                && (m.pub_has_event || store.access.is_private(&m.id))
-        });
-        let has_any_v4_live = store
-            .v4_maps
-            .iter()
-            .any(|m| store.fips_enabled && m.job_live && m.fingerprint_ok);
-        ensure!(
-            has_any_v3_live || has_any_v4_live,
-            "No currently served, published maps have usable indexes"
-        );
+        if !allow_empty {
+            let has_any_v3_live = store.maps.iter().any(|m| {
+                store.fips_enabled
+                    && m.job_live
+                    && m.pub_live
+                    && m.fingerprint_ok
+                    && (m.pub_has_event || store.access.is_private(&m.id))
+            });
+            let has_any_v4_live = store
+                .v4_maps
+                .iter()
+                .any(|m| store.fips_enabled && m.job_live && m.fingerprint_ok);
+            ensure!(
+                has_any_v3_live || has_any_v4_live,
+                "No currently served, published maps have usable indexes"
+            );
+        }
         Ok(store)
     }
 
@@ -761,6 +777,7 @@ impl HostStore {
     }
 
     fn scan_maps(&mut self) -> Result<()> {
+        self.had_skipped_maps = false;
         // 1. Scan `hosted/*.atlas` for `.atlas` v4 archives (zero Hashtree SQLite DB needed).
         let hosted_dir = self.directory.join("hosted");
         self.hosted_dir_stamp = FileStamp::of(&hosted_dir);
@@ -795,7 +812,10 @@ impl HostStore {
                         self.v4_maps.push(map);
                     }
                     Ok(None) => {}
-                    Err(e) => eprintln!("Skipping hosted v4 map {id}: {e}"),
+                    Err(e) => {
+                        self.had_skipped_maps = true;
+                        eprintln!("Skipping hosted v4 map {id}: {e}");
+                    }
                 }
             }
         }
@@ -826,7 +846,10 @@ impl HostStore {
                             self.maps.push(map);
                             added_v3 = true;
                         }
-                        Err(e) => eprintln!("Skipping hosted map {id}: {e}"),
+                        Err(e) => {
+                            self.had_skipped_maps = true;
+                            eprintln!("Skipping hosted map {id}: {e}");
+                        }
                     }
                 }
             }
@@ -869,9 +892,12 @@ impl HostStore {
         let cur_settings_stamp = FileStamp::of(&settings_path);
         if cur_settings_stamp != self.settings_stamp || self.settings_stamp.is_none() {
             self.settings_stamp = cur_settings_stamp;
-            self.fips_enabled = cur_settings_stamp
-                .and_then(|_| json(&settings_path).ok())
-                .is_some_and(|s| s["enabled"] == true);
+            self.fips_enabled = match cur_settings_stamp {
+                None => self.allow_missing_settings,
+                Some(_) => json(&settings_path)
+                    .ok()
+                    .is_some_and(|s| s["enabled"] == true),
+            };
         }
 
         let access_path = self.directory.join("map-access.json");
@@ -885,7 +911,9 @@ impl HostStore {
         let cur_hosted_stamp = FileStamp::of(&hosted_dir);
         let hashtree_dir = self.directory.join("hashtree");
         let cur_hashtree_stamp = FileStamp::of(&hashtree_dir);
-        if cur_hosted_stamp != self.hosted_dir_stamp || cur_hashtree_stamp != self.hashtree_dir_stamp
+        if cur_hosted_stamp != self.hosted_dir_stamp
+            || cur_hashtree_stamp != self.hashtree_dir_stamp
+            || self.had_skipped_maps
         {
             let _ = self.scan_maps();
         }
@@ -897,6 +925,65 @@ impl HostStore {
             m.refresh_metadata(&self.directory, false);
         }
         self.last_checked = Instant::now();
+    }
+
+    /// Force an immediate rescan of `hosted/` and `hashtree/` directories plus live metadata refresh
+    /// (invoked on `SIGHUP` or explicit reload).
+    pub fn force_rescan(&mut self) {
+        let _ = self.scan_maps();
+        self.refresh_now();
+    }
+
+    /// Refresh live state and return current ready/v4 map, indexed block, and byte totals
+    /// for `--status-file` telemetry.
+    pub fn stats(&mut self) -> crate::telemetry::MapsStatusSnapshot {
+        self.refresh_now();
+        let mut v4_live_flags = Vec::with_capacity(self.v4_maps.len());
+        let mut v4_count = 0usize;
+        let mut total_bytes = 0u64;
+        let mut all_v4_live = true;
+        for m in &self.v4_maps {
+            let live = m.job_live && m.fingerprint_ok;
+            v4_live_flags.push(live);
+            if live {
+                v4_count += 1;
+                total_bytes = total_bytes.saturating_add(m.file_len);
+            } else {
+                all_v4_live = false;
+            }
+        }
+        let mut v3_count = 0usize;
+        for m in &self.maps {
+            if m.job_live && m.pub_live && m.fingerprint_ok {
+                v3_count += 1;
+                total_bytes = total_bytes.saturating_add(m.file_len);
+            }
+        }
+        let indexed_blocks = if all_v4_live {
+            self.v4_block_index.len()
+        } else {
+            self.v4_block_index
+                .values()
+                .filter(|entry| match entry {
+                    V4IndexEntry::Single(loc) => v4_live_flags
+                        .get(loc.file_id as usize)
+                        .copied()
+                        .unwrap_or(false),
+                    V4IndexEntry::Multiple(list) => list.iter().any(|loc| {
+                        v4_live_flags
+                            .get(loc.file_id as usize)
+                            .copied()
+                            .unwrap_or(false)
+                    }),
+                })
+                .count()
+        };
+        crate::telemetry::MapsStatusSnapshot {
+            ready_count: v4_count + v3_count,
+            v4_count,
+            indexed_blocks,
+            total_bytes,
+        }
     }
 
     pub fn offers(&mut self) -> Vec<Value> {
@@ -1718,6 +1805,103 @@ mod tests {
         fs::write(dir.join(format!("hosted/{ID}.atlas")), b"corrupted").unwrap();
         std::thread::sleep(Duration::from_millis(15));
         assert!(store.get(&fam1_hex).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_allow_empty_and_dynamic_v4_stats_pick_up_newly_completed_map() {
+        use crate::atlas_v4::{
+            IndexCodec, compress_zstd,
+            test_builder::{TestFamilySpec, TestInputBlock, build_v4_archive},
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "atlas-host-store-empty-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Fresh server: neither `hosted/` nor `fips/settings.json` exist yet.
+        let mut store = HostStore::open_allow_empty(&dir)
+            .unwrap()
+            .with_refresh_ttl(Duration::from_millis(10));
+        let empty = store.stats();
+        assert_eq!(empty.ready_count, 0);
+        assert_eq!(empty.v4_count, 0);
+        assert_eq!(empty.indexed_blocks, 0);
+        assert_eq!(empty.total_bytes, 0);
+        assert!(store.offers_for_peer(None).is_empty());
+
+        // Map starts building (archive written, job JSON still state="building").
+        fs::create_dir_all(dir.join("hosted")).unwrap();
+        let tile = compress_zstd(b"TIL3\x00\x00\x00\x00\x00\x00dynamic-hot-v4-tile");
+        let built = build_v4_archive(
+            "Hot Completed V4",
+            [15.3, 47.6, 15.72, 48.12],
+            0,
+            16,
+            vec![TestFamilySpec {
+                id: "tile:roads".into(),
+                schema_id: "atlas/tile".into(),
+                schema_version: 3,
+                encoding: "atlas-til3".into(),
+                block_prefix: "tile/roads/".into(),
+                bounds: [15.3, 47.6, 15.72, 48.12],
+                min_zoom: Some(0),
+                max_zoom: Some(16),
+                tile_pack: None,
+                blocks: vec![TestInputBlock {
+                    key: "tile/roads/10/556/356".into(),
+                    stored_bytes: tile.clone(),
+                    codec: IndexCodec::Zstd,
+                    raw_length: 29,
+                    features: 1,
+                    spatial: Some(("tile/roads".into(), 10, 556, 356)),
+                }],
+            }],
+            true,
+        )
+        .unwrap();
+        fs::write(dir.join(format!("hosted/{ID}.atlas")), &built.bytes).unwrap();
+        fs::write(
+            dir.join(format!("hosted/{ID}.json")),
+            json!({
+                "state": "building",
+                "served": true,
+                "manifest": { "snapshot": built.snapshot }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(store.stats().ready_count, 0);
+
+        // Build finishes and flips state to "ready" in place -> stats() and offers pick it up!
+        fs::write(
+            dir.join(format!("hosted/{ID}.json")),
+            json!({
+                "state": "ready",
+                "served": true,
+                "manifest": { "snapshot": built.snapshot }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let live = store.stats();
+        assert_eq!(live.ready_count, 1);
+        assert_eq!(live.v4_count, 1);
+        assert!(live.indexed_blocks >= 3);
+        assert_eq!(live.total_bytes, built.bytes.len() as u64);
+        assert_eq!(store.offers_for_peer(None).len(), 1);
+
+        // Writing explicit fips/settings.json {"enabled": false} disables serving.
+        fs::create_dir_all(dir.join("fips")).unwrap();
+        fs::write(dir.join("fips/settings.json"), r#"{"enabled":false}"#).unwrap();
+        assert!(store.offers_for_peer(None).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

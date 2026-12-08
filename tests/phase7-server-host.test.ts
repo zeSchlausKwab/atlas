@@ -820,8 +820,8 @@ test("server cold-starts cleanly without a base .atlas, enforces admin auth, str
 
     // Host console & discovery serve cleanly without a base .atlas
     const hostHtml = await (await fetch(`${baseUrl}/host`)).text();
-    expect(hostHtml).toContain("host-auth-panel");
-    expect(hostHtml).toContain("host-auth-signout");
+    expect(hostHtml).toContain("hc-auth-gate");
+    expect(hostHtml).toContain("hc-signout-btn");
     expect((await fetch(`${baseUrl}/discovery`)).status).toBe(200);
     // HTTP map delivery is disabled by default -> 403; once enabled, missing base map returns 404
     expect((await fetch(`${baseUrl}/maps/demo.atlas`)).status).toBe(403);
@@ -1617,17 +1617,16 @@ test("compiler-progress fixes '1 h 60 min' rounding, formats >= 1024 MiB as GiB,
   expect(amendModel.stages.some((s) => /amendment/i.test(s.label))).toBe(true);
   expect(amendModel.stages.some((s) => /finalizing/i.test(s.label))).toBe(true);
 
-  // Verify fixed copy & lazy controller wiring in Host Console source
-  const builderSrc = await Bun.file(
-    resolve(REPO_ROOT, "apps/host/src/host-builder.ts"),
+  // Verify lazy Create preview & SSE controller wiring in Host Console v4 source
+  const createSrc = await Bun.file(
+    resolve(REPO_ROOT, "apps/host/src/host-create.ts"),
   ).text();
-  expect(builderSrc).not.toContain("Storage → Source files");
-  expect(builderSrc).toContain("Prepare → Source files & downloads");
-  expect(builderSrc).toContain("lazyPreview");
+  expect(createSrc).not.toContain("Storage → Source files");
+  expect(createSrc).toContain("ensurePreview");
   const hostSrc = await Bun.file(
     resolve(REPO_ROOT, "apps/host/src/host.ts"),
   ).text();
-  expect(hostSrc).toContain("lazyPreview: activeHostTab() !== \"prepare\"");
+  expect(hostSrc).toContain('if (tab === "create") void builder.ensurePreview();');
   expect(hostSrc).toContain("startAdminEvents");
 });
 

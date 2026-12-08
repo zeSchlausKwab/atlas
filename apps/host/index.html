@@ -3,2068 +3,1795 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
     <link rel="icon" type="image/svg+xml" href="/atlas-meridian.svg" />
     <title>Atlas — Host Console</title>
     <link rel="stylesheet" href="/maplibre.css" />
-    <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/workbench.css" />
   </head>
-  <body class="host-page">
-    <header class="masthead">
-      <a class="brand" href="/host" aria-label="Atlas host console">
-        <span class="brand-badge" aria-hidden="true">
+  <body class="hc-body">
+    <header class="hc-topbar" id="hc-topbar">
+      <div class="hc-topbar-left">
+        <a class="hc-brand" href="/host" aria-label="Atlas Host Console">
           <img
-            class="brand-mark"
+            class="hc-brand-mark"
             src="/atlas-meridian.svg"
             alt=""
             width="24"
             height="24"
           />
-        </span>
-        <span class="brand-wordmark"
-          >atlas<span class="brand-dot">.</span></span
+          <span class="hc-brand-wordmark">atlas<span class="hc-brand-dot">.</span></span>
+        </a>
+        <button
+          id="hc-identity-pill"
+          class="hc-identity-pill"
+          type="button"
+          title="Jump to Server Identity & Nostr Profile"
         >
-      </a>
-      <span class="masthead-note">HOST CONSOLE</span>
-      <div class="masthead-right">
-        <a
-          id="open-client"
-          class="masthead-client-btn"
-          href="#library"
-          target="_blank"
-          rel="noopener"
-          >Open Web Client ↗</a
+          <span id="hc-identity-name" class="hc-identity-name">Atlas Host</span>
+          <code id="hc-identity-npub" class="hc-identity-npub">loading…</code>
+        </button>
+      </div>
+
+      <div
+        id="hc-tablist"
+        class="hc-tablist"
+        role="tablist"
+        focusgroup="tablist nomemory"
+        aria-label="Host console sections"
+      >
+        <button
+          type="button"
+          role="tab"
+          id="tab-maps"
+          class="hc-tab"
+          data-tab="maps"
+          aria-selected="true"
+          tabindex="0"
+          focusgroupstart
         >
+          Maps
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="tab-create"
+          class="hc-tab"
+          data-tab="create"
+          aria-selected="false"
+          tabindex="-1"
+        >
+          Create
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="tab-network"
+          class="hc-tab"
+          data-tab="network"
+          aria-selected="false"
+          tabindex="-1"
+        >
+          Network &amp; Contribute
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="tab-server"
+          class="hc-tab"
+          data-tab="server"
+          aria-selected="false"
+          tabindex="-1"
+        >
+          Server &amp; Delivery
+        </button>
+      </div>
+
+      <div class="hc-topbar-right">
+        <button
+          id="hc-activity-trigger"
+          class="hc-activity-pill"
+          type="button"
+          data-state="idle"
+          aria-expanded="false"
+          aria-controls="hc-activity-drawer"
+        >
+          <span class="hc-activity-dot" aria-hidden="true"></span>
+          <span id="hc-activity-label">Idle</span>
+        </button>
+        <button
+          id="hc-signout-btn"
+          class="hc-btn hc-btn-ghost hc-btn-sm"
+          type="button"
+          hidden
+        >
+          Sign out
+        </button>
       </div>
     </header>
 
-    <main class="host-workspace">
-      <div class="host-heading">
-        <div>
-          <p class="eyebrow">ATLAS HOST CONSOLE</p>
-          <h1>From source to served map.</h1>
-        </div>
-        <p>
-          Build single-file .atlas v4 packages (dual-read v3 compatible), manage
-          public or private delivery, and coordinate canonical z5 shards.
-        </p>
-      </div>
-      <nav class="host-section-nav" aria-label="Host console sections">
-        <a href="#library">Library</a>
-        <a href="#prepare">Prepare</a>
-        <a href="#federation">Network &amp; Contribute</a>
-        <a href="#fips">Delivery &amp; Sovereignty</a>
-        <a href="#operations">Tools &amp; Server</a>
-      </nav>
-
-      <!-- Live Overview Banner -->
+    <main id="hc-main" class="hc-main">
+      <!-- Public-VPS / Restricted Admin Sign-In Gate -->
       <section
-        id="host-overview"
-        class="host-overview"
-        aria-label="Host live overview"
-      >
-        <div class="overview-top">
-          <div class="overview-identity">
-            <div class="overview-eyebrow-row">
-              <span class="overview-kicker">ATLAS HOST NODE</span>
-              <span id="overview-release" class="overview-release" hidden></span>
-            </div>
-            <h1 id="overview-host-title" class="overview-title">
-              Atlas Map Host
-            </h1>
-            <div class="overview-subrow">
-              <span id="overview-host-identity" class="overview-pubkey"
-                >Loading host identity…</span
-              >
-              <button
-                id="overview-copy-pubkey"
-                type="button"
-                class="overview-copy-btn"
-                hidden
-              >
-                Copy pubkey
-              </button>
-            </div>
-          </div>
-
-          <div
-            class="overview-pills"
-            role="group"
-            aria-label="Delivery transport status"
-          >
-            <a
-              id="overview-pill-https"
-              class="delivery-pill"
-              data-transport="https"
-              data-state="checking"
-              href="#fips"
-            >
-              <span class="pill-dot" aria-hidden="true"></span>
-              <span class="pill-label">HTTPS</span>
-              <span class="pill-state">Checking</span>
-            </a>
-            <a
-              id="overview-pill-fips"
-              class="delivery-pill"
-              data-transport="fips"
-              data-state="checking"
-              href="#fips"
-            >
-              <span class="pill-dot" aria-hidden="true"></span>
-              <span class="pill-label">FIPS</span>
-              <span class="pill-state">Checking</span>
-            </a>
-            <a
-              id="overview-pill-nostr"
-              class="delivery-pill"
-              data-transport="nostr"
-              data-state="checking"
-              href="#discovery"
-            >
-              <span class="pill-dot" aria-hidden="true"></span>
-              <span class="pill-label">Nostr</span>
-              <span class="pill-state">Checking</span>
-            </a>
-            <a
-              id="overview-pill-blossom"
-              class="delivery-pill"
-              data-transport="blossom"
-              data-state="optional"
-              href="#fips"
-            >
-              <span class="pill-dot" aria-hidden="true"></span>
-              <span class="pill-label">Blossom</span>
-              <span class="pill-state">Optional</span>
-            </a>
-          </div>
-        </div>
-
-        <div class="overview-metrics">
-          <div class="overview-stat" data-accent="cobalt">
-            <span class="overview-stat-label">Hosted Maps</span>
-            <strong id="overview-maps-count">—</strong>
-            <span id="overview-maps-detail" class="overview-stat-sub"
-              >Checking library…</span
-            >
-          </div>
-          <div class="overview-stat" data-accent="emerald">
-            <span class="overview-stat-label">Storage Free</span>
-            <strong id="overview-storage-free">—</strong>
-            <span id="overview-storage-detail" class="overview-stat-sub"
-              >Map disk &amp; build workspace</span
-            >
-          </div>
-          <div class="overview-stat" data-accent="violet">
-            <span class="overview-stat-label">Capabilities</span>
-            <strong id="overview-caps-summary">—</strong>
-            <span id="overview-caps-detail" class="overview-stat-sub"
-              >Single .atlas v4 &amp; v3 archives</span
-            >
-          </div>
-          <div class="overview-cta">
-            <a
-              id="overview-open-client"
-              class="overview-client-link"
-              href="#library"
-              target="_blank"
-              rel="noopener"
-              >Open Web Client ↗</a
-            >
-            <button
-              id="overview-guide-toggle"
-              type="button"
-              class="overview-guide-btn"
-              aria-expanded="true"
-              aria-controls="host-orientation"
-            >
-              How Atlas Hosting Works
-            </button>
-          </div>
-        </div>
-
-        <div id="host-orientation" class="host-orientation">
-          <div class="orientation-header">
-            <span class="orientation-kicker">HOW ATLAS HOSTING WORKS</span>
-            <button
-              id="overview-guide-dismiss"
-              type="button"
-              class="orientation-dismiss"
-              aria-label="Hide orientation strip"
-            >
-              Hide guide ×
-            </button>
-          </div>
-          <div class="orientation-grid">
-            <article class="orientation-card" data-pillar="atlas">
-              <div class="orientation-icon" aria-hidden="true">
-                <svg
-                  viewBox="0 0 24 24"
-                  width="20"
-                  height="20"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.9"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <path d="m3 8 9-5 9 5-9 5zM3 12l9 5 9-5M3 16l9 5 9-5" />
-                </svg>
-              </div>
-              <div>
-                <h2>Single <code>.atlas</code> v4 Files</h2>
-                <p>
-                  Self-verifying <code>zstd</code> archives with family-rooted
-                  Merkle trees, <code>TIL3</code>/<code>TPK1</code> tiles, MLD
-                  routing, search, plus optional <code>DEM1</code> terrain,
-                  <code>POI1</code> knowledge, WebP/AVIF COG imagery, and
-                  <code>GTF1</code> transit. Dual-read compatible with v3.
-                </p>
-              </div>
-            </article>
-            <article class="orientation-card" data-pillar="sovereign">
-              <div class="orientation-icon" aria-hidden="true">
-                <svg
-                  viewBox="0 0 24 24"
-                  width="20"
-                  height="20"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.9"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <path
-                    d="M12 3 5 6v6c0 5 3.5 8 7 9 3.5-1 7-4 7-9V6l-7-3z"
-                  />
-                  <path d="m9 12 2 2 4-4" />
-                </svg>
-              </div>
-              <div>
-                <h2>Public or Private Sovereignty</h2>
-                <p>
-                  Serve openly or restrict per-map access at the transport layer
-                  without encrypting <code>.atlas</code> v4. Deliver exact
-                  SHA-256 blocks directly over native FIPS (no Hashtree DB),
-                  direct HTTPS, or Blossom with signed <code>kind:30065</code>
-                  root manifests.
-                </p>
-              </div>
-            </article>
-            <article class="orientation-card" data-pillar="network">
-              <div class="orientation-icon" aria-hidden="true">
-                <svg
-                  viewBox="0 0 24 24"
-                  width="20"
-                  height="20"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.9"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <circle cx="6" cy="7" r="3" />
-                  <circle cx="18" cy="5" r="3" />
-                  <circle cx="18" cy="17" r="3" />
-                  <circle cx="6" cy="19" r="3" />
-                  <path d="m8.7 8.4 6.6 6.8M8.9 6.5l6.2-1M8.5 18.4l6.7-1M18 8v6" />
-                </svg>
-              </div>
-              <div>
-                <h2>Community Patchwork &amp; Contribution</h2>
-                <p>
-                  Canonical <code>z5</code> shards produce identical family
-                  Merkle roots across independent builders for trustless peer
-                  striping and Merkle delta-sync mirroring. Dedicate spare disk
-                  space in the Volunteer Planner to strengthen coverage.
-                </p>
-              </div>
-            </article>
-          </div>
-        </div>
-      </section>
-
-      <div id="host-access-bar" class="host-access-bar">
-        <p id="host-access" class="host-source-note" role="status">
-          Checking administration access…
-        </p>
-        <button id="host-auth-signout" type="button" hidden>Sign out</button>
-      </div>
-
-      <section
-        id="host-auth-panel"
-        class="host-auth-panel"
-        aria-labelledby="host-auth-title"
+        id="hc-auth-gate"
+        class="hc-auth-gate"
+        aria-labelledby="hc-auth-title"
         hidden
       >
-        <h2 id="host-auth-title">Administrator sign-in required</h2>
-        <p class="quiet">
-          Enter the server administration token (<code>ATLAS_ADMIN_TOKEN</code>)
-          to start an authenticated session cookie.
-        </p>
-        <form id="host-auth-form" class="host-auth-form">
-          <label class="host-field" for="host-auth-token"
-            ><span>Admin token</span
-            ><input
-              id="host-auth-token"
-              type="password"
-              autocomplete="current-password"
-              required
-              placeholder="Paste server admin token"
-          /></label>
-          <button id="host-auth-submit" class="host-primary" type="submit">
-            Sign in
-          </button>
-        </form>
-        <p id="host-auth-error" class="host-auth-error" role="alert"></p>
-      </section>
-
-      <!-- TAB 1 SECTIONS: Library & Quick Upload -->
-      <section id="library">
-        <div class="host-list-heading">
-          <h2>Your map library</h2>
-          <span id="prepare-library-count" class="eyebrow">00</span>
-        </div>
-        <div class="host-composition-bar">
-          <a id="prepare-compose" href="#library" target="_blank" rel="noopener"
-            >Compose hosted maps ↗</a
-          ><a
-            id="prepare-compose-fips"
-            href="#library"
-            target="_blank"
-            rel="noopener"
-            hidden
-            >Compose over FIPS ↗</a
-          ><a href="/discovery" target="_blank" rel="noopener"
-            >Signed announcements ↗</a
-          ><span id="prepare-compose-count" class="quiet"
-            >Choose maps below, or open the full library.</span
-          >
-        </div>
-        <details class="library-bundle">
-          <summary>Combine selected maps into one file</summary>
-          <p class="quiet">
-            Use composition above for a shared view, or pack the selected maps
-            into a portable archive here.
+        <div class="hc-auth-card">
+          <p class="hc-eyebrow">HOST ADMINISTRATION</p>
+          <h1 id="hc-auth-title">Sign in to manage this Atlas server</h1>
+          <p id="hc-auth-note" class="hc-muted">
+            Enter the server administrator token (<code>ATLAS_ADMIN_TOKEN</code>) to unlock
+            an encrypted <code>HttpOnly</code> session cookie for this browser.
           </p>
-          <form id="prepare-export-form" class="host-actions">
-            <label
-              >Combined file name
+          <form id="hc-auth-form" class="hc-stack" novalidate>
+            <div class="hc-field">
+              <label for="hc-auth-token">Administrator token</label>
+              <span id="hc-auth-token-hint" class="hc-hint">
+                Found in your server setup output or <code>server.env</code>.
+              </span>
               <input
-                id="prepare-export-name"
-                value="Map composition"
-                maxlength="80"
+                id="hc-auth-token"
+                name="token"
+                type="password"
                 required
-            /></label>
-            <button id="prepare-export" disabled>
-              Pack selected maps into one .atlas
-            </button>
-          </form>
-          <div class="host-composition-help">
-            <p>
-              <strong>One view, separate Hashtree sources.</strong> Check
-              “Compose” on the maps you want, then open the selection in the
-              client. Toggle layers and adjust imagery opacity there.
-            </p>
-            <p>
-              Pack the selected maps to preserve every member’s geometry,
-              routing, search, imagery and custom data in one downloadable file.
-              Source maps stay available. This copies complete selected maps; it
-              does not cut them to the preview area. Network maps are published
-              with Hashtree automatically.
-            </p>
-            <p>
-              <strong>One file with embedded imagery.</strong> Choose “Manage
-              imagery” on a target map to add raster layers from your imported
-              maps and queue a new Atlas revision.
-            </p>
-          </div>
-        </details>
-        <p id="prepare-library-message" role="status"></p>
-        <!-- Wave 2 mount point for per-map Public/Private access controls -->
-        <div id="host-access-drawer" class="host-access-drawer" hidden></div>
-        <div id="prepare-library" class="host-library"></div>
-        <p class="quiet">
-          Each prepared file has its own snapshot, download URL and HTTP tools.
-          Configure default client views in
-          <a href="#delivery-views-slot" class="inline-accent-link"
-            >Delivery &amp; Sovereignty →</a
-          >
-        </p>
-      </section>
-
-      <section
-        id="imports"
-        class="host-imports"
-        aria-labelledby="imports-title"
-      >
-        <div class="host-list-heading">
-          <h2 id="imports-title">Upload .atlas or raster MBTiles</h2>
-          <span class="eyebrow">QUICK IMPORT / RESUMABLE UPLOAD</span>
-        </div>
-        <p>
-          Bring an existing <code>.atlas</code> package or positioned raster
-          MBTiles directly into this host’s library. Uploads resume cleanly if
-          interrupted and join composition immediately after verification.
-        </p>
-        <div class="host-import-guide">
-          <div data-accent="cobalt">
-            <h3>Existing .atlas v4 / v3</h3>
-            <p>
-              Vector tiles (<code>TIL3</code>/<code>TPK1</code>), routing,
-              search, <code>DEM1</code> terrain, <code>POI1</code> knowledge,
-              WebP COG imagery, and <code>GTF1</code> transit stay intact and
-              verify before serving.
-            </p>
-          </div>
-          <div data-accent="cyan">
-            <h3>Raster MBTiles</h3>
-            <p>
-              JPEG or PNG tiles already positioned on Earth. Preserves pixels
-              and credits inside a standalone Atlas package.
-            </p>
-          </div>
-          <div data-accent="coral">
-            <h3>Photograph or overlay?</h3>
-            <p>
-              <a href="#imagery">Place a PNG or JPEG in Prepare →</a> to align
-              and tile custom raster imagery.
-            </p>
-          </div>
-        </div>
-        <label class="host-field" for="imports-files"
-          >Files to upload (.atlas, .mbtiles)
-          <input
-            id="imports-files"
-            type="file"
-            accept=".mbtiles,.atlas"
-            multiple
-          />
-        </label>
-        <div class="host-import-actions">
-          <button id="imports-start" type="button" class="host-primary-inline" disabled>
-            Upload selected files ↗</button
-          ><a href="#library">Back to map library ↑</a>
-        </div>
-        <p id="imports-status" class="quiet" role="status">
-          Checking saved uploads…
-        </p>
-        <div id="imports-list" class="host-import-list"></div>
-        <p class="quiet">
-          Uploads can be paused and resumed by selecting the same file again.
-          After upload, follow conversion and verification in
-          <a href="#builds">Builds &amp; checkpoints</a>. Your original files
-          remain on your computer.
-        </p>
-
-        <section
-          id="v4-importers"
-          class="v4-importers"
-          aria-labelledby="v4-importers-title"
-        >
-          <div class="host-list-heading">
-            <h3 id="v4-importers-title">Optional ATLAS v4 family builders</h3>
-            <span class="eyebrow">INDEPENDENT MERKLE-ROOTED FAMILIES</span>
-          </div>
-          <p class="quiet v4-importers-lead">
-            Every optional v4 family compiles into its own standalone
-            <code>.atlas</code> v4 archive with an independent
-            <code>FAM1</code> Merkle root. Build any family below and upload the
-            resulting <code>.atlas</code> in Quick Import above — clients
-            compose it dynamically over your OSM shards with zero monolithic
-            rebuilds.
-          </p>
-          <div id="v4-importers-grid" class="v4-importers-grid"></div>
-        </section>
-      </section>
-
-      <!-- TAB 2 SECTIONS: Prepare from PBF, Imagery, and PBF Source Cache -->
-      <section id="prepare" class="host-builder">
-        <details class="host-alt-source">
-          <summary>Alternative source · Natural Earth overview</summary>
-          <form
-            id="world-overview-form"
-            class="host-source-step"
-            method="post"
-            action="/admin/preparations"
-            aria-labelledby="world-overview-title"
-          >
-            <h2 id="world-overview-title">Natural Earth overview</h2>
-            <p>
-              Generalized countries, major places, oceans and lakes. A small
-              starting map for world-scale visualization, with country polygons
-              available for analysis and drawing.
-            </p>
-            <p class="quiet" id="world-overview-details">
-              Natural Earth v5.1.2 · 1:50m · zoom 0–6 · 8.3 MiB source download
-              · about 3.3 MiB finished. Allow 1 GiB working space plus the
-              server reserve. For maps derived from your OSM PBF, choose a World
-              preset in the builder below.
-            </p>
-            <label class="host-field" for="world-overview-name"
-              ><span>Map name (required)</span></label
-            >
-            <input
-              id="world-overview-name"
-              name="name"
-              required
-              maxlength="80"
-              value="World overview · Natural Earth"
-              aria-describedby="world-overview-details"
-            />
-            <button type="submit" id="world-overview-start">
-              Prepare Natural Earth overview
-            </button>
-            <p id="world-overview-status" role="status"></p>
-            <noscript
-              >This server console requires JavaScript to queue
-              preparations.</noscript
-            >
-          </form>
-        </details>
-        <section class="host-source-step" aria-labelledby="source-step-title">
-          <div class="host-step-heading">
-            <span class="host-step-number">01</span>
-            <h2 id="source-step-title">Choose your source</h2>
-          </div>
-          <fieldset class="host-source-choices">
-            <legend class="sr-only">Source type</legend>
-            <label class="host-source-choice"
-              ><input
-                type="radio"
-                name="build-source-kind"
-                value="cached"
-                checked
-              /><span
-                ><strong>PBF on this server</strong
-                ><small
-                  >Extract any area from the cached planet. No download.</small
-                ></span
-              ></label
-            >
-            <label class="host-source-choice"
-              ><input
-                type="radio"
-                name="build-source-kind"
-                value="geofabrik"
-              /><span
-                ><strong>Download a region</strong
-                ><small
-                  >Find a covering Geofabrik PBF, download it, then crop.</small
-                ></span
-              ></label
-            >
-            <label class="host-source-choice"
-              ><input
-                type="radio"
-                name="build-source-kind"
-                value="atlas"
-              /><span
-                ><strong>Existing Atlas map</strong
-                ><small
-                  >Make a smaller map from data already in your library.</small
-                ></span
-              ></label
-            >
-          </fieldset>
-          <div class="host-source-selection">
-            <label class="host-field" id="prepare-source-select-label"
-              ><span id="prepare-source-select-title">Available PBF files</span
-              ><select
-                id="prepare-data-source"
-                aria-label="Source dataset"
-              ></select
-            ></label>
-            <div class="host-source-description">
-              <strong id="prepare-source">Loading sources…</strong>
-              <p id="prepare-source-note"></p>
-              <a href="#sources" id="prepare-manage-sources"
-                >Manage PBF source cache &amp; NAS locations ↓</a
-              >
-            </div>
-          </div>
-        </section>
-        <div class="host-builder-grid">
-          <div class="host-picker">
-            <div class="host-step-heading">
-              <span class="host-step-number">02</span>
-              <h2>Draw your area</h2>
-            </div>
-            <div class="host-picker-top">
-              <span class="quiet">Start with an area, then refine it</span>
-              <div class="host-actions">
-                <button id="prepare-britain" type="button">
-                  Britain rectangle</button
-                ><button id="prepare-fit" type="button">Fit world</button>
-              </div>
-            </div>
-            <div
-              id="prepare-map"
-              class="host-preview"
-              role="region"
-              aria-label="Map area picker"
-            ></div>
-            <div class="host-draw-toolbar" aria-label="Area drawing controls">
-              <button id="prepare-rect" type="button" aria-pressed="false">
-                Rectangle</button
-              ><button id="prepare-polygon" type="button" aria-pressed="false">
-                Polygon</button
-              ><button id="prepare-finish" type="button" disabled>
-                Finish polygon</button
-              ><button id="prepare-undo" type="button" disabled>
-                Undo corner</button
-              ><button id="prepare-clear" type="button">Clear</button
-              ><button id="prepare-view" type="button">Use visible area</button>
-            </div>
-            <p id="prepare-area" role="status">
-              Choose Rectangle, Polygon, or a Canonical z5 Shard to define an
-              area.
-            </p>
-            <section
-              id="prepare-shard-panel"
-              class="prepare-shard-panel"
-              aria-labelledby="prepare-shard-title"
-            >
-              <div class="prepare-shard-head">
-                <span class="eyebrow">CANONICAL z5 GRID SHARD</span>
-                <h3 id="prepare-shard-title">
-                  Deterministic <code>z5/x/y</code> cell
-                </h3>
-              </div>
-              <p class="quiet">
-                Pick a canonical <code>z5</code> shard alongside custom polygons
-                so independent builders produce identical family Merkle roots
-                with deterministic <code>paddingCells: 1</code> routing seams.
-              </p>
-              <div class="prepare-shard-input-row">
-                <div class="host-field prepare-shard-field">
-                  <label for="prepare-shard-input">Canonical z5 shard ID</label>
-                  <span id="prepare-shard-hint" class="field-hint"
-                    >Format: z5/x/y (0–31), e.g. z5/17/11</span
-                  >
-                  <input
-                    id="prepare-shard-input"
-                    type="text"
-                    placeholder="z5/17/11"
-                    pattern="^z5\/([0-9]|[12][0-9]|3[01])\/([0-9]|[12][0-9]|3[01])$"
-                    aria-describedby="prepare-shard-hint"
-                    data-error="prepare-shard-error"
-                    spellcheck="false"
-                    autocomplete="off"
-                  />
-                  <div id="prepare-shard-error" class="field-error">
-                    Error: Enter a canonical shard ID in the format z5/x/y where
-                    x and y are integers from 0 to 31 (for example z5/17/11).
-                  </div>
-                </div>
-                <div class="prepare-shard-btns">
-                  <button
-                    id="prepare-shard-apply"
-                    type="button"
-                    class="host-primary-inline"
-                  >
-                    Apply z5 shard
-                  </button>
-                  <button id="prepare-shard-clear" type="button" hidden>
-                    Use custom polygon
-                  </button>
-                </div>
-              </div>
-              <div
-                id="prepare-shard-presets"
-                class="prepare-shard-presets"
-                role="group"
-                aria-label="Quick Central Europe z5 shard presets"
-              ></div>
-              <p
-                id="prepare-shard-preview"
-                class="prepare-shard-preview"
-                role="status"
-                hidden
-              ></p>
-            </section>
-            <p class="quiet">
-              Pan and zoom to your area. Rectangle: click two opposite corners.
-              Polygon: click corners, then Finish polygon or Enter. Escape stops
-              drawing. With the map focused, Space adds its center.
-            </p>
-            <p id="prepare-preview-status" class="quiet" role="status"></p>
-            <details class="host-map-options">
-              <summary>Coordinates &amp; preview options</summary>
-              <div class="host-jump" id="prepare-jump-controls">
-                <label class="host-field"
-                  >Go to latitude, longitude<input
-                    id="prepare-coordinates"
-                    placeholder="54.5, -3.0" /></label
-                ><button id="prepare-jump" type="button">Go</button>
-              </div>
-              <label class="host-field"
-                >Preview background<select id="prepare-provider">
-                  <option value="openfreemap">
-                    OpenFreeMap · preview only
-                  </option>
-                  <option value="local">Selected Atlas map</option>
-                </select></label
-              >
-              <p class="quiet">
-                The preview helps you draw. It does not supply data for your new
-                map.
-              </p>
-            </details>
-          </div>
-          <form id="prepare-form" class="host-prepare-form">
-            <div class="host-step-heading">
-              <span class="host-step-number">03</span>
-              <h2>Choose what’s inside</h2>
-            </div>
-            <label class="host-field"
-              >Map name<input id="prepare-name" required maxlength="80"
-            /></label>
-            <div class="v4-profile-picker">
-              <span class="v4-profile-label">Quick v4 capability profiles</span>
-              <div
-                id="prepare-v4-profiles"
-                class="v4-profile-chips"
-                role="group"
-                aria-label="ATLAS v4 capability profiles"
-              ></div>
-            </div>
-            <label class="host-field"
-              >Start with a preset<select
-                id="prepare-preset"
-                aria-describedby="prepare-preset-note prepare-preset-status"
-              ></select
-            ></label>
-            <p class="quiet" id="prepare-preset-note"></p>
-            <p
-              id="prepare-preset-status"
-              class="host-source-note"
-              role="status"
-            ></p>
-            <div class="host-field-pair">
-              <label class="host-field"
-                >Minimum zoom<input
-                  id="prepare-min"
-                  type="number"
-                  min="0"
-                  max="16"
-                  required /></label
-              ><label class="host-field"
-                >Maximum zoom<input
-                  id="prepare-max"
-                  type="number"
-                  min="0"
-                  max="16"
-                  required
-              /></label>
-            </div>
-            <details open>
-              <summary>Display layers &amp; labels</summary>
-              <fieldset id="prepare-layers">
-                <legend>Map geometry</legend>
-              </fieldset>
-              <fieldset id="prepare-labels"><legend>Labels</legend></fieldset>
-            </details>
-            <details>
-              <summary id="prepare-routing-summary">
-                Routing &amp; isochrones
-              </summary>
-              <fieldset id="prepare-profiles">
-                <legend>Travel modes</legend>
-              </fieldset>
-              <label class="host-field"
-                >Routing padding<select id="prepare-padding">
-                  <option value="0">No extra cells</option>
-                  <option value="1" selected>1 cell beyond the area</option>
-                  <option value="2">2 cells beyond the area</option>
-                  <option value="4">4 cells beyond the area</option>
-                </select></label
-              >
-              <p class="quiet">
-                Both routing, MLD, travel-time matrices, and isochrones use these
-                graph cells. Routes leaving the included cells report missing
-                coverage.
-              </p>
-            </details>
-            <details>
-              <summary id="prepare-search-summary">Search &amp; queries</summary>
-              <fieldset id="prepare-queries">
-                <legend>Indexes to include</legend>
-              </fieldset>
-            </details>
-            <details>
-              <summary id="prepare-extract-summary">
-                Extractable source features
-              </summary>
-              <fieldset id="prepare-features">
-                <legend>GeoJSON categories</legend>
-              </fieldset>
-              <div id="prepare-compact-world-row" hidden>
-                <label
-                  ><input
-                    type="checkbox"
-                    id="prepare-compact-world"
-                    aria-describedby="prepare-compact-world-note"
-                  />
-                  Compact world preparation</label
-                >
-                <p class="quiet" id="prepare-compact-world-note">
-                  Select only the chosen administrative levels, cities/towns and
-                  overview water from the OSM PBF. Simplify geometry before
-                  storage and omit water areas smaller than one pixel at the
-                  maximum zoom. All selected administrative areas remain. Turn
-                  off for original boundary detail and broader place/water
-                  coverage. Generalized polygons are for visualization, not
-                  precise boundary measurements.
-                </p>
-              </div>
-              <label class="host-field" id="prepare-boundary-depth-row" hidden>
-                Administrative detail
-                <select id="prepare-boundary-depth">
-                  <option value="">All available levels</option>
-                  <option value="2">Countries · through level 2</option>
-                  <option value="4">Major regions · through level 4</option>
-                  <option value="6">
-                    Regional divisions · through level 6
-                  </option>
-                  <option value="8">Local divisions · through level 8</option>
-                  <option value="10">
-                    Local divisions &amp; districts · through level 10
-                  </option>
-                  <option value="12">
-                    Finest numbered divisions · through level 12
-                  </option>
-                </select>
-                <span class="quiet"
-                  >Municipality levels vary by country. A depth limit omits
-                  missing or non-numeric levels. Compact world preparation also
-                  generalizes retained geometry.</span
-                >
-              </label>
-              <p class="quiet">
-                Full source objects for extraction and tools. Independent of
-                display geometry.
-              </p>
-            </details>
-            <div id="prepare-global-controls" hidden>
-              <p class="quiet">
-                We download one covering regional PBF, then crop it locally.
-                Verified PBF files stay on disk for reuse. Check the source to
-                see its download size.
-              </p>
-              <button id="prepare-check-source" type="button" disabled>
-                Find covering download
-              </button>
-              <div
-                id="prepare-source-plan"
-                class="host-source-note"
-                role="status"
-              >
-                Draw an area to find its source.
-              </div>
-            </div>
-
-            <section class="host-storage" aria-label="Server storage">
-              <div class="host-storage-heading">
-                <h3>Map disk space</h3>
-                <button id="prepare-storage-refresh" type="button">
-                  Refresh space
-                </button>
-              </div>
-              <p id="prepare-storage-free" role="status">
-                Checking available disk space…
-              </p>
-              <meter
-                id="prepare-storage-meter"
-                min="0"
-                max="1"
-                value="0"
-                aria-label="Available server disk space"
-              ></meter>
-              <section
-                id="prepare-estimate-breakdown"
-                aria-label="Preparation estimate"
-                hidden
-              >
-                <h3>What this selection could need</h3>
-                <p class="quiet">
-                  Planning model · broad ranges, not measured sizes
-                </p>
-                <dl
-                  id="prepare-estimate-totals"
-                  class="prepare-estimate-totals"
-                ></dl>
-                <details>
-                  <summary>Selected data &amp; estimate assumptions</summary>
-                  <dl
-                    id="prepare-estimate-components"
-                    class="prepare-estimate-totals"
-                  ></dl>
-                  <ul id="prepare-estimate-notes" class="quiet"></ul>
-                </details>
-              </section>
-              <p id="prepare-storage-estimate"></p>
-              <p id="prepare-work-storage"></p>
-              <a href="#storage">Configure NVMe / NAS build storage ↗</a>
-              <p class="quiet">
-                No fixed download or output size cap. Preparation also needs
-                temporary files; the final size is not known yet. If the
-                planning allowance exceeds free space, you can choose Start
-                anyway. Runtime low-disk checks still apply.
-              </p>
-            </section>
-            <p class="host-build-summary" id="prepare-summary"></p>
-            <button
-              id="prepare-submit"
-              class="host-primary"
-              type="submit"
-              disabled
-            >
-              Prepare &amp; host map ↗
-            </button>
-            <p id="prepare-message" role="status">
-              Select only the data your consumers need.
-            </p>
-          </form>
-        </div>
-        <div id="builds" class="host-list-heading">
-          <h3>Builds &amp; checkpoints</h3>
-          <span class="quiet">Saved on this server</span>
-        </div>
-        <div id="prepare-jobs" aria-live="polite"></div>
-      </section>
-
-      <details id="imagery" class="host-imagery">
-        <summary>
-          <h2>Place an image overlay</h2>
-          <span class="quiet"
-            >Position a PNG or JPEG · publish a standalone raster .atlas</span
-          >
-        </summary>
-        <p>
-          Your image becomes its own selectable raster layer. Compose it with
-          any vector map in the client. Attribution and placement are saved
-          inside the file.
-        </p>
-        <div class="host-builder-grid">
-          <div class="host-picker">
-            <div
-              id="imagery-map"
-              class="host-preview"
-              role="region"
-              aria-label="Image placement preview"
-            ></div>
-            <div class="host-draw-toolbar">
-              <button id="imagery-rect" type="button" aria-pressed="false">
-                Draw image rectangle
-              </button>
-              <button id="imagery-view" type="button">
-                Use visible bounds
-              </button>
-              <button id="imagery-fit" type="button">Fit image</button>
-            </div>
-            <p id="imagery-pick-status" role="status">
-              Click two opposite corners, or enter coordinates. The image is
-              stretched to this rectangle.
-            </p>
-            <label class="host-field"
-              >Image preview background<select id="imagery-provider">
-                <option value="openfreemap">OpenFreeMap</option>
-                <option value="blank">Plain background · offline</option>
-              </select></label
-            >
-            <p id="imagery-preview-status" class="quiet" role="status"></p>
-          </div>
-          <form id="imagery-form" class="host-prepare-form">
-            <label class="host-field"
-              >Image file<input
-                id="imagery-file"
-                type="file"
-                accept="image/png,image/jpeg"
-                required
-            /></label>
-            <p class="quiet">
-              Up to 32 megapixels and 64 MiB after conversion. JPEG orientation
-              is applied in your browser before upload.
-            </p>
-            <label class="host-field"
-              >Imagery name<input id="imagery-name" maxlength="80" required
-            /></label>
-            <div class="host-field-pair">
-              <label class="host-field"
-                >West longitude<input
-                  id="imagery-west"
-                  type="number"
-                  min="-180"
-                  max="180"
-                  step="any"
-                  required
-              /></label>
-              <label class="host-field"
-                >East longitude<input
-                  id="imagery-east"
-                  type="number"
-                  min="-180"
-                  max="180"
-                  step="any"
-                  required
-              /></label>
-              <label class="host-field"
-                >South latitude<input
-                  id="imagery-south"
-                  type="number"
-                  min="-85.05112878"
-                  max="85.05112878"
-                  step="any"
-                  required
-              /></label>
-              <label class="host-field"
-                >North latitude<input
-                  id="imagery-north"
-                  type="number"
-                  min="-85.05112878"
-                  max="85.05112878"
-                  step="any"
-                  required
-              /></label>
-            </div>
-            <p class="quiet">
-              North is the top of the image. Placement uses a Web Mercator
-              rectangle; this is manual alignment, not a surveyed georeference.
-              GeoTIFF and rotated images need a later importer.
-            </p>
-            <label class="host-field"
-              >Image attribution<input
-                id="imagery-attribution"
-                maxlength="1000"
-                placeholder="Creator or data provider"
-                required
-            /></label>
-            <label class="host-field"
-              >Image licence<input
-                id="imagery-license"
-                maxlength="1000"
-                placeholder="For example, CC BY 4.0 or private demo"
-                required
-            /></label>
-            <p id="imagery-plan" role="status">
-              Choose an image to calculate its zoom range and tile count.
-            </p>
-            <button id="imagery-submit" type="submit" disabled>
-              Upload &amp; prepare imagery ↗
-            </button>
-            <progress
-              id="imagery-upload"
-              max="100"
-              value="0"
-              hidden
-              aria-label="Image upload progress"
-            ></progress>
-            <p id="imagery-message" role="status"></p>
-            <p class="quiet">
-              After upload, the server continues even if you close this page.
-              Follow tiling and packing in Builds &amp; checkpoints.
-            </p>
-          </form>
-        </div>
-      </details>
-
-      <details id="sources" class="host-downloads">
-        <summary>
-          PBF source cache &amp; NAS locations
-          <span>Manage reusable OSM PBF files on this server</span>
-        </summary>
-        <div class="host-list-heading">
-          <h2>PBF source files</h2>
-          <span class="eyebrow">DOWNLOAD ONCE / PREPARE MANY MAPS</span>
-        </div>
-        <p>
-          Keep a verified OSM PBF on this server before compiling maps.
-          Downloads can be paused and resumed, and continue when you close this
-          page.
-        </p>
-        <div class="host-actions">
-          <label
-            >Source
-            <select id="source-kind" aria-label="PBF source">
-              <option value="planet">Whole planet · OpenStreetMap</option>
-              <option value="europe">Europe · Geofabrik</option>
-            </select></label
-          >
-          <button id="source-inspect" type="button">Check download</button>
-          <button id="source-start" type="button" disabled>
-            Download PBF to server
-          </button>
-        </div>
-        <p id="source-plan" role="status">
-          Check the dated source, exact size and available disk space before
-          downloading.
-        </p>
-        <p id="source-space" class="quiet"></p>
-        <details class="source-nas-details">
-          <summary>Use an existing copy on a mounted NAS or disk</summary>
-          <p>
-            Mount the SMB share on the server first. Select a verified source
-            and enter its server path; Atlas checks the entire file before
-            switching to it. Disconnecting the share makes that source
-            unavailable.
-          </p>
-          <label for="source-location-id">Verified source</label
-          ><select id="source-location-id"></select>
-          <label for="source-location-path"
-            >Mounted PBF path on this server</label
-          >
-          <input
-            id="source-location-path"
-            placeholder="/mnt/maps/planet.osm.pbf"
-          />
-          <button id="source-location-register" type="button">
-            Verify &amp; use this location
-          </button>
-          <p id="source-location-status" role="status"></p>
-        </details>
-        <div id="source-jobs" class="host-library" aria-live="polite"></div>
-        <p class="quiet">
-          These files are build inputs. Download them once and select them in
-          step 1. Deleting a prepared map never deletes its source PBF.
-        </p>
-      </details>
-
-      <!-- TAB 3 SECTIONS: Volunteer "Contribute X GB" Planner + Coverage & Peers -->
-      <section
-        id="contribute-section"
-        class="contribute-card"
-        aria-labelledby="contribute-title"
-      >
-        <div class="contribute-header">
-          <div>
-            <p class="eyebrow">VOLUNTEER PLANNER · CONTRIBUTE STORAGE</p>
-            <h2 id="contribute-title">
-              Contribute storage to the Atlas network
-            </h2>
-            <p class="contribute-lead">
-              Dedicate spare disk space to strengthen global coverage — mirror
-              fragile 1-host chunks immediately or build
-              <code>z11</code>-aligned gap chunks with automatic routing seam
-              overlap.
-            </p>
-          </div>
-          <div class="contribute-legend" aria-label="Redundancy status legend">
-            <span class="legend-chip" data-kind="hole">0 hosts · Hole</span>
-            <span class="legend-chip" data-kind="fragile"
-              >1 host · Fragile</span
-            >
-            <span class="legend-chip" data-kind="stale">Stale epoch</span>
-            <span class="legend-chip" data-kind="resilient"
-              >2+ hosts · Resilient</span
-            >
-          </div>
-        </div>
-
-        <div class="contribute-controls">
-          <div class="contribute-budget-group">
-            <label class="host-field" for="contribute-budget">
-              <span>Storage budget (GB)</span>
-              <input
-                id="contribute-budget"
-                type="number"
-                min="5"
-                max="10000"
-                step="5"
-                value="90"
+                minlength="4"
+                autocomplete="current-password"
+                aria-invalid="false"
+                aria-describedby="hc-auth-token-hint"
+                data-error="hc-auth-token-error"
+                placeholder="Paste administrator token"
               />
-            </label>
-            <div class="contribute-chips" role="group" aria-label="Quick budget presets">
+              <div id="hc-auth-token-error" class="error-msg">
+                <span role="img" aria-label="Error">⚠</span> Enter the server
+                administrator token to sign in.
+              </div>
+            </div>
+            <p
+              id="hc-auth-server-error"
+              class="hc-inline-alert hc-inline-alert-danger"
+              role="alert"
+              hidden
+            ></p>
+            <div class="hc-row">
               <button
-                type="button"
-                class="budget-chip"
-                data-budget-gb="25"
-                aria-pressed="false"
+                id="hc-auth-submit"
+                class="hc-btn hc-btn-primary"
+                type="submit"
               >
-                25 GB
-              </button>
-              <button
-                type="button"
-                class="budget-chip"
-                data-budget-gb="50"
-                aria-pressed="false"
-              >
-                50 GB
-              </button>
-              <button
-                type="button"
-                class="budget-chip"
-                data-budget-gb="90"
-                aria-pressed="true"
-              >
-                90 GB
-              </button>
-              <button
-                type="button"
-                class="budget-chip"
-                data-budget-gb="250"
-                aria-pressed="false"
-              >
-                250 GB
+                Sign in
               </button>
             </div>
-          </div>
-
-          <label class="host-field" for="contribute-strategy">
-            <span>Strategy</span>
-            <select id="contribute-strategy">
-              <option value="balanced" selected>
-                Balanced · mirror fragile + fill gaps
-              </option>
-              <option value="fill-gaps">Fill missing regions (0-host holes)</option>
-              <option value="mirror-fragile">
-                Mirror fragile 1-host chunks
-              </option>
-              <option value="upgrade-stale">Upgrade stale OSM epochs</option>
-            </select>
-          </label>
-
-          <label class="host-field" for="contribute-preset">
-            <span>Capability profile</span>
-            <select id="contribute-preset">
-              <option value="full" selected>
-                Full stack · tiles, routing, search, AI
-              </option>
-              <option value="navigation">
-                Navigation · tiles, routing, search
-              </option>
-              <option value="display">Display only · vector tiles, labels</option>
-              <option value="routing">Routing only · MLD &amp; matrix</option>
-            </select>
-          </label>
-
-          <label class="host-field" for="contribute-scope">
-            <span>Geographic scope</span>
-            <select id="contribute-scope">
-              <option value="visible" selected>Visible coverage map</option>
-              <option value="drawn">Drawn area below</option>
-              <option value="europe">Europe</option>
-              <option value="world">Whole network</option>
-            </select>
-          </label>
+          </form>
         </div>
+      </section>
 
-        <div class="contribute-footer">
-          <label class="contribute-toggle" for="contribute-community">
-            <input id="contribute-community" type="checkbox" />
-            <span
-              >Scan open community Nostr relays (coarse spatial
-              <code>#g</code> discovery)</span
-            >
-          </label>
-          <button
-            id="contribute-run"
-            type="button"
-            class="host-primary contribute-run-btn"
-          >
-            Find where I can help ↗
-          </button>
-        </div>
-
-        <p
-          id="contribute-status"
-          class="quiet"
-          role="status"
-          aria-live="polite"
+      <!-- Main 4-Tab Workspace -->
+      <div id="hc-workspace" class="hc-workspace">
+        <!-- TAB 1: MAPS -->
+        <section
+          id="panel-maps"
+          class="hc-tabpanel"
+          role="tabpanel"
+          aria-labelledby="tab-maps"
         >
-          Set your storage budget and strategy to plan high-impact mirrors and
-          z11-aligned builds.
-        </p>
-        <div
-          id="contribute-summary"
-          class="contribute-summary"
-          aria-live="polite"
-        ></div>
-        <div
-          id="contribute-actions"
-          class="contribute-actions"
-          aria-live="polite"
-        ></div>
-      </section>
-
-      <section id="federation" aria-labelledby="federation-title">
-        <div class="host-section-heading">
-          <h2 id="federation-title">Coverage &amp; peers</h2>
-          <span class="eyebrow">THIS HOST IS ALSO A CONSUMER</span>
-        </div>
-        <p>
-          Choose what you want to serve. Compare the local library with signed
-          maps from other hosts, mirror a verified file, or prepare a missing
-          area.
-        </p>
-        <form id="federation-peer-form" class="host-inline">
-          <label
-            >Discovery relay or HTTP host<input
-              id="federation-peer-url"
-              type="url"
-              placeholder="wss://relay.damus.io"
-              required /></label
-          ><label
-            >Publisher key<input
-              id="federation-peer-pubkey"
-              type="text"
-              pattern="[a-fA-F0-9]{64}"
-              placeholder="64-character key · required for relay discovery" /></label
-          ><button type="submit">Add trusted host</button
-          ><button type="button" id="federation-refresh">
-            Refresh coverage
-          </button>
-        </form>
-        <p class="quiet">
-          Use a discovery relay and the host’s publisher key to find maps
-          without a public HTTP address. An HTTP host URL can also provide its
-          key. The server verifies signed announcements and reads their Hashtree
-          archives over FIPS; an announcement alone is not verified coverage.
-        </p>
-        <div id="federation-peers"></div>
-        <p id="federation-status" role="status" aria-live="polite"></p>
-        <div class="federation-layout">
-          <div>
-            <label
-              >Preview<select
-                id="federation-preview-provider"
-                aria-label="Preview"
-              >
-                <option value="openfree">OpenFreeMap · world</option>
-                <option value="blank">Blank · no external basemap</option>
-              </select></label
-            >
-            <div id="federation-map" class="federation-map"></div>
-            <div class="host-inline">
-              <button id="federation-rect" type="button">Rectangle</button
-              ><button id="federation-polygon" type="button">Polygon</button
-              ><button id="federation-finish" type="button" disabled>
-                Finish polygon</button
-              ><button id="federation-view" type="button">
-                Use visible area</button
-              ><button id="federation-clear" type="button">Clear</button>
-            </div>
-            <p id="federation-area" class="quiet">
-              Draw an area, or use the visible area.
-            </p>
-          </div>
-          <div class="federation-controls-card">
-            <label
-              >Capability<select
-                id="federation-family"
-                aria-label="Capability"
-              ></select></label
-            ><label
-              >Display zoom<input
-                id="federation-zoom"
-                type="number"
-                min="0"
-                max="24"
-                value="14" /></label
-            ><label
-              >Routing reference<select
-                id="federation-reference"
-                aria-label="Routing reference"
-              >
-                <option value="">Automatic · prefer a local map</option>
-              </select></label
-            >
-            <p class="quiet">
-              Zoom applies to display geometry and imagery. Routing, search and
-              extraction have their own indexes.
-            </p>
-            <div class="host-actions">
-              <button id="federation-plan" type="button">
-                Check selected coverage
-              </button>
-              <button id="federation-inspect" type="button">
-                Inspect routing cells
-              </button>
-            </div>
-            <div id="federation-summary" aria-live="polite"></div>
-            <p id="federation-detail" role="status"></p>
-            <div class="host-inline">
-              <button id="federation-export" type="button" disabled>
-                Export report JSON</button
-              ><button id="federation-prepare" type="button" disabled>
-                Prepare this area…</button
-              ><a href="#library">Assemble local maps →</a>
-            </div>
-          </div>
-        </div>
-        <h3>Sources to compare</h3>
-        <div id="federation-sources" class="host-library"></div>
-        <p class="quiet">
-          Colors describe archive scope: green local, blue remote and verified,
-          amber unknown, purple incompatible, red missing among checked sources.
-          This is not a claim of real-world completeness or a guarantee that
-          every payload is reachable. Empty routing cells are valid coverage.
-        </p>
-        <section id="acquisition" aria-labelledby="area-acquisition-title">
-          <h3 id="area-acquisition-title">Complete this area</h3>
-          <p>
-            Use the area and sources selected above. Review several capabilities
-            together, acquire their data through Hashtree, and export one
-            self-contained Atlas file.
-          </p>
-          <label
-            >Area file name<input
-              id="area-name"
-              value="My offline area"
-              maxlength="80"
-          /></label>
-          <fieldset id="area-families">
-            <legend>Include these capabilities</legend>
-          </fieldset>
-          <div class="host-inline">
-            <label
-              >Minimum display zoom<input
-                id="area-min-zoom"
-                type="number"
-                min="0"
-                max="24"
-                value="0"
-            /></label>
-            <label
-              >Maximum display zoom<input
-                id="area-max-zoom"
-                type="number"
-                min="0"
-                max="24"
-                value="16"
-            /></label>
-            <label
-              >Routing padding cells<input
-                id="area-padding"
-                type="number"
-                min="0"
-                max="4"
-                value="1"
-            /></label>
-          </div>
-          <p class="quiet">
-            Planning reads directories and catalogs. Transfer estimates count
-            stored blocks; Hashtree chunk overhead is additional. Search and
-            routing are independent of display zoom.
-          </p>
-          <button id="area-review" type="button">Review area acquisition</button>
-          <p id="area-status" role="status" aria-live="polite"></p>
-          <div id="area-jobs" class="host-library"></div>
-        </section>
-        <h3>Mirror downloads</h3>
-        <p class="quiet">
-          Full files are downloaded by the server through Hashtree. Transfers
-          can be paused and resumed, then enter the existing import queue.
-          Imported maps can be composed or assembled into one self-contained
-          Atlas file.
-        </p>
-        <div id="federation-mirrors" class="host-library"></div>
-      </section>
-
-      <!-- TAB 4 SECTIONS: Delivery & Sovereignty (FIPS, HTTPS, Blossom, Nostr, Default Views) -->
-      <section id="fips" aria-label="FIPS and delivery provider">
-        <div class="fips-heading">
-          <div>
-            <p class="eyebrow">LIVE DELIVERY PROVIDER</p>
-            <h2 id="fips-state">Waiting for status…</h2>
-          </div>
-          <p id="fips-updated" class="quiet" role="status">
-            Open this tab to check the provider.
-          </p>
-        </div>
-        <form id="fips-settings" class="fips-settings">
-          <h3>How consumers reach your maps</h3>
-          <p>
-            FIPS carries verified map data and map operations without DNS. HTTPS
-            enables direct browser delivery. Blossom mirrors accelerate offline
-            or regional downloads. Nostr announces spatial coverage,
-            capabilities, and default views.
-          </p>
-          <div class="host-actions fips-toggle-row">
-            <label class="fips-toggle-pill"
-              ><input id="fips-enabled" type="checkbox" checked /> Serve maps
-              over FIPS mesh</label
-            >
-            <label class="fips-toggle-pill"
-              ><input id="fips-http" type="checkbox" /> Allow HTTPS / HTTP
-              delivery for direct web access</label
-            >
-          </div>
-          <div class="fips-panels fips-settings-grid">
-            <label for="fips-seed-input"
-              >FIPS bootstrap seeds<textarea
-                id="fips-seed-input"
-                rows="3"
-                spellcheck="false"
-                placeholder="wss://seed.example/fips"
-              ></textarea>
-            </label>
-            <label for="fips-relay-input"
-              >Nostr discovery relays<textarea
-                id="fips-relay-input"
-                rows="3"
-                spellcheck="false"
-                placeholder="wss://relay.example"
-              ></textarea>
-            </label>
-            <!-- Wave 2 Blossom mirror settings slot -->
-            <label class="fips-blossom-field" for="fips-blossom-input"
-              >Blossom mirror URLs
-              <span class="field-tag">Optional · BUD-01</span>
-              <textarea
-                id="fips-blossom-input"
-                rows="2"
-                spellcheck="false"
-                placeholder="https://blossom.example&#10;http://127.0.0.1:24242"
-              ></textarea>
-            </label>
-          </div>
-          <p class="quiet">
-            One URL per line. Consumers verify every block against the Hashtree
-            Merkle root regardless of transport. Private maps are withheld from
-            public relays and gated at the transport layer. Local/LAN
-            administration stays available here.
-          </p>
-          <div class="host-actions">
-            <button id="fips-save" class="host-primary-inline" type="submit">
-              Apply delivery settings
-            </button>
-          </div>
-          <p id="fips-settings-status" role="status"></p>
-        </form>
-        <div class="fips-metrics">
-          <article data-accent="violet">
-            <span>Connected peers</span><strong id="fips-peers">—</strong>
-          </article>
-          <article data-accent="cobalt">
-            <span>Blob reads / tool calls</span
-            ><strong id="fips-lookups">—</strong>
-          </article>
-          <article data-accent="cyan">
-            <span>Blob bytes read</span><strong id="fips-blob-bytes">—</strong>
-          </article>
-          <article data-accent="emerald">
-            <span>Uptime</span><strong id="fips-uptime">—</strong>
-          </article>
-        </div>
-        <div class="fips-panels">
-          <article class="fips-card">
-            <h3>Your published library</h3>
-            <p id="fips-map">Provider status has not arrived yet.</p>
-            <div id="fips-maps" class="fips-map-list"></div>
-            <dl>
-              <dt>Content identities</dt>
-              <dd id="fips-root">—</dd>
-              <dt>Provider identity</dt>
-              <dd id="fips-identity">—</dd>
-              <dt>Block size / service port</dt>
-              <dd id="fips-blocks">—</dd>
-            </dl>
-            <button id="fips-copy" type="button" disabled>
-              Copy connection descriptor
-            </button>
-            <details id="fips-descriptor">
-              <summary>Connection descriptor</summary>
-              <pre id="fips-json"></pre>
-            </details>
-            <p id="fips-copy-status" class="quiet" role="status"></p>
-          </article>
-          <article class="fips-card">
-            <h3>Connections &amp; traffic</h3>
-            <dl>
-              <dt>Bootstrap seeds</dt>
-              <dd id="fips-seeds">—</dd>
-              <dt>FIPS traffic sent / received</dt>
-              <dd id="fips-traffic">—</dd>
-              <dt>Frames sent / received</dt>
-              <dd id="fips-frames">—</dd>
-              <dt>Reconnects / rejected frames</dt>
-              <dd id="fips-reconnects">—</dd>
-              <dt>Last blob lookup</dt>
-              <dd id="fips-activity">—</dd>
-            </dl>
-            <p id="fips-policy" class="quiet"></p>
-            <p class="quiet">
-              Blob bytes count data read for peer requests. FIPS traffic
-              includes protocol overhead. Counters reset when the provider
-              restarts.
-            </p>
-          </article>
-        </div>
-        <div class="host-actions fips-controls">
-          <button id="fips-refresh" type="button">Refresh now</button>
-          <label
-            ><input id="fips-auto" type="checkbox" checked />
-            Auto-refresh</label
-          >
-          <label
-            >Refresh every
-            <select id="fips-interval" aria-label="FIPS refresh interval">
-              <option value="5">5 seconds</option>
-              <option value="15">15 seconds</option>
-              <option value="30">30 seconds</option>
-            </select></label
-          >
-        </div>
-        <p id="fips-message" class="quiet" role="status">
-          Map delivery continues while new maps are prepared.
-        </p>
-      </section>
-
-      <section
-        id="root-manifests"
-        class="v4-root-manifests"
-        aria-labelledby="root-manifests-title"
-      >
-        <div class="host-list-heading">
-          <div>
-            <p class="eyebrow">KIND 30065 · TRUSTED AUTHORITY + TRUSTLESS STRIPING</p>
-            <h2 id="root-manifests-title">
-              Snapshot Root Manifests &amp; Merkle Delta-Sync
-            </h2>
-          </div>
-          <div class="host-actions">
-            <a href="/root-manifests" target="_blank" rel="noopener"
-              >GET /root-manifests ↗</a
-            >
-            <button id="rm-refresh" type="button">Refresh manifests</button>
-          </div>
-        </div>
-        <p class="quiet">
-          Sign replaceable <code>kind:30065</code> Snapshot Root Manifests to
-          pin canonical <code>z5</code> family Merkle roots. Clients verify
-          roots against trusted manifests and stripe verified blocks from any
-          FIPS peer announcing matching <code>family-root</code> tags.
-        </p>
-
-        <div class="v4-rm-grid">
-          <article class="fips-card v4-rm-card">
-            <h3>Publish Root Manifest (<code>kind:30065</code>)</h3>
-            <form id="rm-publish-form" class="v4-rm-form" novalidate>
-              <div class="host-field">
-                <label for="rm-collection">Collection name</label>
-                <span id="rm-collection-hint" class="field-hint"
-                  >Lowercase slug (a–z, 0–9, ._-), e.g. europe or dach</span
-                >
-                <input
-                  id="rm-collection"
-                  type="text"
-                  required
-                  value="europe"
-                  pattern="^[a-z0-9][a-z0-9._-]{0,63}$"
-                  aria-describedby="rm-collection-hint"
-                  data-error="rm-collection-error"
-                  spellcheck="false"
-                  autocomplete="off"
-                />
-                <div id="rm-collection-error" class="field-error">
-                  Error: Enter a lowercase collection slug starting with a
-                  letter or digit (e.g. europe, dach, austria).
-                </div>
+          <div class="hc-panel-inner">
+            <div class="hc-toolbar">
+              <div class="hc-toolbar-title">
+                <h1>Maps</h1>
+                <p id="maps-summary" class="hc-muted">Loading hosted library…</p>
               </div>
-
-              <div class="host-field">
-                <label for="rm-revision">Snapshot revision</label>
-                <span id="rm-revision-hint" class="field-hint"
-                  >Release tag (letters, digits, ._-), e.g. 2026-12</span
+              <div class="hc-toolbar-actions">
+                <a
+                  id="maps-open-https"
+                  class="hc-btn hc-btn-secondary"
+                  href="/"
+                  target="_blank"
+                  rel="noopener"
                 >
-                <input
-                  id="rm-revision"
-                  type="text"
-                  required
-                  pattern="^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
-                  aria-describedby="rm-revision-hint"
-                  data-error="rm-revision-error"
-                  spellcheck="false"
-                  autocomplete="off"
-                />
-                <div id="rm-revision-error" class="field-error">
-                  Error: Enter a revision tag such as 2026-12 or 2026-12-07.
-                </div>
-              </div>
-
-              <div class="host-field">
-                <label for="rm-base-world">Compact World base root (optional)</label>
-                <span id="rm-base-world-hint" class="field-hint"
-                  >Optional 64-character lowercase hex SHA-256 of baseWorldRoot</span
+                  Open Map · HTTPS ↗
+                </a>
+                <a
+                  id="maps-open-fips"
+                  class="hc-btn hc-btn-secondary"
+                  href="/"
+                  target="_blank"
+                  rel="noopener"
+                  hidden
                 >
-                <input
-                  id="rm-base-world"
-                  type="text"
-                  placeholder="64 lowercase hex characters (optional)"
-                  pattern="^[a-f0-9]{64}$"
-                  aria-describedby="rm-base-world-hint"
-                  data-error="rm-base-world-error"
-                  spellcheck="false"
-                  autocomplete="off"
-                />
-                <div id="rm-base-world-error" class="field-error">
-                  Error: Enter exactly 64 lowercase hexadecimal characters, or
-                  leave blank.
-                </div>
-              </div>
-
-              <fieldset class="v4-rm-shard-fieldset">
-                <legend>Hosted v4 canonical z5 shards</legend>
-                <div id="rm-shard-choices" class="v4-rm-shard-choices">
-                  <p class="quiet">Loading hosted v4 shards…</p>
-                </div>
-              </fieldset>
-
-              <div class="host-actions">
+                  Open Map · FIPS ↗
+                </a>
                 <button
-                  id="rm-publish-btn"
-                  type="submit"
-                  class="host-primary-inline"
+                  id="maps-jump-announcements"
+                  class="hc-btn hc-btn-ghost"
+                  type="button"
+                >
+                  Signed Announcements
+                </button>
+                <button
+                  id="maps-combine-btn"
+                  class="hc-btn hc-btn-primary"
+                  type="button"
                   disabled
                 >
-                  Sign &amp; publish kind:30065 manifest ↗
+                  Combine Selected
                 </button>
               </div>
-              <p id="rm-publish-status" class="quiet" role="status"></p>
-            </form>
-          </article>
-
-          <div class="v4-rm-right-col">
-            <article class="fips-card v4-rm-card">
-              <h3>Published Snapshot Root Manifests</h3>
-              <div id="rm-published-list" class="v4-rm-published-list">
-                <p class="quiet">Loading signed root manifests…</p>
-              </div>
-            </article>
-
-            <article class="fips-card v4-rm-card">
-              <h3>Active <code>family-root</code> Ads (<code>kind:30064</code>)</h3>
-              <div id="rm-family-ads" class="v4-rm-family-ads">
-                <p class="quiet">Checking advertised family roots…</p>
-              </div>
-            </article>
-          </div>
-        </div>
-
-        <article id="merkle-sync-card" class="fips-card v4-merkle-sync-card">
-          <div class="v4-ms-head">
-            <div>
-              <p class="eyebrow">BLOCK-LEVEL ZERO-COPY MIRRORING</p>
-              <h3>Merkle Delta-Sync Status &amp; Planner</h3>
             </div>
-          </div>
-          <p id="ms-stats" class="v4-ms-stats" role="status">
-            Checking local v4 SHA-256 block index…
-          </p>
-          <p class="quiet">
-            Compare any local <code>.atlas</code> v4 archive against a signed
-            <code>kind:30065</code> Root Manifest shard via
-            <code>packages/acquisition/src/merkle-sync.ts</code>. Unchanged
-            families copy locally with zero network transfer; modified families
-            reuse ~85–95% of unchanged <code>sha256</code> blocks across monthly
-            OSM updates while static <code>DEM1</code>/imagery families stay
-            100% reused.
-          </p>
-          <form id="ms-plan-form" class="v4-ms-form" novalidate>
-            <div class="v4-ms-grid">
-              <label class="host-field" for="ms-local-map"
-                ><span>Local v4 archive (previous revision)</span>
-                <select id="ms-local-map"></select>
-              </label>
-              <label class="host-field" for="ms-target-manifest"
-                ><span>Target signed kind:30065 manifest</span>
-                <select id="ms-target-manifest"></select>
-              </label>
-              <div class="host-field">
-                <label for="ms-target-shard">Target z5 shard</label>
-                <span id="ms-shard-hint" class="field-hint"
-                  >Format: z5/x/y (0–31)</span
+
+            <div id="maps-combine-bar" class="hc-banner" hidden>
+              <span id="maps-combine-summary">0 maps selected</span>
+              <div class="hc-row">
+                <a
+                  id="maps-combine-open"
+                  class="hc-btn hc-btn-secondary hc-btn-sm"
+                  href="/"
+                  target="_blank"
+                  rel="noopener"
                 >
-                <input
-                  id="ms-target-shard"
-                  type="text"
-                  list="ms-shard-suggestions"
-                  placeholder="z5/17/11"
-                  required
-                  pattern="^z5\/([0-9]|[12][0-9]|3[01])\/([0-9]|[12][0-9]|3[01])$"
-                  aria-describedby="ms-shard-hint"
-                  data-error="ms-shard-error"
-                  spellcheck="false"
-                  autocomplete="off"
-                />
-                <div id="ms-shard-error" class="field-error">
-                  Error: Enter a canonical shard ID in the format z5/x/y (0–31).
-                </div>
-                <datalist id="ms-shard-suggestions"></datalist>
+                  Open Combined Map ↗
+                </a>
+                <button
+                  id="maps-combine-export"
+                  class="hc-btn hc-btn-primary hc-btn-sm"
+                  type="button"
+                >
+                  Export Combined .atlas
+                </button>
+                <button
+                  id="maps-combine-clear"
+                  class="hc-btn hc-btn-ghost hc-btn-sm"
+                  type="button"
+                >
+                  Clear
+                </button>
               </div>
             </div>
-            <div id="ms-remote-json-wrap" class="host-field" hidden>
-              <label for="ms-remote-json"
-                >Remote signed kind:30065 Nostr event JSON</label
-              >
-              <textarea
-                id="ms-remote-json"
-                rows="4"
-                spellcheck="false"
-                placeholder='{"kind":30065,"pubkey":"...","tags":[...],"content":"...","sig":"..."}'
-              ></textarea>
-            </div>
-            <div class="host-actions">
-              <button
-                id="ms-plan-btn"
-                type="submit"
-                class="host-primary-inline"
-              >
-                Analyze Merkle delta ↗
-              </button>
-            </div>
-          </form>
-          <div id="ms-plan-result" class="v4-ms-result" aria-live="polite"></div>
-          <details class="v4-accordion v4-ms-guide">
-            <summary>Host-to-host Merkle delta-sync workflow (merkleSyncArchive)</summary>
-            <p class="quiet">
-              Mirroring scripts call
-              <code>merkleSyncArchive({ previousPath, outputPath, manifest, families: remoteTargetsFromRootManifest(verified, shard), fetchBlob })</code>
-              from <code>packages/acquisition/src/merkle-sync.ts</code>. Every
-              <code>FAM1</code>, <code>PAG1</code>, and payload block is
-              verified by SHA-256 and <code>merkleRoot</code> before atomic
-              rename.
-            </p>
-          </details>
-        </article>
-      </section>
 
-      <section id="discovery" class="host-discovery-card">
-        <div class="host-list-heading">
-          <h2>Nostr discovery &amp; Hashtree publication</h2>
-          <span class="eyebrow">SPATIAL ANNOUNCEMENTS · KIND 30064</span>
-        </div>
-        <p>
-          Publish a map from your library to make it discoverable through this
-          host’s Nostr relays and readable as verified 64 KiB Hashtree blocks.
-          Its single <code>.atlas</code> file stays downloadable.
-        </p>
-        <p id="discovery-identity" class="quiet"></p>
-        <button id="discovery-base" type="button">Publish the base map</button>
-        <p id="discovery-status" role="status"></p>
-        <div id="discovery-jobs" class="host-library"></div>
-      </section>
-
-      <div id="delivery-views-slot" class="delivery-views-slot"></div>
-
-      <!-- TAB 5 SECTIONS: Operations Policy, Storage & Workspaces, Host Diagnostics -->
-      <section id="operations">
-        <section class="host-package">
-          <div>
-            <p class="eyebrow">CURRENT BASE PACKAGE</p>
-            <h2 id="host-package">Loading…</h2>
-            <p id="host-coverage"></p>
-          </div>
-          <div>
-            <p class="eyebrow">CONTEXTVM</p>
-            <p id="host-cvm">Checking…</p>
+            <div id="maps-grid" class="hc-maps-grid" aria-live="polite"></div>
           </div>
         </section>
-        <div class="host-list-heading">
-          <h2>Server-side operation policies</h2>
-          <button id="host-refresh" type="button">Refresh catalog</button>
-        </div>
-        <p id="host-status" role="status">Loading tools…</p>
-        <div id="host-tools"></div>
-        <footer class="host-note">
-          Host administration · Changes persist on disk. These switches control
-          server computation (Routing, Matrix, Search, Peaks, Extract, Chat);
-          they do not remove downloadable data or disable a consumer’s locally
-          installed tools. Prepared maps expose their available operations at
-          their own HTTP endpoints.
-        </footer>
-      </section>
 
-      <section id="storage" class="workspace-storage">
-        <div class="host-list-heading">
-          <h2>Storage &amp; build workspaces</h2>
-          <span class="eyebrow">NVME / NAS CHECKPOINTS</span>
-        </div>
-        <div class="storage-route" aria-label="Storage layout">
-          <article class="storage-place storage-maps">
-            <p class="eyebrow">01 / FINISHED MAPS</p>
-            <h2>A permanent home.</h2>
-            <p>Your published .atlas files stay on the map disk.</p>
-            <strong id="work-primary-free">Checking space…</strong
-            ><meter
-              id="work-primary-meter"
-              aria-label="Free map disk space"
-            ></meter
-            ><code id="work-primary-path"></code>
-          </article>
-          <span class="storage-route-arrow" aria-hidden="true">←</span>
-          <article class="storage-place storage-builds">
-            <p class="eyebrow">02 / WORK IN PROGRESS</p>
-            <h2>Space to prepare.</h2>
-            <p id="work-layout-note">
-              Choose where PBF builds keep their intermediate files.
-            </p>
-            <strong id="work-extra-free">Map disk by default</strong
-            ><meter
-              id="work-extra-meter"
-              aria-label="Free working disk space"
-              hidden
-            ></meter
-            ><code id="work-extra-path"></code>
-          </article>
-        </div>
-        <form id="work-storage-form" class="storage-settings">
-          <div class="host-step-heading">
-            <span class="host-step-number">↳</span>
-            <h2>Where should builds work?</h2>
-            <button id="work-refresh" type="button">Refresh disks</button>
-          </div>
-          <fieldset class="storage-policies">
-            <legend class="sr-only">Build storage policy</legend>
-            <label
-              ><input
-                type="radio"
-                name="work-policy"
-                value="map-disk"
-                checked
-              /><span
-                ><strong>Map disk</strong
-                ><small>Everything stays together.</small></span
-              ></label
-            >
-            <label
-              ><input
-                type="radio"
-                name="work-policy"
-                value="when-needed"
-              /><span
-                ><strong>Use extra space when needed</strong
-                ><small
-                  >Choose the extra location when the map disk falls short of
-                  the build estimate.</small
-                ></span
-              ></label
-            >
-            <label
-              ><input type="radio" name="work-policy" value="always" /><span
-                ><strong>Always use extra space</strong
-                ><small
-                  >Give every new PBF build the selected workspace.</small
-                ></span
-              ></label
-            >
-          </fieldset>
-          <div id="work-extra-options">
-            <h3>Choose a location on this server</h3>
-            <p class="quiet">
-              Use a detected location, or enter a mounted folder. Atlas creates
-              its own atlas-workspaces folder inside it.
-            </p>
-            <div id="work-locations" class="storage-locations"></div>
-            <div class="storage-folder-fields">
-              <label
-                >Folder on the server<input
-                  id="work-path"
-                  type="text"
-                  autocomplete="off"
-                  placeholder="/mnt/build-disk or a mounted NAS folder" /></label
-              ><label
-                >Name<input
-                  id="work-label"
-                  type="text"
-                  maxlength="80"
-                  placeholder="MyCloud NAS"
-              /></label>
+        <!-- TAB 2: CREATE -->
+        <section
+          id="panel-create"
+          class="hc-tabpanel"
+          role="tabpanel"
+          aria-labelledby="tab-create"
+          hidden
+        >
+          <div class="hc-panel-inner">
+            <div class="hc-toolbar">
+              <div class="hc-toolbar-title">
+                <h1>Create Map Package</h1>
+                <p class="hc-muted">
+                  Start from a curated template, pick your region or continent,
+                  and compile or mirror deterministic <code>.atlas</code> v4
+                  shards.
+                </p>
+              </div>
+              <div class="hc-toolbar-actions">
+                <button
+                  id="create-sources-trigger"
+                  class="hc-btn hc-btn-secondary"
+                  type="button"
+                  aria-expanded="false"
+                  aria-controls="hc-sources-drawer"
+                >
+                  Source files…
+                </button>
+              </div>
             </div>
-            <button id="work-test" type="button">Test this folder</button>
-            <p id="work-test-result" role="status"></p>
-          </div>
-          <div class="storage-explanation">
-            <h3 id="work-placement-title">
-              One file at the end. Room along the way.
-            </h3>
-            <p id="work-placement-detail">
-              A local disk can hold the whole workspace. With NAS assistance,
-              extracted PBFs and intermediate map archives go to the NAS;
-              writable databases and temporary indexes stay on the map disk.
-            </p>
-            <p>
-              Finished maps are verified and stored in your map library. Each
-              build keeps its assigned paths through stop, resume and server
-              restart. Existing builds are not moved.
-            </p>
-          </div>
-          <div class="storage-save">
-            <button type="submit" id="work-save">Save build storage</button>
-            <p id="work-status" role="status">
-              Applies to new builds from PBF files in the source library.
-              Imports and amendments keep their existing storage.
-            </p>
-          </div>
-        </form>
-      </section>
 
-      <section
-        id="host-diagnostics"
-        class="host-diagnostics"
-        aria-labelledby="host-diagnostics-title"
-      >
-        <div class="host-list-heading">
-          <h2 id="host-diagnostics-title">Host diagnostics &amp; endpoints</h2>
-          <span class="eyebrow">RUNTIME INSPECTION</span>
-        </div>
-        <dl class="diag-grid">
-          <div class="diag-item">
-            <dt>Release</dt>
-            <dd id="diag-release">—</dd>
+            <!-- Step 1: 5 Curated Template Cards -->
+            <section class="hc-section" aria-labelledby="create-templates-heading">
+              <div class="hc-section-head">
+                <h2 id="create-templates-heading">1. Choose a template</h2>
+                <div
+                  id="create-source-mode"
+                  class="hc-segmented"
+                  role="radiogroup"
+                  aria-label="Build source mode"
+                >
+                  <button
+                    type="button"
+                    class="hc-seg-btn"
+                    data-source-mode="compile"
+                    aria-pressed="true"
+                  >
+                    Compile from OSM PBF
+                  </button>
+                  <button
+                    type="button"
+                    class="hc-seg-btn"
+                    data-source-mode="mirror"
+                    aria-pressed="false"
+                  >
+                    Mirror from Network
+                    <span id="create-mirror-count" class="hc-badge-inline" hidden></span>
+                  </button>
+                </div>
+              </div>
+
+              <div
+                id="create-template-grid"
+                class="hc-template-grid"
+                role="radiogroup"
+                aria-label="Map package templates"
+              >
+                <button
+                  type="button"
+                  class="hc-template-card"
+                  data-template="world-overview"
+                  aria-pressed="false"
+                >
+                  <div class="hc-template-top">
+                    <strong>World Overview (z0–6)</strong>
+                    <span class="hc-pill hc-pill-info">~110 MiB</span>
+                  </div>
+                  <p>
+                    Compact global basemap with coastlines, water, admin L1–4
+                    boundaries, and major cities. 1-click from Planet PBF,
+                    Natural Earth, or Mirror.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  class="hc-template-card"
+                  data-template="world-geometry"
+                  aria-pressed="false"
+                >
+                  <div class="hc-template-top">
+                    <strong>World / Continent Full Geometry (z0–16)</strong>
+                    <span class="hc-pill hc-pill-ok">~35–100 GiB</span>
+                  </div>
+                  <p>
+                    Auto-sharded canonical <code>z5</code> display &amp; labels
+                    (<code>TIL3</code> + <code>TPK1</code>), queued sequentially
+                    with automatic scratch pruning.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  class="hc-template-card"
+                  data-template="regional-nav"
+                  aria-pressed="true"
+                >
+                  <div class="hc-template-top">
+                    <strong>Regional Nav + Search</strong>
+                    <span class="hc-pill hc-pill-accent">Recommended</span>
+                  </div>
+                  <p>
+                    Full <code>z0–16</code> display, labels, 3-mode offline
+                    routing (walk/bike/drive), and search/reverse geocoding
+                    without heavy raw objects.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  class="hc-template-card"
+                  data-template="regional-full"
+                  aria-pressed="false"
+                >
+                  <div class="hc-template-top">
+                    <strong>Regional Full Stack (AI &amp; Analytics)</strong>
+                    <span class="hc-pill">All layers</span>
+                  </div>
+                  <p>
+                    Complete cartography, 3-mode routing, search,
+                    <code>ai-scene</code>, <code>features/*</code>, boundaries,
+                    and raw OSM objects.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  class="hc-template-card"
+                  data-template="optional-upload"
+                  aria-pressed="false"
+                >
+                  <div class="hc-template-top">
+                    <strong>Optional Family / Upload</strong>
+                    <span class="hc-pill">Upload &amp; Add-ons</span>
+                  </div>
+                  <p>
+                    Upload existing <code>.atlas</code> / MBTiles archives or
+                    build standalone <code>DEM1</code> terrain,
+                    <code>POI1/KNO1</code>, WebP/AVIF COG imagery, and
+                    <code>GTF1</code> transit.
+                  </p>
+                </button>
+              </div>
+            </section>
+
+            <!-- Dynamic Configuration Body for Templates 1–4 -->
+            <form id="create-build-form" class="hc-stack" novalidate>
+              <!-- World Overview Info -->
+              <section id="create-world-overview-box" class="hc-card" hidden>
+                <h3>World Overview (z0–6)</h3>
+                <p class="hc-muted">
+                  Builds a single <code>~110 MiB</code> compact world archive
+                  (<code>compactWorld: true</code>, admin levels 1–4, water,
+                  major cities) ideal as a global base layer beneath regional
+                  <code>z5</code> shards.
+                </p>
+                <div class="hc-field">
+                  <label for="create-world-name">Archive title</label>
+                  <span id="create-world-name-hint" class="hc-hint">
+                    Shown in the library and client layer picker (1–80 chars).
+                  </span>
+                  <input
+                    id="create-world-name"
+                    type="text"
+                    required
+                    maxlength="80"
+                    value="World Overview (z0–6)"
+                    aria-invalid="false"
+                    aria-describedby="create-world-name-hint"
+                    data-error="create-world-name-error"
+                  />
+                  <div id="create-world-name-error" class="error-msg">
+                    <span role="img" aria-label="Error">⚠</span> Enter a title
+                    between 1 and 80 characters.
+                  </div>
+                </div>
+              </section>
+
+              <!-- World / Continent Full Geometry Batch Panel -->
+              <section id="create-continent-box" class="hc-card" hidden>
+                <div class="hc-card-head">
+                  <div>
+                    <h3>2. Select World or Continent Shards</h3>
+                    <p class="hc-muted">
+                      Queues canonical <code>z5</code> shards sequentially so
+                      NVMe scratch stays bounded (&lt;60 GiB peak).
+                    </p>
+                  </div>
+                  <span id="create-continent-estimate" class="hc-pill hc-pill-ok">
+                    Europe · ~35 GiB
+                  </span>
+                </div>
+
+                <div
+                  id="create-continent-chips"
+                  class="hc-chip-row"
+                  role="radiogroup"
+                  aria-label="Continent scope"
+                >
+                  <button
+                    type="button"
+                    class="hc-chip"
+                    data-continent="all"
+                    aria-pressed="false"
+                  >
+                    All Inhabited (~100 GiB)
+                  </button>
+                  <button
+                    type="button"
+                    class="hc-chip"
+                    data-continent="europe"
+                    aria-pressed="true"
+                  >
+                    Europe (~35 GiB)
+                  </button>
+                  <button
+                    type="button"
+                    class="hc-chip"
+                    data-continent="north-america"
+                    aria-pressed="false"
+                  >
+                    North America
+                  </button>
+                  <button
+                    type="button"
+                    class="hc-chip"
+                    data-continent="asia"
+                    aria-pressed="false"
+                  >
+                    Asia
+                  </button>
+                  <button
+                    type="button"
+                    class="hc-chip"
+                    data-continent="south-america"
+                    aria-pressed="false"
+                  >
+                    South America
+                  </button>
+                  <button
+                    type="button"
+                    class="hc-chip"
+                    data-continent="africa"
+                    aria-pressed="false"
+                  >
+                    Africa
+                  </button>
+                  <button
+                    type="button"
+                    class="hc-chip"
+                    data-continent="oceania"
+                    aria-pressed="false"
+                  >
+                    Oceania
+                  </button>
+                </div>
+
+                <div class="hc-check-grid">
+                  <label class="hc-check">
+                    <input
+                      id="create-auto-prune"
+                      type="checkbox"
+                      checked
+                    />
+                    <span>
+                      <strong>Auto-prune build scratch after each shard</strong>
+                      <small>Frees <code>.osm-preparation</code> artifacts immediately after each verified shard.</small>
+                    </span>
+                  </label>
+                  <label class="hc-check">
+                    <input
+                      id="create-auto-manifest"
+                      type="checkbox"
+                      checked
+                    />
+                    <span>
+                      <strong>Auto-update kind:30065 Root Manifest</strong>
+                      <small>Publishes updated shard Merkle roots so mirrors can delta-sync immediately.</small>
+                    </span>
+                  </label>
+                </div>
+              </section>
+
+              <!-- Mirror Source Hint (when Mirror mode active) -->
+              <section id="create-mirror-box" class="hc-card hc-card-accent" hidden>
+                <h3>Mirror from Network (Merkle Delta-Sync)</h3>
+                <p id="create-mirror-summary" class="hc-muted">
+                  Near-zero CPU and scratch disk. Downloads SHA-256 verified v4
+                  blocks from discovered peers matching signed
+                  <code>kind:30064</code>/<code>kind:30065</code> manifests.
+                </p>
+                <div id="create-mirror-peers" class="hc-muted"></div>
+              </section>
+
+              <!-- Step 2: Area Picker (Regional Templates) -->
+              <section id="create-area-box" class="hc-card">
+                <div class="hc-card-head">
+                  <div>
+                    <h3>2. Pick Area</h3>
+                    <p id="create-area-summary" class="hc-muted">
+                      Click a canonical <code>z5</code> shard, draw a rectangle,
+                      or trace a custom polygon.
+                    </p>
+                  </div>
+                  <div class="hc-row">
+                    <button
+                      id="create-mode-shard"
+                      class="hc-btn hc-btn-secondary hc-btn-sm"
+                      type="button"
+                      aria-pressed="true"
+                    >
+                      Click z5 Shard
+                    </button>
+                    <button
+                      id="create-mode-rect"
+                      class="hc-btn hc-btn-secondary hc-btn-sm"
+                      type="button"
+                      aria-pressed="false"
+                    >
+                      Rectangle
+                    </button>
+                    <button
+                      id="create-mode-poly"
+                      class="hc-btn hc-btn-secondary hc-btn-sm"
+                      type="button"
+                      aria-pressed="false"
+                    >
+                      Polygon
+                    </button>
+                    <button
+                      id="create-area-fit"
+                      class="hc-btn hc-btn-ghost hc-btn-sm"
+                      type="button"
+                    >
+                      Fit
+                    </button>
+                    <button
+                      id="create-area-clear"
+                      class="hc-btn hc-btn-ghost hc-btn-sm"
+                      type="button"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+
+                <div class="hc-area-controls">
+                  <div class="hc-field">
+                    <label for="create-map-name">Map name</label>
+                    <span id="create-map-name-hint" class="hc-hint">
+                      1–80 characters; auto-filled when clicking a z5 shard.
+                    </span>
+                    <input
+                      id="create-map-name"
+                      type="text"
+                      required
+                      maxlength="80"
+                      value="Shard z5/17/11"
+                      aria-invalid="false"
+                      aria-describedby="create-map-name-hint"
+                      data-error="create-map-name-error"
+                    />
+                    <div id="create-map-name-error" class="error-msg">
+                      <span role="img" aria-label="Error">⚠</span> Enter a map
+                      name between 1 and 80 characters.
+                    </div>
+                  </div>
+
+                  <div class="hc-field">
+                    <label for="create-shard-input">Canonical z5 shard</label>
+                    <span id="create-shard-input-hint" class="hc-hint">
+                      Format <code>z5/x/y</code> (0–31), e.g. <code>z5/17/11</code>.
+                    </span>
+                    <input
+                      id="create-shard-input"
+                      type="text"
+                      pattern="^z5\/([0-9]|[12][0-9]|3[01])\/([0-9]|[12][0-9]|3[01])$"
+                      value="z5/17/11"
+                      aria-invalid="false"
+                      aria-describedby="create-shard-input-hint"
+                      data-error="create-shard-input-error"
+                    />
+                    <div id="create-shard-input-error" class="error-msg">
+                      <span role="img" aria-label="Error">⚠</span> Use canonical
+                      format <code>z5/x/y</code> with coordinates 0–31.
+                    </div>
+                  </div>
+
+                  <div class="hc-field">
+                    <label for="create-source-select">Source data</label>
+                    <span id="create-source-select-hint" class="hc-hint">
+                      Verified PBF cache, Geofabrik auto-download, or existing
+                      Atlas map.
+                    </span>
+                    <select
+                      id="create-source-select"
+                      aria-describedby="create-source-select-hint"
+                    >
+                      <option value="geofabrik">Auto-select covering Geofabrik PBF</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="hc-chip-row hc-shard-shortcuts" id="create-shard-shortcuts">
+                  <span class="hc-muted hc-text-sm">Quick z5 shards:</span>
+                  <button type="button" class="hc-chip" data-quick-shard="z5/17/11">
+                    z5/17/11 · Austria &amp; Vienna
+                  </button>
+                  <button type="button" class="hc-chip" data-quick-shard="z5/16/11">
+                    z5/16/11 · W. Alps &amp; CH
+                  </button>
+                  <button type="button" class="hc-chip" data-quick-shard="z5/17/10">
+                    z5/17/10 · Berlin &amp; Prague
+                  </button>
+                  <button type="button" class="hc-chip" data-quick-shard="z5/16/10">
+                    z5/16/10 · W. Germany &amp; Benelux
+                  </button>
+                </div>
+
+                <div
+                  id="create-map-preview"
+                  class="hc-map-canvas"
+                  aria-label="Interactive area picker map"
+                ></div>
+                <div class="hc-map-foot">
+                  <span id="create-preview-status" class="hc-muted hc-text-sm">
+                    Click the map to select a canonical z5 shard.
+                  </span>
+                  <div class="hc-row">
+                    <label class="hc-inline-label" for="create-preview-provider">Basemap</label>
+                    <select id="create-preview-provider" class="hc-select-sm">
+                      <option value="openfreemap">OpenFreeMap</option>
+                      <option value="blank">Plain canvas</option>
+                    </select>
+                  </div>
+                </div>
+              </section>
+
+              <!-- Step 3: Collapsible Customize Properties Drawer -->
+              <details id="create-customize" class="hc-details">
+                <summary>Customize properties (zoom, layers, ocean, routing, features)</summary>
+                <div class="hc-details-body hc-stack">
+                  <div class="hc-grid-3">
+                    <div class="hc-field">
+                      <label for="create-min-zoom">Min zoom</label>
+                      <span id="create-min-zoom-hint" class="hc-hint">0–16</span>
+                      <input
+                        id="create-min-zoom"
+                        type="number"
+                        min="0"
+                        max="16"
+                        value="5"
+                        required
+                        aria-invalid="false"
+                        aria-describedby="create-min-zoom-hint"
+                        data-error="create-min-zoom-error"
+                      />
+                      <div id="create-min-zoom-error" class="error-msg">
+                        <span role="img" aria-label="Error">⚠</span> Enter a
+                        zoom level from 0 to 16.
+                      </div>
+                    </div>
+                    <div class="hc-field">
+                      <label for="create-max-zoom">Max zoom</label>
+                      <span id="create-max-zoom-hint" class="hc-hint">0–16 (16 for full buildings)</span>
+                      <input
+                        id="create-max-zoom"
+                        type="number"
+                        min="0"
+                        max="16"
+                        value="16"
+                        required
+                        aria-invalid="false"
+                        aria-describedby="create-max-zoom-hint"
+                        data-error="create-max-zoom-error"
+                      />
+                      <div id="create-max-zoom-error" class="error-msg">
+                        <span role="img" aria-label="Error">⚠</span> Enter a
+                        zoom level from 0 to 16.
+                      </div>
+                    </div>
+                    <div class="hc-field">
+                      <label for="create-padding">Routing seam padding (cells)</label>
+                      <span id="create-padding-hint" class="hc-hint">Canonical z5 shards require 1.</span>
+                      <select id="create-padding" aria-describedby="create-padding-hint">
+                        <option value="0">0 cells</option>
+                        <option value="1" selected>1 cell (canonical)</option>
+                        <option value="2">2 cells</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <fieldset class="hc-fieldset">
+                    <legend>Display layers</legend>
+                    <div class="hc-check-inline">
+                      <label><input type="checkbox" data-prop="layer-land" checked /> Landscape</label>
+                      <label><input type="checkbox" data-prop="layer-water" checked /> Lakes &amp; rivers</label>
+                      <label><input type="checkbox" data-prop="layer-roads" checked /> Roads &amp; paths</label>
+                      <label><input type="checkbox" data-prop="layer-railways" checked /> Railways</label>
+                      <label><input type="checkbox" data-prop="layer-buildings" checked /> Buildings</label>
+                      <label><input type="checkbox" data-prop="layer-peaks" checked /> Mountain peaks</label>
+                    </div>
+                    <div class="hc-ocean-box">
+                      <label class="hc-check">
+                        <input id="create-ocean-toggle" type="checkbox" data-prop="ocean" />
+                        <span>
+                          <strong>Ocean sea-fill polygons</strong> (OFF by default for large areas)
+                          <small id="create-ocean-warning">
+                            Warning: Enabling coastline ocean fill on multi-shard or planet builds substantially increases compilation time and output size.
+                          </small>
+                        </span>
+                      </label>
+                    </div>
+                  </fieldset>
+
+                  <div class="hc-grid-2">
+                    <fieldset class="hc-fieldset">
+                      <legend>Labels &amp; Search</legend>
+                      <div class="hc-check-inline">
+                        <label><input type="checkbox" data-prop="places" checked /> Cities &amp; places</label>
+                        <label><input type="checkbox" data-prop="streets" checked /> Street names</label>
+                        <label><input type="checkbox" data-prop="pois" checked /> POI labels</label>
+                        <label><input type="checkbox" data-prop="search" checked /> Location search</label>
+                        <label><input type="checkbox" data-prop="reverse" checked /> Reverse geocoding</label>
+                        <label><input type="checkbox" data-prop="query-peaks" checked /> Peak queries</label>
+                      </div>
+                    </fieldset>
+
+                    <fieldset class="hc-fieldset">
+                      <legend>Routing &amp; Analytics</legend>
+                      <div class="hc-check-inline">
+                        <label><input type="checkbox" data-prop="profile-walking" checked /> Walking</label>
+                        <label><input type="checkbox" data-prop="profile-cycling" checked /> Cycling</label>
+                        <label><input type="checkbox" data-prop="profile-driving" checked /> Driving</label>
+                        <label><input type="checkbox" data-prop="ai-scene" /> AI Scene</label>
+                        <label><input type="checkbox" data-prop="feature-boundaries" /> Admin boundaries</label>
+                        <label><input type="checkbox" data-prop="feature-objects" /> Raw OSM objects (heavy)</label>
+                      </div>
+                    </fieldset>
+                  </div>
+                </div>
+              </details>
+
+              <!-- Submit Footer -->
+              <div id="create-submit-bar" class="hc-submit-bar">
+                <div class="hc-submit-meta">
+                  <strong id="create-storage-summary">Checking server storage…</strong>
+                  <span id="create-build-message" class="hc-muted hc-text-sm" role="status"></span>
+                </div>
+                <button
+                  id="create-submit-btn"
+                  class="hc-btn hc-btn-primary hc-btn-lg"
+                  type="submit"
+                >
+                  Queue Build
+                </button>
+              </div>
+            </form>
+
+            <!-- Template 5: Optional Family / Upload Panel -->
+            <section id="create-optional-panel" class="hc-stack" hidden>
+              <div class="hc-card">
+                <div class="hc-card-head">
+                  <div>
+                    <h3>Upload .atlas or MBTiles Archive</h3>
+                    <p class="hc-muted">
+                      Resumable chunked uploads run alongside PBF compilation
+                      and verify block checksums automatically.
+                    </p>
+                  </div>
+                </div>
+                <div class="hc-row">
+                  <input
+                    id="opt-upload-input"
+                    type="file"
+                    accept=".atlas,.mbtiles"
+                    multiple
+                  />
+                  <button
+                    id="opt-upload-start"
+                    class="hc-btn hc-btn-primary"
+                    type="button"
+                    disabled
+                  >
+                    Upload selected
+                  </button>
+                </div>
+                <p id="opt-upload-status" class="hc-muted hc-text-sm" role="status"></p>
+                <div id="opt-upload-list" class="hc-stack-sm"></div>
+              </div>
+
+              <div class="hc-card">
+                <h3>Optional v4 Family Recipes (DEM1 · POI1/KNO1 · COG WebP/AVIF · GTF1)</h3>
+                <p class="hc-muted">
+                  Build independent family archives with deterministic Merkle
+                  roots, then upload them above to compose seamlessly over any
+                  regional shard.
+                </p>
+                <div id="opt-importers-grid" class="hc-grid-2"></div>
+              </div>
+            </section>
           </div>
-          <div class="diag-item">
-            <dt>Embedded Web Client</dt>
-            <dd id="diag-client">—</dd>
+        </section>
+
+        <!-- TAB 3: NETWORK & CONTRIBUTE -->
+        <section
+          id="panel-network"
+          class="hc-tabpanel"
+          role="tabpanel"
+          aria-labelledby="tab-network"
+          hidden
+        >
+          <div class="hc-panel-inner">
+            <!-- Top Impact Strip -->
+            <section class="hc-impact-strip" aria-label="Server contribution impact">
+              <div class="hc-impact-metric">
+                <span class="hc-eyebrow">YOUR SHARDS</span>
+                <strong id="net-impact-hosted">—</strong>
+                <small id="net-impact-bytes" class="hc-muted">Loading…</small>
+              </div>
+              <div class="hc-impact-metric">
+                <span class="hc-eyebrow">FRAGILE CELLS RELYING ON YOU</span>
+                <strong id="net-impact-reliant">—</strong>
+                <small class="hc-muted">Stay above 1 hoster</small>
+              </div>
+              <div class="hc-impact-metric">
+                <span class="hc-eyebrow">GLOBAL COVERAGE</span>
+                <strong id="net-impact-covered">—</strong>
+                <small class="hc-muted">Inhabited z5 land cells</small>
+              </div>
+              <div class="hc-impact-actions">
+                <button
+                  id="net-refresh-btn"
+                  class="hc-btn hc-btn-secondary hc-btn-sm"
+                  type="button"
+                >
+                  Refresh Coverage
+                </button>
+              </div>
+            </section>
+
+            <!-- Interactive Global z5 Coverage Heatmap -->
+            <section class="hc-card" aria-labelledby="net-heatmap-heading">
+              <div class="hc-card-head">
+                <div>
+                  <h2 id="net-heatmap-heading">Global z5 Land-Cell Coverage</h2>
+                  <p class="hc-muted">
+                    Open ocean is masked out. Click any inhabited land cell to
+                    inspect hosters and mirror or compile that shard.
+                  </p>
+                </div>
+                <div
+                  id="net-family-filter"
+                  class="hc-chip-row"
+                  role="radiogroup"
+                  aria-label="Filter coverage by data family"
+                >
+                  <button type="button" class="hc-chip" data-family="all" aria-pressed="true">All</button>
+                  <button type="button" class="hc-chip" data-family="geometry" aria-pressed="false">Geometry (TIL3)</button>
+                  <button type="button" class="hc-chip" data-family="routing" aria-pressed="false">Routing (RCL4)</button>
+                  <button type="button" class="hc-chip" data-family="full-stack" aria-pressed="false">Full Stack</button>
+                  <button type="button" class="hc-chip" data-family="terrain" aria-pressed="false">Terrain (DEM1)</button>
+                </div>
+              </div>
+
+              <div class="hc-heatmap-legend" aria-label="Coverage legend">
+                <span class="hc-legend-item" data-tier="0">
+                  <span class="hc-swatch" aria-hidden="true">0</span> 0 hosters · Gap (Red)
+                </span>
+                <span class="hc-legend-item" data-tier="1">
+                  <span class="hc-swatch" aria-hidden="true">1</span> 1 hoster · Fragile (Amber)
+                </span>
+                <span class="hc-legend-item" data-tier="2">
+                  <span class="hc-swatch" aria-hidden="true">2</span> 2 hosters · Growing (Teal)
+                </span>
+                <span class="hc-legend-item" data-tier="3">
+                  <span class="hc-swatch" aria-hidden="true">3+</span> 3+ hosters · Healthy (Green)
+                </span>
+                <span class="hc-legend-item" data-tier="local">
+                  <span class="hc-swatch hc-swatch-local" aria-hidden="true">★</span> Hosted locally
+                </span>
+              </div>
+
+              <div class="hc-heatmap-layout">
+                <div
+                  id="net-heatmap-container"
+                  class="hc-heatmap-canvas"
+                  aria-label="Global z5 inhabited land coverage grid"
+                ></div>
+
+                <aside
+                  id="net-cell-detail"
+                  class="hc-cell-detail"
+                  aria-live="polite"
+                >
+                  <p class="hc-eyebrow">SHARD INSPECTOR</p>
+                  <h3 id="net-cell-title">Select a land cell</h3>
+                  <p id="net-cell-meta" class="hc-muted">
+                    Click any inhabited z5 cell on the heatmap to view hosters,
+                    families, estimated size, and 1-click contribute actions.
+                  </p>
+                  <div id="net-cell-hosters" class="hc-stack-sm"></div>
+                  <div id="net-cell-actions" class="hc-row" hidden>
+                    <button
+                      id="net-cell-mirror"
+                      class="hc-btn hc-btn-primary hc-btn-sm"
+                      type="button"
+                    >
+                      Mirror this shard
+                    </button>
+                    <button
+                      id="net-cell-compile"
+                      class="hc-btn hc-btn-secondary hc-btn-sm"
+                      type="button"
+                    >
+                      Compile this shard
+                    </button>
+                  </div>
+                </aside>
+              </div>
+            </section>
+
+            <!-- Donate X GB Auto-Planner -->
+            <section class="hc-card" aria-labelledby="net-planner-heading">
+              <div class="hc-card-head">
+                <div>
+                  <h2 id="net-planner-heading">Donate Storage Auto-Planner</h2>
+                  <p class="hc-muted">
+                    Pick a gigabyte budget and strategy to automatically select
+                    the highest-impact <code>z5</code> shards for the swarm.
+                  </p>
+                </div>
+              </div>
+
+              <form id="net-planner-form" class="hc-stack" novalidate>
+                <div class="hc-grid-3">
+                  <div class="hc-field">
+                    <label for="net-budget-gb">Storage budget (GB)</label>
+                    <span id="net-budget-gb-hint" class="hc-hint">
+                      Choose a preset below or enter 5–10,000 GB.
+                    </span>
+                    <input
+                      id="net-budget-gb"
+                      type="number"
+                      min="5"
+                      max="10000"
+                      step="5"
+                      value="50"
+                      required
+                      aria-invalid="false"
+                      aria-describedby="net-budget-gb-hint"
+                      data-error="net-budget-gb-error"
+                    />
+                    <div id="net-budget-gb-error" class="error-msg">
+                      <span role="img" aria-label="Error">⚠</span> Enter a
+                      storage budget between 5 and 10,000 GB.
+                    </div>
+                  </div>
+
+                  <div class="hc-field">
+                    <label for="net-strategy">Contribution strategy</label>
+                    <span id="net-strategy-hint" class="hc-hint">
+                      Prioritize fragile mirrors or fill regional gaps.
+                    </span>
+                    <select id="net-strategy" aria-describedby="net-strategy-hint">
+                      <option value="strengthen-fragile">Strengthen 1-hoster cells first</option>
+                      <option value="fill-gaps">Fill uncovered gaps near my region</option>
+                      <option value="complete-continent">Complete Europe / World Geometry</option>
+                    </select>
+                  </div>
+
+                  <div class="hc-field">
+                    <label for="net-continent-select">Target continent (optional)</label>
+                    <span id="net-continent-hint" class="hc-hint">
+                      Scope plan to one continent or all inhabited cells.
+                    </span>
+                    <select id="net-continent-select" aria-describedby="net-continent-hint">
+                      <option value="">All inhabited continents</option>
+                      <option value="europe">Europe</option>
+                      <option value="north-america">North America</option>
+                      <option value="asia">Asia</option>
+                      <option value="south-america">South America</option>
+                      <option value="africa">Africa</option>
+                      <option value="oceania">Oceania</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="hc-chip-row" id="net-budget-chips">
+                  <button type="button" class="hc-chip" data-gb="20" aria-pressed="false">20 GB</button>
+                  <button type="button" class="hc-chip" data-gb="50" aria-pressed="true">50 GB</button>
+                  <button type="button" class="hc-chip" data-gb="100" aria-pressed="false">100 GB</button>
+                  <button type="button" class="hc-chip" data-gb="250" aria-pressed="false">250 GB</button>
+                  <button
+                    id="net-plan-submit"
+                    class="hc-btn hc-btn-secondary hc-ml-auto"
+                    type="submit"
+                  >
+                    Preview Plan
+                  </button>
+                </div>
+              </form>
+
+              <div id="net-plan-preview" class="hc-plan-preview" hidden>
+                <div class="hc-plan-head">
+                  <div>
+                    <strong id="net-plan-summary"></strong>
+                    <p id="net-plan-breakdown" class="hc-muted hc-text-sm"></p>
+                  </div>
+                  <button
+                    id="net-plan-queue-btn"
+                    class="hc-btn hc-btn-primary"
+                    type="button"
+                  >
+                    Queue Contribution
+                  </button>
+                </div>
+                <ul id="net-plan-list" class="hc-plan-list"></ul>
+              </div>
+              <p id="net-plan-status" class="hc-muted hc-text-sm" role="status"></p>
+            </section>
           </div>
-          <div class="diag-item">
-            <dt>Administration policy</dt>
-            <dd id="diag-admin-mode">—</dd>
+        </section>
+
+        <!-- TAB 4: SERVER & DELIVERY -->
+        <section
+          id="panel-server"
+          class="hc-tabpanel"
+          role="tabpanel"
+          aria-labelledby="tab-server"
+          hidden
+        >
+          <div class="hc-panel-inner hc-stack-lg">
+            <!-- 1. Server Identity & Nostr Profile -->
+            <section
+              id="srv-identity-card"
+              class="hc-card"
+              aria-labelledby="srv-identity-heading"
+            >
+              <div class="hc-card-head">
+                <div>
+                  <p class="hc-eyebrow">UNIFIED IDENTITY · NOSTR + FIPS</p>
+                  <h2 id="srv-identity-heading">Server Identity &amp; Nostr Profile</h2>
+                </div>
+                <div class="hc-row">
+                  <span id="srv-identity-source" class="hc-pill">identity.key</span>
+                  <span id="srv-identity-fips-sync" class="hc-pill hc-pill-ok">FIPS synced</span>
+                </div>
+              </div>
+
+              <div class="hc-identity-banner">
+                <img
+                  id="srv-profile-avatar-preview"
+                  class="hc-avatar-preview"
+                  src="/atlas-meridian.svg"
+                  alt="Server avatar preview"
+                  width="56"
+                  height="56"
+                />
+                <div class="hc-identity-keys">
+                  <div class="hc-row">
+                    <span class="hc-text-sm hc-muted">Public Identity (npub):</span>
+                    <code id="srv-npub-code" class="hc-code-inline">Loading…</code>
+                    <button
+                      id="srv-copy-npub"
+                      class="hc-btn hc-btn-secondary hc-btn-sm"
+                      type="button"
+                    >
+                      Copy npub
+                    </button>
+                  </div>
+                  <p id="srv-pubkey-meta" class="hc-muted hc-text-sm"></p>
+                </div>
+              </div>
+
+              <form id="srv-profile-form" class="hc-stack" novalidate>
+                <div class="hc-grid-2">
+                  <div class="hc-field">
+                    <label for="srv-profile-name">Server name</label>
+                    <span id="srv-profile-name-hint" class="hc-hint">
+                      Displayed in clients, Nostr <code>kind:0</code>, and map announcements.
+                    </span>
+                    <input
+                      id="srv-profile-name"
+                      type="text"
+                      required
+                      maxlength="80"
+                      placeholder="Alpine Atlas Node"
+                      aria-invalid="false"
+                      aria-describedby="srv-profile-name-hint"
+                      data-error="srv-profile-name-error"
+                    />
+                    <div id="srv-profile-name-error" class="error-msg">
+                      <span role="img" aria-label="Error">⚠</span> Enter a
+                      server name (1–80 characters).
+                    </div>
+                  </div>
+
+                  <div class="hc-field">
+                    <label for="srv-profile-image">Avatar / Banner Image URL</label>
+                    <span id="srv-profile-image-hint" class="hc-hint">
+                      Optional <code>https://</code> image URL shown beside your server name.
+                    </span>
+                    <input
+                      id="srv-profile-image"
+                      type="url"
+                      placeholder="https://maps.example.com/avatar.png"
+                      aria-invalid="false"
+                      aria-describedby="srv-profile-image-hint"
+                      data-error="srv-profile-image-error"
+                    />
+                    <div id="srv-profile-image-error" class="error-msg">
+                      <span role="img" aria-label="Error">⚠</span> Enter a valid
+                      <code>https://</code> or <code>http://</code> URL.
+                    </div>
+                  </div>
+                </div>
+
+                <div class="hc-field">
+                  <label for="srv-profile-description">Description</label>
+                  <span id="srv-profile-description-hint" class="hc-hint">
+                    Short operator note describing hosted regions or mirror policy.
+                  </span>
+                  <textarea
+                    id="srv-profile-description"
+                    rows="2"
+                    maxlength="400"
+                    placeholder="High-availability European & Alpine v4 Atlas shards over FIPS + HTTPS."
+                    aria-describedby="srv-profile-description-hint"
+                  ></textarea>
+                </div>
+
+                <div class="hc-grid-2">
+                  <div class="hc-field">
+                    <label for="srv-profile-website">Website (optional)</label>
+                    <span id="srv-profile-website-hint" class="hc-hint">
+                      Optional <code>https://</code> homepage or status page.
+                    </span>
+                    <input
+                      id="srv-profile-website"
+                      type="url"
+                      placeholder="https://maps.example.com"
+                      aria-invalid="false"
+                      aria-describedby="srv-profile-website-hint"
+                      data-error="srv-profile-website-error"
+                    />
+                    <div id="srv-profile-website-error" class="error-msg">
+                      <span role="img" aria-label="Error">⚠</span> Enter a valid
+                      URL starting with <code>https://</code> or <code>http://</code>.
+                    </div>
+                  </div>
+                  <div class="hc-field">
+                    <label for="srv-profile-region">Region (optional)</label>
+                    <span id="srv-profile-region-hint" class="hc-hint">
+                      e.g. Central Europe · Vienna, AT
+                    </span>
+                    <input
+                      id="srv-profile-region"
+                      type="text"
+                      maxlength="80"
+                      placeholder="Central Europe"
+                      aria-describedby="srv-profile-region-hint"
+                    />
+                  </div>
+                </div>
+
+                <div class="hc-row">
+                  <button
+                    id="srv-profile-save"
+                    class="hc-btn hc-btn-primary"
+                    type="submit"
+                  >
+                    Save &amp; Publish kind:0 Profile
+                  </button>
+                  <span id="srv-profile-status" class="hc-muted hc-text-sm" role="status"></span>
+                </div>
+              </form>
+
+              <details class="hc-details">
+                <summary>Key backup, import &amp; identity rotation (nsec)</summary>
+                <div class="hc-details-body hc-stack">
+                  <p class="hc-inline-alert hc-inline-alert-warn">
+                    Never run the exact same <code>nsec</code> on two live FIPS
+                    nodes at the same time — peer routing requires a unique key
+                    per running server.
+                  </p>
+
+                  <div class="hc-row">
+                    <button
+                      id="srv-reveal-nsec-btn"
+                      class="hc-btn hc-btn-secondary"
+                      type="button"
+                    >
+                      Reveal / Backup nsec…
+                    </button>
+                    <button
+                      id="srv-generate-nsec-btn"
+                      class="hc-btn hc-btn-danger"
+                      type="button"
+                    >
+                      Generate New Identity…
+                    </button>
+                  </div>
+
+                  <div id="srv-nsec-output" class="hc-secret-box" hidden>
+                    <div class="hc-row">
+                      <strong>Secret Key (nsec) — store offline safely</strong>
+                      <button
+                        id="srv-copy-nsec"
+                        class="hc-btn hc-btn-secondary hc-btn-sm"
+                        type="button"
+                      >
+                        Copy nsec
+                      </button>
+                      <button
+                        id="srv-hide-nsec"
+                        class="hc-btn hc-btn-ghost hc-btn-sm"
+                        type="button"
+                      >
+                        Hide
+                      </button>
+                    </div>
+                    <code id="srv-nsec-value"></code>
+                  </div>
+
+                  <form id="srv-import-key-form" class="hc-stack-sm" novalidate>
+                    <div class="hc-field">
+                      <label for="srv-import-secret">Import existing nsec or 64-char hex key</label>
+                      <span id="srv-import-secret-hint" class="hc-hint">
+                        Replaces <code>identity.key</code> and restarts FIPS with the imported identity.
+                      </span>
+                      <input
+                        id="srv-import-secret"
+                        type="password"
+                        required
+                        pattern="^(nsec1[02-9ac-hj-np-z]{58}|[a-fA-F0-9]{64})$"
+                        autocomplete="off"
+                        aria-invalid="false"
+                        aria-describedby="srv-import-secret-hint"
+                        data-error="srv-import-secret-error"
+                        placeholder="nsec1… or 64-character hex secret"
+                      />
+                      <div id="srv-import-secret-error" class="error-msg">
+                        <span role="img" aria-label="Error">⚠</span> Enter a
+                        valid Bech32 <code>nsec1…</code> or 64-character hex key.
+                      </div>
+                    </div>
+                    <div class="hc-row">
+                      <label class="hc-check-compact">
+                        <input id="srv-import-confirm" type="checkbox" required />
+                        <span>I understand this rotates the server's active npub.</span>
+                      </label>
+                      <button
+                        id="srv-import-submit"
+                        class="hc-btn hc-btn-secondary hc-btn-sm"
+                        type="submit"
+                      >
+                        Import Key
+                      </button>
+                    </div>
+                    <p id="srv-key-status" class="hc-muted hc-text-sm" role="status"></p>
+                  </form>
+                </div>
+              </details>
+            </section>
+
+            <!-- 2. Native FIPS Mesh Node & Diagnostics -->
+            <section
+              id="srv-fips-card"
+              class="hc-card"
+              aria-labelledby="srv-fips-heading"
+            >
+              <div class="hc-card-head">
+                <div>
+                  <p class="hc-eyebrow">NATIVE RUST ATLAS-PEER</p>
+                  <h2 id="srv-fips-heading">FIPS Mesh Node &amp; Diagnostics</h2>
+                </div>
+                <span id="srv-fips-mode" class="hc-pill">Supervised</span>
+              </div>
+
+              <div
+                id="srv-fips-health"
+                class="hc-health-banner"
+                data-health="offline"
+                role="status"
+              >
+                <strong id="srv-fips-headline">Checking native FIPS node…</strong>
+                <p id="srv-fips-detail"></p>
+                <ul id="srv-fips-hints" class="hc-hints-list" hidden></ul>
+              </div>
+
+              <div class="hc-row">
+                <button id="srv-fips-start" class="hc-btn hc-btn-primary hc-btn-sm" type="button">Start</button>
+                <button id="srv-fips-stop" class="hc-btn hc-btn-secondary hc-btn-sm" type="button">Stop</button>
+                <button id="srv-fips-restart" class="hc-btn hc-btn-secondary hc-btn-sm" type="button">Restart</button>
+                <button id="srv-fips-probe" class="hc-btn hc-btn-secondary hc-btn-sm" type="button">
+                  Test FIPS Reachability
+                </button>
+                <span id="srv-fips-action-status" class="hc-muted hc-text-sm" role="status"></span>
+              </div>
+
+              <div id="srv-fips-probe-results" class="hc-check-results" hidden></div>
+
+              <dl class="hc-metrics-grid" aria-label="Native FIPS live telemetry">
+                <div>
+                  <dt>Indexed v4 maps</dt>
+                  <dd id="fips-stat-maps">—</dd>
+                </div>
+                <div>
+                  <dt>Indexed blocks</dt>
+                  <dd id="fips-stat-blocks">—</dd>
+                </div>
+                <div>
+                  <dt>Active peers</dt>
+                  <dd id="fips-stat-peers">—</dd>
+                </div>
+                <div>
+                  <dt>Port 39020 datagrams / FEC</dt>
+                  <dd id="fips-stat-datagrams">—</dd>
+                </div>
+                <div>
+                  <dt>Port 39020 bytes served</dt>
+                  <dd id="fips-stat-bytes">—</dd>
+                </div>
+                <div>
+                  <dt>Port 39019 RPC calls</dt>
+                  <dd id="fips-stat-rpc">—</dd>
+                </div>
+              </dl>
+
+              <form id="srv-fips-uplinks-form" class="hc-stack-sm" novalidate>
+                <div class="hc-card-head">
+                  <div>
+                    <strong class="hc-text-sm">FIPS Uplinks / Seed Peers</strong>
+                    <p class="hc-muted hc-text-sm">
+                      Structured peer uplinks (<code>npub</code>, <code>udp</code>/<code>tcp</code>, <code>host:port</code>, optional label).
+                    </p>
+                  </div>
+                  <button
+                    id="srv-fips-add-uplink"
+                    class="hc-btn hc-btn-secondary hc-btn-sm"
+                    type="button"
+                  >
+                    + Add Uplink
+                  </button>
+                </div>
+                <div id="srv-fips-uplinks-list" class="hc-stack-sm"></div>
+                <div class="hc-row">
+                  <label class="hc-check-compact">
+                    <input id="srv-fips-autostart" type="checkbox" checked />
+                    <span>Auto-start native FIPS node on server boot</span>
+                  </label>
+                  <button
+                    id="srv-fips-save-config"
+                    class="hc-btn hc-btn-secondary hc-btn-sm"
+                    type="submit"
+                  >
+                    Save Uplinks
+                  </button>
+                </div>
+              </form>
+
+              <details class="hc-details">
+                <summary>Native atlas-peer live log tail</summary>
+                <div class="hc-details-body">
+                  <pre id="srv-fips-logs" class="hc-code-block">No logs captured yet.</pre>
+                </div>
+              </details>
+            </section>
+
+            <!-- 3. HTTPS Delivery & Live Self-Test -->
+            <section
+              id="srv-https-card"
+              class="hc-card"
+              aria-labelledby="srv-https-heading"
+            >
+              <div class="hc-card-head">
+                <div>
+                  <p class="hc-eyebrow">PUBLIC WEB &amp; RANGE STREAMING</p>
+                  <h2 id="srv-https-heading">HTTPS Delivery &amp; Live Self-Test</h2>
+                </div>
+                <a
+                  id="srv-https-open-live"
+                  class="hc-btn hc-btn-secondary hc-btn-sm"
+                  href="/"
+                  target="_blank"
+                  rel="noopener"
+                >
+                  Open Live Map ↗
+                </a>
+              </div>
+
+              <form id="srv-https-form" class="hc-stack" novalidate>
+                <label class="hc-check">
+                  <input id="srv-https-enabled" type="checkbox" checked />
+                  <span>
+                    <strong>Enable Public HTTPS Delivery</strong>
+                    <small>Serves maps marked <code>FIPS + HTTPS</code> over HTTP/HTTPS byte ranges.</small>
+                  </span>
+                </label>
+
+                <div class="hc-grid-2">
+                  <div class="hc-field">
+                    <label for="srv-https-url">Public URL</label>
+                    <span id="srv-https-url-hint" class="hc-hint">
+                      Your public Caddy/reverse-proxy origin, e.g. <code>https://maps.example.com</code>.
+                    </span>
+                    <input
+                      id="srv-https-url"
+                      type="url"
+                      placeholder="https://maps.example.com"
+                      aria-invalid="false"
+                      aria-describedby="srv-https-url-hint"
+                      data-error="srv-https-url-error"
+                    />
+                    <div id="srv-https-url-error" class="error-msg">
+                      <span role="img" aria-label="Error">⚠</span> Enter a valid
+                      URL beginning with <code>https://</code> or <code>http://</code>.
+                    </div>
+                  </div>
+
+                  <div class="hc-field">
+                    <label for="srv-https-default-exposure">Default map exposure</label>
+                    <span id="srv-https-exposure-hint" class="hc-hint">
+                      Applied automatically to newly compiled or mirrored maps.
+                    </span>
+                    <select
+                      id="srv-https-default-exposure"
+                      aria-describedby="srv-https-exposure-hint"
+                    >
+                      <option value="fips+https">FIPS + HTTPS (public)</option>
+                      <option value="fips-only">FIPS only (mesh, no public HTTP)</option>
+                      <option value="private">Private (admin / invited tokens only)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="hc-row">
+                  <button
+                    id="srv-https-save"
+                    class="hc-btn hc-btn-primary hc-btn-sm"
+                    type="submit"
+                  >
+                    Save HTTPS Settings
+                  </button>
+                  <button
+                    id="srv-https-test"
+                    class="hc-btn hc-btn-secondary hc-btn-sm"
+                    type="button"
+                  >
+                    Test HTTPS Delivery
+                  </button>
+                  <span id="srv-https-status" class="hc-muted hc-text-sm" role="status"></span>
+                </div>
+              </form>
+
+              <div id="srv-https-test-results" class="hc-check-results" hidden></div>
+
+              <details class="hc-details">
+                <summary>Copyable Caddyfile snippet (Auto-HTTPS reverse proxy)</summary>
+                <div class="hc-details-body hc-stack-sm">
+                  <pre id="srv-caddyfile-code" class="hc-code-block">Loading Caddyfile snippet…</pre>
+                  <div class="hc-row">
+                    <button
+                      id="srv-copy-caddyfile"
+                      class="hc-btn hc-btn-secondary hc-btn-sm"
+                      type="button"
+                    >
+                      Copy Caddyfile
+                    </button>
+                  </div>
+                </div>
+              </details>
+            </section>
+
+            <!-- 4. Signed Announcement Inspector -->
+            <section
+              id="srv-announcements-card"
+              class="hc-card"
+              aria-labelledby="srv-announcements-heading"
+            >
+              <div class="hc-card-head">
+                <div>
+                  <p class="hc-eyebrow">NOSTR DISCOVERY EVENTS</p>
+                  <h2 id="srv-announcements-heading">Signed Announcement Inspector</h2>
+                  <p id="srv-announcements-meta" class="hc-muted hc-text-sm">
+                    Loading published events…
+                  </p>
+                </div>
+                <div class="hc-row">
+                  <button
+                    id="srv-publish-manifest-btn"
+                    class="hc-btn hc-btn-secondary hc-btn-sm"
+                    type="button"
+                  >
+                    Publish Root Manifest
+                  </button>
+                  <button
+                    id="srv-republish-all-btn"
+                    class="hc-btn hc-btn-primary hc-btn-sm"
+                    type="button"
+                  >
+                    Republish All
+                  </button>
+                </div>
+              </div>
+
+              <div id="srv-announcements-list" class="hc-stack"></div>
+            </section>
+
+            <!-- 5. Storage & Build Workspaces -->
+            <section
+              id="srv-storage-card"
+              class="hc-card"
+              aria-labelledby="srv-storage-heading"
+            >
+              <div class="hc-card-head">
+                <div>
+                  <p class="hc-eyebrow">DISK &amp; BUILD WORKSPACES</p>
+                  <h2 id="srv-storage-heading">Storage &amp; Scratch Management</h2>
+                </div>
+                <button
+                  id="srv-prune-scratch-btn"
+                  class="hc-btn hc-btn-secondary hc-btn-sm"
+                  type="button"
+                >
+                  Prune Finished Build Scratch
+                </button>
+              </div>
+
+              <div class="hc-disk-gauge" aria-label="Disk usage breakdown">
+                <div class="hc-disk-bar" role="presentation">
+                  <div id="srv-disk-seg-maps" class="hc-disk-seg hc-disk-seg-maps" style="width: 0%"></div>
+                  <div id="srv-disk-seg-scratch" class="hc-disk-seg hc-disk-seg-scratch" style="width: 0%"></div>
+                </div>
+                <div class="hc-disk-legend">
+                  <span><i class="hc-dot hc-dot-maps" aria-hidden="true"></i> Maps: <strong id="srv-disk-maps">—</strong></span>
+                  <span><i class="hc-dot hc-dot-scratch" aria-hidden="true"></i> Scratch: <strong id="srv-disk-scratch">—</strong></span>
+                  <span><i class="hc-dot hc-dot-free" aria-hidden="true"></i> Free: <strong id="srv-disk-free">—</strong></span>
+                </div>
+              </div>
+              <label class="hc-check-compact">
+                <input id="srv-storage-autoprune" type="checkbox" checked />
+                <span>Auto-prune finished build scratch after each shard</span>
+              </label>
+              <p id="srv-scratch-status" class="hc-muted hc-text-sm" role="status"></p>
+
+              <details class="hc-details">
+                <summary>External / NAS build workspace configuration</summary>
+                <div class="hc-details-body">
+                  <form id="srv-workspace-form" class="hc-stack" novalidate>
+                    <div class="hc-row">
+                      <label class="hc-check-compact">
+                        <input type="radio" name="srv-work-policy" value="map-disk" checked />
+                        <span>Map disk only</span>
+                      </label>
+                      <label class="hc-check-compact">
+                        <input type="radio" name="srv-work-policy" value="overflow" />
+                        <span>Overflow to extra disk</span>
+                      </label>
+                      <label class="hc-check-compact">
+                        <input type="radio" name="srv-work-policy" value="always" />
+                        <span>Always use extra disk / NAS</span>
+                      </label>
+                    </div>
+                    <div id="srv-work-extra" class="hc-grid-2" hidden>
+                      <div class="hc-field">
+                        <label for="srv-work-path">Workspace folder path</label>
+                        <span id="srv-work-path-hint" class="hc-hint">Writable path on NVMe or NAS mount.</span>
+                        <input id="srv-work-path" type="text" placeholder="/mnt/nas/atlas-work" aria-describedby="srv-work-path-hint" />
+                      </div>
+                      <div class="hc-field">
+                        <label for="srv-work-label">Workspace label</label>
+                        <span id="srv-work-label-hint" class="hc-hint">Friendly name shown in build logs.</span>
+                        <input id="srv-work-label" type="text" placeholder="NAS workspace" aria-describedby="srv-work-label-hint" />
+                      </div>
+                    </div>
+                    <div id="srv-work-candidates" class="hc-chip-row"></div>
+                    <div class="hc-row">
+                      <button id="srv-work-test" class="hc-btn hc-btn-secondary hc-btn-sm" type="button">Test folder</button>
+                      <button id="srv-work-save" class="hc-btn hc-btn-primary hc-btn-sm" type="submit">Save workspace</button>
+                      <span id="srv-work-status" class="hc-muted hc-text-sm" role="status"></span>
+                    </div>
+                  </form>
+                </div>
+              </details>
+
+              <details class="hc-details">
+                <summary>Server operations &amp; ContextVM policy</summary>
+                <div class="hc-details-body hc-stack-sm">
+                  <p id="srv-ops-summary" class="hc-muted hc-text-sm">Expand to load server operations.</p>
+                  <div id="srv-ops-list" class="hc-stack-sm"></div>
+                </div>
+              </details>
+            </section>
           </div>
-          <div class="diag-item">
-            <dt>Active transports</dt>
-            <dd id="diag-transports">—</dd>
-          </div>
-        </dl>
-        <div class="host-actions diag-links">
-          <a href="/health" target="_blank" rel="noopener">GET /health ↗</a>
-          <a href="/catalog" target="_blank" rel="noopener">GET /catalog ↗</a>
-          <a href="/discovery" target="_blank" rel="noopener"
-            >GET /discovery ↗</a
-          >
-          <a href="/root-manifests" target="_blank" rel="noopener"
-            >GET /root-manifests ↗</a
-          >
-          <a href="/fips-status.json" target="_blank" rel="noopener"
-            >GET /fips-status.json ↗</a
-          >
-        </div>
-      </section>
+        </section>
+      </div>
     </main>
 
-    <dialog id="dataset-delete-dialog" aria-labelledby="dataset-delete-title">
-      <form method="dialog">
-        <p class="eyebrow">MAP LIBRARY</p>
-        <h2 id="dataset-delete-title">Delete dataset?</h2>
-        <p id="dataset-delete-description"></p>
-        <p class="quiet">
-          The map file, its build record and any saved build checkpoints will be
-          removed. The source PBF and other maps stay on the server. This cannot
-          be undone.
-        </p>
-        <p id="dataset-delete-error" role="alert"></p>
-        <div class="host-actions">
-          <button value="cancel" autofocus>Keep dataset</button
-          ><button
-            id="dataset-delete-confirm"
-            type="button"
-            class="host-danger"
-          >
-            Delete dataset
-          </button>
+    <!-- SLIDE-OVER MODAL DRAWER 1: ACTIVITY (BUILDS, MIRRORS & QUEUE) -->
+    <dialog
+      class="Drawer"
+      id="hc-activity-drawer"
+      aria-labelledby="hc-activity-title"
+    >
+      <div class="Drawer-scroller">
+        <div class="Drawer-sheet">
+          <header class="Drawer-header">
+            <div>
+              <p class="hc-eyebrow">BACKGROUND QUEUE</p>
+              <h2 id="hc-activity-title">Activity &amp; Builds</h2>
+            </div>
+            <button
+              type="button"
+              class="Drawer-close"
+              id="hc-activity-close"
+              aria-label="Close activity drawer"
+              autofocus
+            >
+              ✕
+            </button>
+          </header>
+          <div class="Drawer-content">
+            <p id="hc-activity-summary" class="hc-muted hc-text-sm" role="status">
+              No active builds or mirrors.
+            </p>
+            <div id="hc-activity-live-list" class="hc-stack"></div>
+            <details class="hc-details" id="hc-activity-history-details">
+              <summary>Completed &amp; cancelled jobs</summary>
+              <div id="hc-activity-history-list" class="hc-details-body hc-stack-sm"></div>
+            </details>
+          </div>
         </div>
-      </form>
+      </div>
     </dialog>
+
+    <!-- SLIDE-OVER MODAL DRAWER 2: CONFIGURE MAP -->
+    <dialog
+      class="Drawer"
+      id="hc-configure-drawer"
+      aria-labelledby="hc-configure-title"
+    >
+      <div class="Drawer-scroller">
+        <div class="Drawer-sheet">
+          <header class="Drawer-header">
+            <div>
+              <p class="hc-eyebrow">MAP CONFIGURATION</p>
+              <h2 id="hc-configure-title">Configure Map</h2>
+            </div>
+            <button
+              type="button"
+              class="Drawer-close"
+              id="hc-configure-close"
+              aria-label="Close configure map drawer"
+              autofocus
+            >
+              ✕
+            </button>
+          </header>
+          <div id="hc-configure-body" class="Drawer-content hc-stack"></div>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- SLIDE-OVER MODAL DRAWER 3: SOURCE FILES & PBF CACHE -->
+    <dialog
+      class="Drawer"
+      id="hc-sources-drawer"
+      aria-labelledby="hc-sources-title"
+    >
+      <div class="Drawer-scroller">
+        <div class="Drawer-sheet">
+          <header class="Drawer-header">
+            <div>
+              <p class="hc-eyebrow">VERIFIED PBF CACHE &amp; NAS</p>
+              <h2 id="hc-sources-title">Source Files</h2>
+            </div>
+            <button
+              type="button"
+              class="Drawer-close"
+              id="hc-sources-close"
+              aria-label="Close source files drawer"
+              autofocus
+            >
+              ✕
+            </button>
+          </header>
+          <div id="hc-sources-body" class="Drawer-content hc-stack">
+            <p id="src-space" class="hc-muted hc-text-sm">Loading storage…</p>
+            <div class="hc-card hc-card-compact hc-stack-sm">
+              <strong>Download a dated OSM PBF</strong>
+              <div class="hc-row">
+                <select id="src-kind">
+                  <option value="planet">Planet OSM PBF (~75 GiB)</option>
+                  <option value="europe">Europe OSM PBF (~30 GiB)</option>
+                  <option value="north-america">North America OSM PBF (~15 GiB)</option>
+                  <option value="asia">Asia OSM PBF (~14 GiB)</option>
+                  <option value="dach">DACH / Alps Extract</option>
+                </select>
+                <button id="src-inspect" class="hc-btn hc-btn-secondary hc-btn-sm" type="button">Check</button>
+                <button id="src-start" class="hc-btn hc-btn-primary hc-btn-sm" type="button" disabled>Download</button>
+              </div>
+              <p id="src-plan" class="hc-muted hc-text-sm" role="status"></p>
+            </div>
+
+            <div id="src-jobs" class="hc-stack-sm"></div>
+
+            <details class="hc-details">
+              <summary>Register mounted NAS / external PBF copy</summary>
+              <div class="hc-details-body hc-stack-sm">
+                <div class="hc-field">
+                  <label for="src-location-id">Cached source</label>
+                  <select id="src-location-id"></select>
+                </div>
+                <div class="hc-field">
+                  <label for="src-location-path">Mounted file path</label>
+                  <span id="src-location-path-hint" class="hc-hint">Read-only path on local disk or NAS.</span>
+                  <input id="src-location-path" type="text" placeholder="/mnt/nas/osm/planet-latest.osm.pbf" aria-describedby="src-location-path-hint" />
+                </div>
+                <button id="src-location-register" class="hc-btn hc-btn-secondary hc-btn-sm" type="button">Verify &amp; Register</button>
+                <p id="src-location-status" class="hc-muted hc-text-sm" role="status"></p>
+              </div>
+            </details>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
     <script type="module" src="/host.js"></script>
   </body>
 </html>

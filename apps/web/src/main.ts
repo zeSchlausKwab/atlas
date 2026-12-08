@@ -35,6 +35,11 @@ import { BrowserBlockStore } from "../../../packages/format/src/store";
 const blockStore =
   typeof indexedDB !== "undefined" ? new BrowserBlockStore() : undefined;
 import { StyleControls } from "./style";
+import {
+  fetchServerProfile,
+  renderServerProfile,
+  type ServerProfile,
+} from "./server-profile";
 import { setupTabs } from "./tabs";
 import { OperationSession, executionText, type Capability } from "./operations";
 import { ExtractControls } from "./extract";
@@ -222,6 +227,41 @@ let compositionSources: CompositionMapSource[] | undefined;
 let compositionInput: ByteSource | undefined;
 let toolSignature = "";
 const appearance = new StyleControls(() => map);
+let serverProfileState:
+  | { profile: ServerProfile; source: "catalog" | "announcement" }
+  | undefined;
+function applyServerProfile(
+  profile: ServerProfile | undefined,
+  source: "catalog" | "announcement" = "catalog",
+) {
+  if (
+    source === "announcement" &&
+    serverProfileState?.source === "catalog" &&
+    profile
+  ) {
+    return;
+  }
+  serverProfileState = profile ? { profile, source } : undefined;
+  const brandContainer = document.getElementById("server-brand");
+  if (brandContainer) renderServerProfile(brandContainer, profile);
+  document.title = profile
+    ? `${profile.name} — Atlas`
+    : "Atlas — Interactive Maps";
+}
+function loadCatalogServerProfile(
+  catalogUrl: string | undefined,
+  openingSession: number,
+  signal?: AbortSignal,
+) {
+  if (!catalogUrl) return;
+  void fetchServerProfile(catalogUrl, {
+    signal,
+    headers: getPrivateAuthHeaders(catalogUrl),
+  }).then((profile) => {
+    if (session !== openingSession) return;
+    if (profile) applyServerProfile(profile, "catalog");
+  });
+}
 let sourceLabel = "server";
 let events: ReadEvent[] = [];
 const formatBytes = (bytes: number) =>
@@ -652,6 +692,11 @@ async function open(source: ByteSource) {
   el<HTMLInputElement>("offline").checked = false;
   el("connection-label").textContent =
     sourceLabel === "server" ? "Reading from server" : "Reading a local file";
+  if (sourceLabel !== "server") {
+    applyServerProfile(undefined, "catalog");
+  } else {
+    loadCatalogServerProfile(connection.catalog, opening);
+  }
   const nextReader = new AtlasReader(
     source,
     (event) => {
@@ -991,6 +1036,11 @@ async function openComposition(local?: ByteSource, preserveError = false) {
   el("tool-panels").inert = true;
   el<HTMLInputElement>("offline").checked = false;
   el("render-status").textContent = "Opening map composition…";
+  if (local) {
+    applyServerProfile(undefined, "catalog");
+  } else {
+    loadCatalogServerProfile(connection.catalog, opening, abort.signal);
+  }
   try {
     await Promise.all([
       initCompositionRenderer({
@@ -1077,6 +1127,9 @@ async function openComposition(local?: ByteSource, preserveError = false) {
       signal: abort.signal,
       telemetry,
       offline: () => el<HTMLInputElement>("offline").checked,
+      onServerProfile: (profile) => {
+        if (opening === session) applyServerProfile(profile, "announcement");
+      },
       changed: (sources, focus) => {
         if (opening !== session) return;
         compositionSources = sources;
@@ -1387,7 +1440,9 @@ el<HTMLInputElement>("offline").onchange = (event) => {
     : sourceLabel === "server"
       ? "Reading from server"
       : "Reading a local file";
-  el("connection-dot").style.background = offline ? "#c88a41" : "#688668";
+  el("connection-dot").style.background = offline
+    ? "var(--amber)"
+    : "var(--emerald)";
   el("error").hidden = true;
 };
 document.querySelectorAll<HTMLInputElement>("[data-mask]").forEach(
@@ -1451,6 +1506,7 @@ if (connection.source)
   );
 else void openComposition(undefined, startupConfigFailed);
 window.addEventListener("pagehide", () => {
+  appearance.destroy();
   closeSession();
   void closeMapTransport().catch(() => {});
 });

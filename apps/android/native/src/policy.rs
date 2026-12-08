@@ -63,7 +63,7 @@ impl Event {
             .iter()
             .any(|t| t.len() >= 2 && t[0] == name && t[1] == value)
     }
-    fn check(&self, publisher: &str, peer: &str, time: u64) -> Result<(Value, u64)> {
+    fn check(&self, publisher: &str, peer: &str, time: u64) -> Result<(Value, u64, Option<Value>)> {
         ensure!(
             self.content.len() <= 256 * 1024 && self.kind == 30064 && self.pubkey == publisher,
             "Untrusted map publisher or kind"
@@ -170,7 +170,11 @@ impl Event {
                 && f["maxZoom"].as_u64() <= Some(18),
             "Invalid zoom range"
         );
-        Ok((offer, expires))
+        let server = content
+            .get("server")
+            .filter(|v| v.is_object())
+            .cloned();
+        Ok((offer, expires, server))
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -200,6 +204,7 @@ struct NodeLink {
 pub struct Policy {
     roots: HashMap<String, Root>,
     pub offers: Vec<Value>,
+    pub server: Option<Value>,
     grant: Option<String>,
     count: usize,
 }
@@ -214,12 +219,16 @@ impl Policy {
         let mut p = Self {
             roots: HashMap::new(),
             offers: vec![],
+            server: None,
             grant: None,
             count: 0,
         };
         let mut ids = std::collections::HashSet::new();
         for e in events {
-            let (offer, expires) = e.check(publisher, peer, time)?;
+            let (offer, expires, server) = e.check(publisher, peer, time)?;
+            if p.server.is_none() && server.is_some() {
+                p.server = server;
+            }
             ensure!(
                 ids.insert(e.tag("d")?.to_owned()),
                 "Ambiguous map revision in catalog"

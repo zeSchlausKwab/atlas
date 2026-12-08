@@ -94,7 +94,62 @@ import {
   type PbfPlan,
 } from "../../packages/provisioning/src/global-source";
 import { validateImportSize } from "../../packages/provisioning/src/import-pbf";
+import {
+  PreparationStore,
+  directorySizeBytes,
+} from "../../packages/provisioning/src/preparation-store";
+import {
+  buildBatchPlan,
+  type BatchOverrides,
+  type BatchTemplateId,
+} from "../../packages/provisioning/src/batch-shards";
 import { PbfSources } from "./pbf-sources";
+
+export interface BatchJobMetadata {
+  batchId: string;
+  template: BatchTemplateId;
+  autoPruneScratch: boolean;
+  autoUpdateManifest: boolean;
+  manifestCollection: string;
+  manifestRevision: string;
+}
+
+export interface StorageScratchDirectoryInfo {
+  path: string;
+  kind: "osm-preparation" | "work";
+  bytes: number;
+  entries: number;
+  prunable: boolean;
+  protected: boolean;
+  jobId?: string;
+}
+
+export interface StorageScratchView {
+  autoPruneScratch: boolean;
+  disk: {
+    availableBytes: number;
+    totalBytes: number;
+    usedBytes: number;
+    checkedAt: string;
+  };
+  mapsBytes: number;
+  mapsCount: number;
+  scratchBytes: number;
+  prunableBytes: number;
+  activeProtectedBytes: number;
+  activeJobCount: number;
+  queuedJobCount: number;
+  directories: StorageScratchDirectoryInfo[];
+}
+
+export interface StoragePruneResponse {
+  ok: true;
+  prunedBytes: number;
+  prunedEntries: number;
+  skippedProtected: number;
+  autoPruneScratch: boolean;
+  storage: StorageScratchView;
+}
 
 export interface ArchiveV4FamilySummary {
   id: string;
@@ -260,6 +315,10 @@ export interface PreparationJob {
   lane?: PreparationLane;
   /** Optional canonical z5 grid shard ID (e.g. `"z5/17/11"`). */
   shard?: string;
+  /** Optional batch shard metadata (auto-prune scratch & auto-update kind:30065 manifest). */
+  batchMeta?: BatchJobMetadata;
+  /** Explicit per-job scratch auto-prune flag (defaults to true). */
+  autoPruneScratch?: boolean;
   selection: PackageSelection;
   resumeCheckpoint?: boolean;
   checkpointParking?: ParkingState;
@@ -416,6 +475,9 @@ export class Preparations {
   readonly jobs = new Map<string, PreparationJob>();
   beforeDelete?: (id: string) => Promise<void>;
   onChange?: (reason: string, immediate?: boolean, jobId?: string) => void;
+  /** Hook invoked after a shard job transitions to `"ready"` with `autoUpdateManifest === true`. */
+  onShardReady?: (job: PreparationJob) => void | Promise<void>;
+  private autoPruneScratch = true;
   private activeWorkers = new Map<string, ActiveWorker>();
   private settlingPromises = new Set<Promise<void>>();
   private writes = Promise.resolve();
@@ -480,6 +542,16 @@ export class Preparations {
       options,
     );
     await mkdir(directory, { recursive: true });
+    try {
+      const policy = (await Bun.file(
+        resolve(directory, "scratch-policy.json"),
+      ).json()) as { autoPruneScratch?: unknown };
+      if (typeof policy?.autoPruneScratch === "boolean") {
+        manager.autoPruneScratch = policy.autoPruneScratch;
+      }
+    } catch {
+      /* Default autoPruneScratch=true when file does not exist. */
+    }
     for (const name of await readdir(directory)) {
       if (!/^[a-f0-9-]{36}\.json$/.test(name)) continue;
       const job = (await Bun.file(
@@ -1243,7 +1315,14 @@ export class Preparations {
       compositionExport?: CompositionExport;
       naturalEarth?: boolean;
       allowStorageRisk?: boolean;
+      batchMeta?: BatchJobMetadata;
+      autoPruneScratch?: boolean;
     } | null;
+    const batchMeta = previous?.batchMeta ?? extra?.batchMeta;
+    const autoPruneScratch =
+      previous?.autoPruneScratch ??
+      extra?.autoPruneScratch ??
+      batchMeta?.autoPruneScratch;
     const rawShard = previous?.shard ?? extra?.shard;
     let shard: string | undefined;
     if (rawShard !== undefined) {
@@ -1587,6 +1666,8 @@ export class Preparations {
         state: "queued",
         lane,
         ...(shard ? { shard } : {}),
+        ...(batchMeta ? { batchMeta } : {}),
+        ...(autoPruneScratch !== undefined ? { autoPruneScratch } : {}),
         selection: structuredClone(selection),
         sourcePlan: plan,
         cachedSource: cached,
@@ -1643,6 +1724,8 @@ export class Preparations {
         state: "running",
         lane,
         ...(shard ? { shard } : {}),
+        ...(batchMeta ? { batchMeta } : {}),
+        ...(autoPruneScratch !== undefined ? { autoPruneScratch } : {}),
         allowStorageRisk,
         selection: structuredClone(selection),
         sourcePlan: plan,
@@ -1759,6 +1842,31 @@ export class Preparations {
             if (parent) {
               await this.persist(parent);
               await this.beforeDelete?.(parent.id);
+            }
+            const shouldPrune =
+              job.batchMeta?.autoPruneScratch ??
+              job.autoPruneScratch ??
+              this.autoPruneScratch;
+            if (shouldPrune !== false) {
+              await this.pruneScratchInternal({
+                includeFailedCheckpoints: false,
+                excludeJobIds: new Set(
+                  [...this.jobs.values()]
+                    .filter(
+                      (j) =>
+                        j.id !== id &&
+                        ["queued", "running", "cancelling"].includes(j.state),
+                    )
+                    .map((j) => j.id),
+                ),
+              }).catch((err) =>
+                console.error("Post-shard scratch prune warning:", err),
+              );
+            }
+            if (job.batchMeta?.autoUpdateManifest) {
+              await Promise.resolve(this.onShardReady?.(job)).catch((err) =>
+                console.error("Auto root-manifest update warning:", err),
+              );
             }
           } else {
             job.state = finalState;
@@ -2017,6 +2125,394 @@ export class Preparations {
             : j.manifest,
       }));
   }
+  private async saveScratchPolicy() {
+    const p = resolve(this.directory, "scratch-policy.json");
+    await Bun.write(
+      p + ".tmp",
+      JSON.stringify({ autoPruneScratch: this.autoPruneScratch }, null, 2) +
+        "\n",
+    );
+    await rename(p + ".tmp", p);
+  }
+  private async resolveScratchStoreRoots(): Promise<string[]> {
+    const roots = new Set<string>();
+    const envStore = process.env.ATLAS_PREPARATION_STORE;
+    if (envStore && envStore !== "off") {
+      roots.add(resolve(envStore));
+    } else if (envStore !== "off") {
+      roots.add(resolve(this.directory, ".osm-preparation"));
+    }
+    const workSettings = await this.workStorage.settings().catch(() => undefined);
+    if (workSettings?.location?.root) {
+      roots.add(resolve(workSettings.location.root, ".osm-preparation"));
+    }
+    return [...roots];
+  }
+  /** Collect all preparation store entry IDs pinned by active/queued jobs so scratch pruning NEVER deletes them. */
+  private async protectedPreparationStoreIds(
+    activeIds: ReadonlySet<string>,
+  ): Promise<Set<string>> {
+    const keep = new Set<string>();
+    for (const id of activeIds) {
+      const job = this.jobs.get(id);
+      const dirs = [
+        resolve(this.directory, `${id}.work`),
+        ...(job?.workspace?.work ? [job.workspace.work] : []),
+        ...(job?.workspace?.artifacts ? [job.workspace.artifacts] : []),
+      ];
+      for (const dir of dirs) {
+        try {
+          const pin = (await Bun.file(resolve(dir, "shared-input.json")).json()) as {
+            id?: unknown;
+          };
+          if (typeof pin?.id === "string" && /^[a-f0-9]{64}$/.test(pin.id)) {
+            keep.add(pin.id);
+          }
+        } catch {
+          /* Job has no pinned shared-input yet. */
+        }
+      }
+      if (
+        job?.selection.compactInputId &&
+        /^[a-f0-9]{64}$/.test(job.selection.compactInputId)
+      ) {
+        keep.add(job.selection.compactInputId);
+      }
+    }
+    return keep;
+  }
+  private activeOrQueuedJobIds(override?: ReadonlySet<string>): Set<string> {
+    if (override) return new Set(override);
+    const set = new Set<string>(this.activeWorkers.keys());
+    for (const job of this.jobs.values()) {
+      if (["queued", "running", "cancelling"].includes(job.state)) {
+        set.add(job.id);
+      }
+    }
+    return set;
+  }
+  /** Inspect disk usage, hosted map bytes, `.osm-preparation` scratch, and `.work` directories. */
+  async inspectScratchStorage(): Promise<StorageScratchView> {
+    const storage = await readStorage(this.directory).catch(() => ({
+      availableBytes: 0,
+      totalBytes: 0,
+      checkedAt: new Date().toISOString(),
+    }));
+    const activeSet = this.activeOrQueuedJobIds();
+    const keepIds = await this.protectedPreparationStoreIds(activeSet);
+
+    let mapsBytes = 0;
+    let mapsCount = 0;
+    let activeJobCount = 0;
+    let queuedJobCount = 0;
+    for (const job of this.jobs.values()) {
+      if (job.state === "running" || job.state === "cancelling") activeJobCount++;
+      else if (job.state === "queued") queuedJobCount++;
+      else if (job.state === "ready") {
+        mapsCount++;
+        mapsBytes += job.size ?? Bun.file(this.path(job.id)).size;
+      }
+    }
+
+    const directories: StorageScratchDirectoryInfo[] = [];
+    let scratchBytes = 0;
+    let prunableBytes = 0;
+    let activeProtectedBytes = 0;
+
+    // 1. `.osm-preparation` shared preparation store(s)
+    for (const root of await this.resolveScratchStoreRoots()) {
+      const store = new PreparationStore(root);
+      const inspected = await store.inspectScratch({ keepIds });
+      if (inspected.totalBytes > 0 || inspected.entries.length > 0) {
+        scratchBytes += inspected.totalBytes;
+        prunableBytes += inspected.prunableBytes;
+        activeProtectedBytes += inspected.protectedBytes;
+        directories.push({
+          path: root,
+          kind: "osm-preparation",
+          bytes: inspected.totalBytes,
+          entries: inspected.entries.length,
+          prunable: inspected.prunableBytes > 0,
+          protected: inspected.protectedBytes > 0,
+        });
+      }
+    }
+
+    // 2. `<jobId>.work` directories in hosted directory
+    const dirNames = await readdir(this.directory).catch(() => []);
+    for (const name of dirNames) {
+      const m = /^([a-f0-9-]{36})\.work$/.exec(name);
+      if (!m) continue;
+      const jobId = m[1]!;
+      const fullPath = resolve(this.directory, name);
+      const bytes = await directorySizeBytes(fullPath);
+      const job = this.jobs.get(jobId);
+      const isProtected = activeSet.has(jobId);
+      const isResumableStopped =
+        !isProtected &&
+        Boolean(job && ["failed", "cancelled"].includes(job.state));
+      const prunable = !isProtected && !isResumableStopped;
+      scratchBytes += bytes;
+      if (isProtected) activeProtectedBytes += bytes;
+      else if (prunable) prunableBytes += bytes;
+      directories.push({
+        path: fullPath,
+        kind: "work",
+        bytes,
+        entries: 1,
+        prunable,
+        protected: isProtected,
+        jobId,
+      });
+    }
+
+    return {
+      autoPruneScratch: this.autoPruneScratch,
+      disk: {
+        availableBytes: storage.availableBytes,
+        totalBytes: storage.totalBytes,
+        usedBytes: Math.max(0, storage.totalBytes - storage.availableBytes),
+        checkedAt: storage.checkedAt,
+      },
+      mapsBytes,
+      mapsCount,
+      scratchBytes,
+      prunableBytes,
+      activeProtectedBytes,
+      activeJobCount,
+      queuedJobCount,
+      directories,
+    };
+  }
+  private async pruneScratchInternal(options: {
+    includeFailedCheckpoints?: boolean;
+    excludeJobIds?: ReadonlySet<string>;
+  } = {}): Promise<{
+    prunedBytes: number;
+    prunedEntries: number;
+    skippedProtected: number;
+  }> {
+    const activeSet = this.activeOrQueuedJobIds(options.excludeJobIds);
+    const keepIds = await this.protectedPreparationStoreIds(activeSet);
+    let prunedBytes = 0;
+    let prunedEntries = 0;
+    let skippedProtected = 0;
+
+    // 1. Prune unused `.osm-preparation` store entries (NEVER deletes locked or pinned entries).
+    for (const root of await this.resolveScratchStoreRoots()) {
+      const store = new PreparationStore(root);
+      const res = await store.pruneUnused({ keepIds });
+      prunedBytes += res.prunedBytes;
+      prunedEntries += res.prunedEntries;
+      skippedProtected += res.skippedProtected;
+    }
+
+    // 2. Prune finished or orphaned `<jobId>.work` directories (NEVER touches running/queued/cancelling jobs!).
+    const dirNames = await readdir(this.directory).catch(() => []);
+    for (const name of dirNames) {
+      const m = /^([a-f0-9-]{36})\.work$/.exec(name);
+      if (!m) continue;
+      const jobId = m[1]!;
+      if (activeSet.has(jobId)) {
+        skippedProtected++;
+        continue;
+      }
+      const job = this.jobs.get(jobId);
+      const isStoppedCheckpoint = Boolean(
+        job && ["failed", "cancelled"].includes(job.state),
+      );
+      if (isStoppedCheckpoint && !options.includeFailedCheckpoints) {
+        continue;
+      }
+      const fullPath = resolve(this.directory, name);
+      const bytes = await directorySizeBytes(fullPath);
+      await rm(fullPath, { recursive: true, force: true });
+      if (bytes > 0) {
+        prunedBytes += bytes;
+        prunedEntries++;
+      }
+    }
+
+    return { prunedBytes, prunedEntries, skippedProtected };
+  }
+  /** Prune finished/orphan scratch (when `prune !== false`) and optionally update the persisted `autoPruneScratch` setting. */
+  async pruneScratch(options: {
+    autoPruneScratch?: boolean;
+    includeFailedCheckpoints?: boolean;
+    prune?: boolean;
+  } = {}): Promise<StoragePruneResponse> {
+    if (typeof options.autoPruneScratch === "boolean") {
+      this.autoPruneScratch = options.autoPruneScratch;
+      await this.saveScratchPolicy();
+    }
+    const result =
+      options.prune === false
+        ? { prunedBytes: 0, prunedEntries: 0, skippedProtected: 0 }
+        : await this.pruneScratchInternal({
+            includeFailedCheckpoints: options.includeFailedCheckpoints === true,
+          });
+    this.onChange?.(
+      options.prune === false ? "scratch-policy" : "scratch-pruned",
+      true,
+    );
+    return {
+      ok: true,
+      ...result,
+      autoPruneScratch: this.autoPruneScratch,
+      storage: await this.inspectScratchStorage(),
+    };
+  }
+  /** Queue a Host Console v4 multi-shard or template batch (`world-overview`, `world-geometry`, `regional-nav`, `regional-full`). */
+  async createBatch(raw: Record<string, unknown>): Promise<{
+    batchId: string;
+    template: BatchTemplateId;
+    scope: string;
+    queuedCount: number;
+    skippedShards: string[];
+    estimatedTotalBytes: number;
+    autoPruneScratch: boolean;
+    autoUpdateManifest: boolean;
+    manifestCollection: string;
+    manifestRevision: string;
+    jobs: PreparationJob[];
+  }> {
+    if (this.closing) {
+      throw new Error("Server is stopping; try again after restart.");
+    }
+    const template = raw.template as BatchTemplateId;
+    const cachedList = await verifiedSources(this.sourceDirectory);
+    let cachedSource =
+      typeof raw.cachedSourceId === "string" && raw.cachedSourceId.trim()
+        ? cachedList.find((s) => s.id === raw.cachedSourceId)
+        : undefined;
+    if (
+      typeof raw.cachedSourceId === "string" &&
+      raw.cachedSourceId.trim() &&
+      !cachedSource
+    ) {
+      throw new Error(`Verified cached PBF source not found: ${raw.cachedSourceId}`);
+    }
+    if (!cachedSource && template !== "world-overview") {
+      cachedSource =
+        cachedList.find((s) => s.kind === "planet") ?? cachedList[0];
+    } else if (!cachedSource && template === "world-overview" && raw.useNaturalEarth !== true) {
+      cachedSource = cachedList.find((s) => s.kind === "planet");
+    }
+
+    const useNaturalEarth =
+      template === "world-overview" &&
+      (raw.useNaturalEarth === true || !cachedSource);
+
+    if (!useNaturalEarth && !cachedSource && !this.source) {
+      throw new Error(
+        "No verified local OSM PBF source found. Download or register a Planet/Regional PBF in Source files first.",
+      );
+    }
+
+    const includeOcean = raw.includeOcean === true;
+    const ocean = includeOcean
+      ? await configuredOcean().catch(() => undefined)
+      : undefined;
+    if (includeOcean && !ocean) {
+      throw new Error(
+        "Ocean sea-fill was requested, but no ocean source is configured on this server.",
+      );
+    }
+
+    const existingShards = new Set<string>();
+    for (const job of this.jobs.values()) {
+      if (
+        job.shard &&
+        ["ready", "queued", "running"].includes(job.state) &&
+        job.served !== false
+      ) {
+        existingShards.add(job.shard);
+      }
+    }
+
+    const snapshot = cachedSource?.sha256 ?? this.source?.snapshot ?? "0".repeat(64);
+    const plan = buildBatchPlan({
+      template,
+      scope: raw.scope as any,
+      continent: raw.continent as any,
+      shards: Array.isArray(raw.shards) ? (raw.shards as string[]) : undefined,
+      polygon: Array.isArray(raw.polygon)
+        ? (raw.polygon as [number, number][])
+        : undefined,
+      name: typeof raw.name === "string" ? raw.name : undefined,
+      snapshot,
+      ...(ocean ? { ocean: { sha256: ocean.sha256 } } : {}),
+      includeOcean,
+      autoPruneScratch:
+        typeof raw.autoPruneScratch === "boolean"
+          ? raw.autoPruneScratch
+          : this.autoPruneScratch,
+      autoUpdateManifest:
+        typeof raw.autoUpdateManifest === "boolean"
+          ? raw.autoUpdateManifest
+          : true,
+      manifestCollection:
+        typeof raw.manifestCollection === "string"
+          ? raw.manifestCollection
+          : undefined,
+      manifestRevision:
+        typeof raw.manifestRevision === "string"
+          ? raw.manifestRevision
+          : undefined,
+      skipExistingShards:
+        typeof raw.skipExistingShards === "boolean"
+          ? raw.skipExistingShards
+          : true,
+      existingShards,
+      useNaturalEarth,
+      overrides:
+        raw.overrides && typeof raw.overrides === "object"
+          ? (raw.overrides as BatchOverrides)
+          : undefined,
+    });
+
+    const batchId = crypto.randomUUID();
+    const allowStorageRisk = raw.allowStorageRisk === true;
+    const batchMeta: BatchJobMetadata = {
+      batchId,
+      template: plan.template,
+      autoPruneScratch: plan.autoPruneScratch,
+      autoUpdateManifest: plan.autoUpdateManifest,
+      manifestCollection: plan.manifestCollection,
+      manifestRevision: plan.manifestRevision,
+    };
+
+    const jobs: PreparationJob[] = [];
+    for (const item of plan.items) {
+      const payload: Record<string, unknown> = {
+        ...item.selection,
+        ...(item.shard ? { shard: item.shard } : {}),
+        ...(item.naturalEarth ? { naturalEarth: true } : {}),
+        ...(!item.naturalEarth && cachedSource
+          ? { cachedSourceId: cachedSource.id }
+          : {}),
+        allowStorageRisk,
+        batchMeta,
+        autoPruneScratch: plan.autoPruneScratch,
+      };
+      const queued = await this.create(payload);
+      jobs.push(queued);
+    }
+
+    return {
+      batchId,
+      template: plan.template,
+      scope: plan.scope,
+      queuedCount: jobs.length,
+      skippedShards: plan.skippedShards,
+      estimatedTotalBytes: plan.estimatedTotalBytes,
+      autoPruneScratch: plan.autoPruneScratch,
+      autoUpdateManifest: plan.autoUpdateManifest,
+      manifestCollection: plan.manifestCollection,
+      manifestRevision: plan.manifestRevision,
+      jobs,
+    };
+  }
   async handle(request: Request, remoteAddress?: string) {
     const url = new URL(request.url),
       json = (value: unknown, status = 200) =>
@@ -2032,6 +2528,38 @@ export class Preparations {
         ADMIN_DENIED,
         true,
       );
+    if (url.pathname === "/admin/storage/scratch") {
+      if (request.method !== "GET") return json({ error: "Use GET" }, 405);
+      return json(await this.inspectScratchStorage());
+    }
+    if (url.pathname === "/admin/storage/prune-scratch") {
+      if (request.method !== "POST") return json({ error: "Use POST" }, 405);
+      if (!isSameOriginMutation(this.access, request))
+        return json({ error: "Same-origin request required" }, 403);
+      let body: Record<string, unknown> = {};
+      try {
+        const raw = await request.text();
+        if (raw.trim()) {
+          const parsed = JSON.parse(raw);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return json({ error: "Invalid JSON body" }, 400);
+          }
+          body = parsed as Record<string, unknown>;
+        }
+      } catch {
+        return json({ error: "Invalid JSON body" }, 400);
+      }
+      return json(
+        await this.pruneScratch({
+          autoPruneScratch:
+            typeof body.autoPruneScratch === "boolean"
+              ? body.autoPruneScratch
+              : undefined,
+          includeFailedCheckpoints: body.includeFailedCheckpoints === true,
+          prune: typeof body.prune === "boolean" ? body.prune : true,
+        }),
+      );
+    }
     if (
       request.method === "GET" &&
       url.pathname === "/admin/preparations/work-storage"
@@ -2126,15 +2654,23 @@ export class Preparations {
       }
     }
 
+    const contentType =
+      request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() ??
+      "";
     if (
       !isSameOriginMutation(this.access, request) ||
-      request.headers.get("Content-Type") !== "application/json"
+      contentType !== "application/json"
     )
       return json({ error: "Same-origin JSON request required" }, 403);
     try {
       const raw = await request.text();
-      if (new TextEncoder().encode(raw).length > 16384)
+      const maxLen =
+        url.pathname === "/admin/preparations/batch" ? 256 * 1024 : 16384;
+      if (new TextEncoder().encode(raw).length > maxLen)
         return json({ error: "Request too large" }, 413);
+      if (url.pathname === "/admin/preparations/batch") {
+        return json(await this.createBatch(JSON.parse(raw)), 202);
+      }
       if (url.pathname === "/admin/preparations/work-storage/test") {
         const b = JSON.parse(raw);
         return json(await this.workStorage.test(b.path, b.label));

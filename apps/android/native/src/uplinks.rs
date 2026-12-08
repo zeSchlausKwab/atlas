@@ -5,28 +5,42 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::HashSet, path::Path};
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Uplink {
+    #[serde(alias = "npub")]
     pub peer: String,
     pub transport: String,
     pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Uplinks {
     pub peers: Vec<Uplink>,
 }
 
 impl Uplinks {
-    pub fn apply(&self, config: Config) -> Result<Config> {
+    /// Load optional uplinks JSON file; returns `Ok(None)` when the file does not exist yet.
+    pub fn load_optional_file(path: &Path) -> Result<Option<Self>> {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let parsed: Self = serde_json::from_slice(&bytes)?;
+        parsed.validate()?;
+        Ok(Some(parsed))
+    }
+
+    pub fn validate(&self) -> Result<()> {
         ensure!(
             self.peers.len() <= 8,
             "At most eight explicit native entry peers"
         );
         let mut seen = HashSet::new();
-        let mut value = serde_json::to_value(config)?;
         for peer in &self.peers {
             crate::Request {
                 transport: peer.transport.clone(),
@@ -39,6 +53,54 @@ impl Uplinks {
                 seen.insert(&peer.peer),
                 "Configure each entry identity once"
             );
+        }
+        Ok(())
+    }
+
+    /// Build the combined configured uplink list (optional primary bootstrap + explicit uplinks).
+    pub fn combined_uplinks(
+        &self,
+        bootstrap: Option<&crate::atlas::Bootstrap>,
+        primary_transport: &str,
+    ) -> Vec<Uplink> {
+        let mut out = Vec::with_capacity(self.peers.len() + usize::from(bootstrap.is_some()));
+        let mut seen = HashSet::new();
+        if let Some(seed) = bootstrap {
+            seen.insert(seed.peer.clone());
+            out.push(Uplink {
+                peer: seed.peer.clone(),
+                transport: primary_transport.to_owned(),
+                address: seed.address.clone(),
+                label: Some("bootstrap".into()),
+            });
+        }
+        for peer in &self.peers {
+            if seen.insert(peer.peer.clone()) {
+                out.push(peer.clone());
+            }
+        }
+        out
+    }
+
+    /// Convert combined bootstrap + uplinks into `fips_core::config::PeerConfig` entries
+    /// suitable for live `FipsEndpoint::update_peers(...)`.
+    pub fn to_peer_configs(
+        &self,
+        bootstrap: Option<&crate::atlas::Bootstrap>,
+        primary_transport: &str,
+    ) -> Result<Vec<fips_core::config::PeerConfig>> {
+        self.validate()?;
+        let combined = self.combined_uplinks(bootstrap, primary_transport);
+        Ok(combined
+            .iter()
+            .map(|u| fips_core::config::PeerConfig::new(&u.peer, &u.transport, &u.address))
+            .collect())
+    }
+
+    pub fn apply(&self, config: Config) -> Result<Config> {
+        self.validate()?;
+        let mut value = serde_json::to_value(config)?;
+        for peer in &self.peers {
             // Preserve the existing LAN listener. Additional adapters dial out only.
             if value["transports"].get(&peer.transport).is_none() {
                 value["transports"][&peer.transport] = if peer.transport == "udp" {
@@ -98,6 +160,7 @@ mod tests {
             peer: PEER.into(),
             transport: transport.into(),
             address: address.into(),
+            label: None,
         }
     }
     #[test]
@@ -135,5 +198,24 @@ mod tests {
             .apply(crate::config("tcp", None).unwrap())
             .is_err()
         );
+    }
+
+    #[test]
+    fn accepts_npub_alias_optional_label_and_optional_file_loading() {
+        let parsed: Uplinks = serde_json::from_str(&format!(
+            r#"{{"peers":[{{"npub":"{PEER}","transport":"udp","address":"65.109.48.91:51820","label":"EU Seed"}}]}}"#
+        ))
+        .unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.peers.len(), 1);
+        assert_eq!(parsed.peers[0].peer, PEER);
+        assert_eq!(parsed.peers[0].label.as_deref(), Some("EU Seed"));
+
+        let missing = std::env::temp_dir().join("atlas-uplinks-does-not-exist.json");
+        assert_eq!(Uplinks::load_optional_file(&missing).unwrap(), None);
+
+        let configs = parsed.to_peer_configs(None, "udp").unwrap();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].npub, PEER);
     }
 }

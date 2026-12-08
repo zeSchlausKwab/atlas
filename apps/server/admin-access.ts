@@ -12,6 +12,7 @@ export interface AdminAccess {
   readonly authRequired?: boolean;
   readonly hasLanPolicy?: boolean;
   networkAllowed?(request: Request, remoteAddress?: string): boolean;
+  isAllowedOrigin?(origin: string): boolean;
   isAuthenticated?(request: Request): boolean;
   hasValidBearer?(request: Request): boolean;
   verifyToken?(candidate: string): boolean;
@@ -27,6 +28,7 @@ export interface AdminAccessController extends AdminAccess {
   readonly authRequired: boolean;
   readonly hasLanPolicy: boolean;
   networkAllowed(request: Request, remoteAddress?: string): boolean;
+  isAllowedOrigin(origin: string): boolean;
   isAuthenticated(request: Request): boolean;
   hasValidBearer(request: Request): boolean;
   verifyToken(candidate: string): boolean;
@@ -183,18 +185,33 @@ export function adminAccess(
     }
   };
 
+  const isAllowedOrigin = (origin: string) => allowed.has(origin);
+
+  const effectiveRequestOrigin = (url: URL, peer: string): string => {
+    if (
+      url.protocol === "http:" &&
+      !allowed.has(url.origin) &&
+      ["127.0.0.1", "::1"].includes(peer) &&
+      allowed.has(`https://${url.host}`)
+    ) {
+      return `https://${url.host}`;
+    }
+    return url.origin;
+  };
+
   const networkAllowed = (request: Request, remoteAddress?: string) => {
     const url = new URL(request.url);
-    const origin = request.headers.get("Origin");
-    if (origin && origin !== url.origin) return false;
     const peer = normalizePeer(remoteAddress);
+    const effectiveOrigin = effectiveRequestOrigin(url, peer);
+    const origin = request.headers.get("Origin");
+    if (origin && origin !== effectiveOrigin) return false;
     if (
       ["127.0.0.1", "::1"].includes(peer) &&
       ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)
     )
       return true;
     const version = isIP(peer);
-    if (!allowed.has(url.origin) || (version !== 4 && version !== 6))
+    if (!allowed.has(effectiveOrigin) || (version !== 4 && version !== 6))
       return false;
     return networks.check(peer, version === 6 ? "ipv6" : "ipv4");
   };
@@ -222,19 +239,28 @@ export function adminAccess(
     return parseSessionCookie(session, sessionSecret);
   };
 
+  const isSecureRequest = (request: Request) => {
+    const url = new URL(request.url);
+    return (
+      url.protocol === "https:" ||
+      allowed.has(`https://${url.host}`) ||
+      request.headers.get("Origin") === `https://${url.host}`
+    );
+  };
+
   const createSessionCookie = (request: Request) => {
     const now = Date.now();
     const payloadB64 = Buffer.from(
       JSON.stringify({ v: 1, iat: now, exp: now + sessionTtlMs }),
     ).toString("base64url");
     const sig = signSession(payloadB64, sessionSecret);
-    const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+    const secure = isSecureRequest(request) ? "; Secure" : "";
     const maxAge = Math.max(1, Math.floor(sessionTtlMs / 1000));
     return `${SESSION_COOKIE}=${payloadB64}.${sig}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure}`;
   };
 
   const clearSessionCookie = (request: Request) => {
-    const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+    const secure = isSecureRequest(request) ? "; Secure" : "";
     return `${SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure}`;
   };
 
@@ -247,6 +273,7 @@ export function adminAccess(
     authRequired: { value: authRequired, enumerable: true },
     hasLanPolicy: { value: allowed.size > 0, enumerable: true },
     networkAllowed: { value: networkAllowed },
+    isAllowedOrigin: { value: isAllowedOrigin },
     isAuthenticated: { value: isAuthenticated },
     hasValidBearer: { value: hasValidBearer },
     verifyToken: { value: verifyToken },
@@ -285,7 +312,11 @@ export function adminAccess(
           return json({ error: "Method not allowed" }, 405);
 
         const origin = request.headers.get("Origin");
-        if (origin !== url.origin)
+        const expectedOrigin = effectiveRequestOrigin(
+          url,
+          normalizePeer(remoteAddress),
+        );
+        if (origin !== expectedOrigin)
           return json({ error: "Same-origin request required" }, 403);
 
         if (url.pathname === "/admin/auth/logout") {
@@ -342,6 +373,14 @@ export function isSameOriginMutation(
   const url = new URL(request.url);
   const origin = request.headers.get("Origin");
   if (origin === url.origin) return true;
+  if (
+    origin &&
+    url.protocol === "http:" &&
+    origin === `https://${url.host}` &&
+    access.isAllowedOrigin?.(origin)
+  ) {
+    return true;
+  }
   if (origin) return false;
   return Boolean(access.hasValidBearer?.(request));
 }

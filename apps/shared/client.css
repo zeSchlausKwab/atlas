@@ -1,17 +1,151 @@
-/* Atlas Client Web App — "Vibrant Cartography" Theme
-   Crisp floating glass/white panels, joyful purposeful color accents, high-contrast WCAG AA typography.
+/* Atlas Client Web App — "Vibrant Cartography" Theme (Light + Dark)
+   Crisp floating glass panels, purposeful color accents, high-contrast WCAG AA typography.
    Overrides legacy tokens from /tokens.css without modifying apps/shared/tokens.css.
    Every font-size is >= 11px and all readable text meets WCAG AA >= 4.5:1 contrast. */
 
 :root {
-  /* Vibrant Cartography surfaces & structure */
-  --vc-canvas: #f4f7fb;
-  --vc-surface: rgba(255, 255, 255, 0.96);
-  --vc-surface-solid: #ffffff;
-  --vc-well: #f4f7fb;
-  --vc-well-hover: #edf3fc;
-  --vc-border: #dce5f2;
-  --vc-border-strong: #c2d1e8;
+  /* MANDATORY: Automatically adapt native browser UI to system light/dark preferences */
+  color-scheme: light dark;
+
+  /* Raw Light palette tokens */
+  --vc-canvas-light: #f4f7fb;
+  --vc-surface-light: rgba(255, 255, 255, 0.96);
+  --vc-surface-solid-light: #ffffff;
+  --vc-well-light: #f4f7fb;
+  --vc-well-hover-light: #edf3fc;
+  --vc-border-light: #dce5f2;
+  --vc-border-strong-light: #c2d1e8;
+  --vc-map-bg-light: #e9f0f8;
+  --vc-error-bg-light: rgba(255, 240, 236, 0.96);
+  --vc-pick-bg-light: rgba(230, 248, 240, 0.96);
+  --vc-pill-glass-light: rgba(255, 255, 255, 0.8);
+  --vc-dismiss-bg-light: rgba(255, 255, 255, 0.7);
+  --vc-dismiss-hover-light: #ffffff;
+  --vc-progress-track-light: #e2ebf8;
+  --vc-saved-hover-light: #d5f2f7;
+  --vc-scrollbar-track-light: #eef2f7;
+  --vc-scrollbar-thumb-light: #9eb0c7;
+
+  --ink-light: #14213d;
+  --ink-secondary-light: #465878;
+  --ink-muted-light: #6b7c9c;
+  --muted-light: #526484;
+
+  --cobalt-light: #1d6ef2;
+  --cobalt-hover-light: #1558cc;
+  --cobalt-tint-light: #e8f1ff;
+  --cobalt-border-light: #b4d0ff;
+  --cobalt-deep-light: #0f3d91;
+
+  --emerald-light: #12a168;
+  --emerald-ink-light: #0a754a;
+  --emerald-tint-light: #e6f8f0;
+  --emerald-border-light: #9ee2c4;
+
+  --coral-light: #f05a3e;
+  --coral-ink-light: #b83219;
+  --coral-tint-light: #fff0ec;
+  --coral-border-light: #ffc2b5;
+
+  --amber-light: #d97706;
+  --amber-ink-light: #9a4f00;
+  --amber-tint-light: #fff6e5;
+  --amber-border-light: #ffd68a;
+
+  --violet-light: #7447e6;
+  --violet-ink-light: #5b2fd1;
+  --violet-tint-light: #f3eeff;
+  --violet-border-light: #d3c2ff;
+
+  --cyan-light: #0d9db8;
+  --cyan-ink-light: #077489;
+  --cyan-tint-light: #e6f7fa;
+  --cyan-border-light: #9ee0ec;
+
+  --indigo-light: #4f46e5;
+  --indigo-ink-light: #3730a3;
+  --indigo-tint-light: #eef2ff;
+  --indigo-border-light: #c7d2fe;
+
+  /* Raw Dark palette tokens (harmonized with Midnight cartography, >= 4.5:1 contrast) */
+  --vc-canvas-dark: #0d1520;
+  --vc-surface-dark: rgba(17, 26, 39, 0.94);
+  --vc-surface-solid-dark: #131e2d;
+  --vc-well-dark: #1a283b;
+  --vc-well-hover-dark: #22344c;
+  --vc-border-dark: #2a3d57;
+  --vc-border-strong-dark: #3c5475;
+  --vc-map-bg-dark: #101b24;
+  --vc-error-bg-dark: rgba(58, 28, 25, 0.96);
+  --vc-pick-bg-dark: rgba(18, 50, 41, 0.96);
+  --vc-pill-glass-dark: rgba(19, 30, 45, 0.84);
+  --vc-dismiss-bg-dark: rgba(19, 30, 45, 0.76);
+  --vc-dismiss-hover-dark: #22344c;
+  --vc-progress-track-dark: #22344c;
+  --vc-saved-hover-dark: #194454;
+  --vc-scrollbar-track-dark: #101926;
+  --vc-scrollbar-thumb-dark: #587294;
+
+  --ink-dark: #edf4fc;
+  --ink-secondary-dark: #b6c7dc;
+  --ink-muted-dark: #95aac4;
+  --muted-dark: #9eb2ca;
+
+  --cobalt-dark: #4c92ff;
+  --cobalt-hover-dark: #3b82f6;
+  --cobalt-tint-dark: #182b47;
+  --cobalt-border-dark: #2e548a;
+  --cobalt-deep-dark: #9cc4ff;
+
+  --emerald-dark: #22c584;
+  --emerald-ink-dark: #72e6b4;
+  --emerald-tint-dark: #123229;
+  --emerald-border-dark: #21614c;
+
+  --coral-dark: #f87158;
+  --coral-ink-dark: #ffb4a6;
+  --coral-tint-dark: #3a1c19;
+  --coral-border-dark: #75332b;
+
+  --amber-dark: #f59e0b;
+  --amber-ink-dark: #fcd380;
+  --amber-tint-dark: #362812;
+  --amber-border-dark: #6e4e1c;
+
+  --violet-dark: #9b7aff;
+  --violet-ink-dark: #cbb8ff;
+  --violet-tint-dark: #261d45;
+  --violet-border-dark: #4f3c8c;
+
+  --cyan-dark: #22bedb;
+  --cyan-ink-dark: #7ee0f2;
+  --cyan-tint-dark: #12303c;
+  --cyan-border-dark: #1e5c70;
+
+  --indigo-dark: #818cf8;
+  --indigo-ink-dark: #c7d2fe;
+  --indigo-tint-dark: #1f2247;
+  --indigo-border-dark: #43498f;
+
+  /* Active surface & accent defaults (light baseline for legacy browsers) */
+  --vc-canvas: var(--vc-canvas-light);
+  --vc-surface: var(--vc-surface-light);
+  --vc-surface-solid: var(--vc-surface-solid-light);
+  --vc-well: var(--vc-well-light);
+  --vc-well-hover: var(--vc-well-hover-light);
+  --vc-border: var(--vc-border-light);
+  --vc-border-strong: var(--vc-border-strong-light);
+  --vc-map-bg: var(--vc-map-bg-light);
+  --vc-error-bg: var(--vc-error-bg-light);
+  --vc-pick-bg: var(--vc-pick-bg-light);
+  --vc-pill-glass: var(--vc-pill-glass-light);
+  --vc-dismiss-bg: var(--vc-dismiss-bg-light);
+  --vc-dismiss-hover: var(--vc-dismiss-hover-light);
+  --vc-progress-track: var(--vc-progress-track-light);
+  --vc-saved-hover: var(--vc-saved-hover-light);
+  --vc-scrollbar-track: var(--vc-scrollbar-track-light);
+  --vc-scrollbar-thumb: var(--vc-scrollbar-thumb-light);
+
   --vc-radius: 14px;
   --vc-radius-md: 10px;
   --vc-radius-sm: 8px;
@@ -20,69 +154,78 @@
     0 8px 28px rgba(17, 37, 74, 0.12), 0 2px 6px rgba(17, 37, 74, 0.05);
   --vc-shadow-card:
     0 2px 12px rgba(17, 37, 74, 0.06), 0 1px 2px rgba(17, 37, 74, 0.04);
-  --vc-focus-ring: 0 0 0 3px rgba(29, 110, 242, 0.18);
+  --vc-focus-ring: 0 0 0 3px rgba(29, 110, 242, 0.22);
+
+  /* Theme-aware section gradients */
+  --vc-grad-workspace: linear-gradient(135deg, #eef5ff 0%, #f4fbf8 52%, #fff6f2 100%);
+  --vc-grad-heading: linear-gradient(135deg, #eef6ff 0%, #eefbfa 100%);
+  --vc-grad-query: linear-gradient(180deg, #fffdf8 0%, #fff8eb 100%);
+  --vc-grad-search: linear-gradient(180deg, #fffcf5 0%, #ffffff 100%);
+  --vc-grad-reach: linear-gradient(180deg, #f5fcf9 0%, #ffffff 100%);
+  --vc-grad-scene: linear-gradient(180deg, #f8f5ff 0%, #ffffff 100%);
+  --vc-grad-chat: linear-gradient(135deg, #f6f2ff 0%, #eef5ff 100%);
+  --vc-grad-transfer: linear-gradient(135deg, #f0f9fc 0%, #eef5ff 100%);
 
   /* Primary Brand: Atlas Ocean Cobalt */
-  --cobalt: #1d6ef2;
-  --cobalt-hover: #1558cc;
-  --cobalt-tint: #e8f1ff;
-  --cobalt-border: #b4d0ff;
-  --cobalt-deep: #0f3d91;
+  --cobalt: var(--cobalt-light);
+  --cobalt-hover: var(--cobalt-hover-light);
+  --cobalt-tint: var(--cobalt-tint-light);
+  --cobalt-border: var(--cobalt-border-light);
+  --cobalt-deep: var(--cobalt-deep-light);
 
-  /* Semantic Accents (vibrant fills + WCAG AA ink pairs) */
-  --emerald: #12a168;
-  --emerald-ink: #0a754a;
-  --emerald-tint: #e6f8f0;
-  --emerald-border: #9ee2c4;
+  /* Semantic Accents */
+  --emerald: var(--emerald-light);
+  --emerald-ink: var(--emerald-ink-light);
+  --emerald-tint: var(--emerald-tint-light);
+  --emerald-border: var(--emerald-border-light);
 
-  --coral: #f05a3e;
-  --coral-ink: #b83219;
-  --coral-tint: #fff0ec;
-  --coral-border: #ffc2b5;
+  --coral: var(--coral-light);
+  --coral-ink: var(--coral-ink-light);
+  --coral-tint: var(--coral-tint-light);
+  --coral-border: var(--coral-border-light);
 
-  --amber: #d97706;
-  --amber-ink: #9a4f00;
-  --amber-tint: #fff6e5;
-  --amber-border: #ffd68a;
+  --amber: var(--amber-light);
+  --amber-ink: var(--amber-ink-light);
+  --amber-tint: var(--amber-tint-light);
+  --amber-border: var(--amber-border-light);
 
-  --violet: #7447e6;
-  --violet-ink: #5b2fd1;
-  --violet-tint: #f3eeff;
-  --violet-border: #d3c2ff;
+  --violet: var(--violet-light);
+  --violet-ink: var(--violet-ink-light);
+  --violet-tint: var(--violet-tint-light);
+  --violet-border: var(--violet-border-light);
 
-  --cyan: #0d9db8;
-  --cyan-ink: #077489;
-  --cyan-tint: #e6f7fa;
-  --cyan-border: #9ee0ec;
+  --cyan: var(--cyan-light);
+  --cyan-ink: var(--cyan-ink-light);
+  --cyan-tint: var(--cyan-tint-light);
+  --cyan-border: var(--cyan-border-light);
 
-  --indigo: #4f46e5;
-  --indigo-ink: #3730a3;
-  --indigo-tint: #eef2ff;
-  --indigo-border: #c7d2fe;
+  --indigo: var(--indigo-light);
+  --indigo-ink: var(--indigo-ink-light);
+  --indigo-tint: var(--indigo-tint-light);
+  --indigo-border: var(--indigo-border-light);
 
   /* Brand gradient */
   --brand-gradient: linear-gradient(135deg, #1d6ef2, #0d9db8 55%, #12a168);
 
   /* Ink hierarchy */
-  --ink: #14213d;
-  --ink-secondary: #465878;
-  --ink-muted: #6b7c9c;
-  /* Readable muted ink (>= 5.5:1 on white and #f4f7fb) */
-  --muted: #526484;
+  --ink: var(--ink-light);
+  --ink-secondary: var(--ink-secondary-light);
+  --ink-muted: var(--ink-muted-light);
+  --muted: var(--muted-light);
 
   /* Override shared legacy tokens from /tokens.css for the Web Client */
-  --paper: #f4f7fb;
-  --paper-raised: rgba(255, 255, 255, 0.96);
-  --paper-surface: #ffffff;
-  --surface: rgba(255, 255, 255, 0.96);
-  --paper-tint: #f4f7fb;
-  --surface-tint: #f4f7fb;
-  --white: #ffffff;
-  --line: #dce5f2;
-  --green: #1d6ef2;
-  --green-hover: #1558cc;
-  --accent: #f05a3e;
-  --accent-ink: #b83219;
+  --paper: var(--vc-canvas);
+  --paper-raised: var(--vc-surface);
+  --paper-surface: var(--vc-surface-solid);
+  --surface: var(--vc-surface);
+  --paper-tint: var(--vc-well);
+  --surface-tint: var(--vc-well);
+  --white: var(--vc-surface-solid);
+  --line: var(--vc-border);
+  --green: var(--cobalt);
+  --green-hover: var(--cobalt-hover);
+  --accent: var(--coral);
+  --accent-ink: var(--coral-ink);
 
   /* Typography */
   --sans:
@@ -102,12 +245,300 @@
   --shadow-md: var(--vc-shadow-panel);
   --shadow-lg:
     0 18px 48px rgba(17, 37, 74, 0.18), 0 4px 12px rgba(17, 37, 74, 0.08);
-  --masthead-height: 58px;
-  --statusbar-height: 36px;
+  --masthead-height: 54px;
+  --statusbar-height: 32px;
 
   font-family: var(--sans);
   color: var(--ink);
   background: var(--vc-canvas);
+  accent-color: var(--cobalt);
+  scrollbar-color: var(--vc-scrollbar-thumb) var(--vc-scrollbar-track);
+}
+
+/* Reflect explicit `<meta name="color-scheme">` overrides back into CSS cascade */
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+}
+
+/* MANDATORY: Fallback for browsers without light-dark() + dark gradients/shadows */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --vc-canvas: var(--vc-canvas-dark);
+    --vc-surface: var(--vc-surface-dark);
+    --vc-surface-solid: var(--vc-surface-solid-dark);
+    --vc-well: var(--vc-well-dark);
+    --vc-well-hover: var(--vc-well-hover-dark);
+    --vc-border: var(--vc-border-dark);
+    --vc-border-strong: var(--vc-border-strong-dark);
+    --vc-map-bg: var(--vc-map-bg-dark);
+    --vc-error-bg: var(--vc-error-bg-dark);
+    --vc-pick-bg: var(--vc-pick-bg-dark);
+    --vc-pill-glass: var(--vc-pill-glass-dark);
+    --vc-dismiss-bg: var(--vc-dismiss-bg-dark);
+    --vc-dismiss-hover: var(--vc-dismiss-hover-dark);
+    --vc-progress-track: var(--vc-progress-track-dark);
+    --vc-saved-hover: var(--vc-saved-hover-dark);
+    --vc-scrollbar-track: var(--vc-scrollbar-track-dark);
+    --vc-scrollbar-thumb: var(--vc-scrollbar-thumb-dark);
+    --ink: var(--ink-dark);
+    --ink-secondary: var(--ink-secondary-dark);
+    --ink-muted: var(--ink-muted-dark);
+    --muted: var(--muted-dark);
+    --cobalt: var(--cobalt-dark);
+    --cobalt-hover: var(--cobalt-hover-dark);
+    --cobalt-tint: var(--cobalt-tint-dark);
+    --cobalt-border: var(--cobalt-border-dark);
+    --cobalt-deep: var(--cobalt-deep-dark);
+    --emerald: var(--emerald-dark);
+    --emerald-ink: var(--emerald-ink-dark);
+    --emerald-tint: var(--emerald-tint-dark);
+    --emerald-border: var(--emerald-border-dark);
+    --coral: var(--coral-dark);
+    --coral-ink: var(--coral-ink-dark);
+    --coral-tint: var(--coral-tint-dark);
+    --coral-border: var(--coral-border-dark);
+    --amber: var(--amber-dark);
+    --amber-ink: var(--amber-ink-dark);
+    --amber-tint: var(--amber-tint-dark);
+    --amber-border: var(--amber-border-dark);
+    --violet: var(--violet-dark);
+    --violet-ink: var(--violet-ink-dark);
+    --violet-tint: var(--violet-tint-dark);
+    --violet-border: var(--violet-border-dark);
+    --cyan: var(--cyan-dark);
+    --cyan-ink: var(--cyan-ink-dark);
+    --cyan-tint: var(--cyan-tint-dark);
+    --cyan-border: var(--cyan-border-dark);
+    --indigo: var(--indigo-dark);
+    --indigo-ink: var(--indigo-ink-dark);
+    --indigo-tint: var(--indigo-tint-dark);
+    --indigo-border: var(--indigo-border-dark);
+    --vc-shadow-panel:
+      0 10px 30px rgba(3, 8, 18, 0.48), 0 2px 8px rgba(3, 8, 18, 0.32);
+    --vc-shadow-card:
+      0 2px 12px rgba(3, 8, 18, 0.34), 0 1px 2px rgba(3, 8, 18, 0.24);
+    --shadow-lg:
+      0 20px 52px rgba(2, 6, 14, 0.62), 0 4px 14px rgba(2, 6, 14, 0.42);
+    --vc-grad-workspace: linear-gradient(135deg, #132133 0%, #11242b 52%, #1d1e2b 100%);
+    --vc-grad-heading: linear-gradient(135deg, #152438 0%, #122630 100%);
+    --vc-grad-query: linear-gradient(180deg, #172334 0%, #1c2432 100%);
+    --vc-grad-search: linear-gradient(180deg, #182536 0%, #131e2d 100%);
+    --vc-grad-reach: linear-gradient(180deg, #12272a 0%, #131e2d 100%);
+    --vc-grad-scene: linear-gradient(180deg, #1d1d36 0%, #131e2d 100%);
+    --vc-grad-chat: linear-gradient(135deg, #1e1d38 0%, #142238 100%);
+    --vc-grad-transfer: linear-gradient(135deg, #132838 0%, #16243a 100%);
+  }
+}
+
+/* Explicit dark override (e.g. user pinned Midnight preset on a Light OS) */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --vc-canvas: var(--vc-canvas-dark);
+  --vc-surface: var(--vc-surface-dark);
+  --vc-surface-solid: var(--vc-surface-solid-dark);
+  --vc-well: var(--vc-well-dark);
+  --vc-well-hover: var(--vc-well-hover-dark);
+  --vc-border: var(--vc-border-dark);
+  --vc-border-strong: var(--vc-border-strong-dark);
+  --vc-map-bg: var(--vc-map-bg-dark);
+  --vc-error-bg: var(--vc-error-bg-dark);
+  --vc-pick-bg: var(--vc-pick-bg-dark);
+  --vc-pill-glass: var(--vc-pill-glass-dark);
+  --vc-dismiss-bg: var(--vc-dismiss-bg-dark);
+  --vc-dismiss-hover: var(--vc-dismiss-hover-dark);
+  --vc-progress-track: var(--vc-progress-track-dark);
+  --vc-saved-hover: var(--vc-saved-hover-dark);
+  --vc-scrollbar-track: var(--vc-scrollbar-track-dark);
+  --vc-scrollbar-thumb: var(--vc-scrollbar-thumb-dark);
+  --ink: var(--ink-dark);
+  --ink-secondary: var(--ink-secondary-dark);
+  --ink-muted: var(--ink-muted-dark);
+  --muted: var(--muted-dark);
+  --cobalt: var(--cobalt-dark);
+  --cobalt-hover: var(--cobalt-hover-dark);
+  --cobalt-tint: var(--cobalt-tint-dark);
+  --cobalt-border: var(--cobalt-border-dark);
+  --cobalt-deep: var(--cobalt-deep-dark);
+  --emerald: var(--emerald-dark);
+  --emerald-ink: var(--emerald-ink-dark);
+  --emerald-tint: var(--emerald-tint-dark);
+  --emerald-border: var(--emerald-border-dark);
+  --coral: var(--coral-dark);
+  --coral-ink: var(--coral-ink-dark);
+  --coral-tint: var(--coral-tint-dark);
+  --coral-border: var(--coral-border-dark);
+  --amber: var(--amber-dark);
+  --amber-ink: var(--amber-ink-dark);
+  --amber-tint: var(--amber-tint-dark);
+  --amber-border: var(--amber-border-dark);
+  --violet: var(--violet-dark);
+  --violet-ink: var(--violet-ink-dark);
+  --violet-tint: var(--violet-tint-dark);
+  --violet-border: var(--violet-border-dark);
+  --cyan: var(--cyan-dark);
+  --cyan-ink: var(--cyan-ink-dark);
+  --cyan-tint: var(--cyan-tint-dark);
+  --cyan-border: var(--cyan-border-dark);
+  --indigo: var(--indigo-dark);
+  --indigo-ink: var(--indigo-ink-dark);
+  --indigo-tint: var(--indigo-tint-dark);
+  --indigo-border: var(--indigo-border-dark);
+  --vc-shadow-panel:
+    0 10px 30px rgba(3, 8, 18, 0.48), 0 2px 8px rgba(3, 8, 18, 0.32);
+  --vc-shadow-card:
+    0 2px 12px rgba(3, 8, 18, 0.34), 0 1px 2px rgba(3, 8, 18, 0.24);
+  --shadow-lg:
+    0 20px 52px rgba(2, 6, 14, 0.62), 0 4px 14px rgba(2, 6, 14, 0.42);
+  --vc-grad-workspace: linear-gradient(135deg, #132133 0%, #11242b 52%, #1d1e2b 100%);
+  --vc-grad-heading: linear-gradient(135deg, #152438 0%, #122630 100%);
+  --vc-grad-query: linear-gradient(180deg, #172334 0%, #1c2432 100%);
+  --vc-grad-search: linear-gradient(180deg, #182536 0%, #131e2d 100%);
+  --vc-grad-reach: linear-gradient(180deg, #12272a 0%, #131e2d 100%);
+  --vc-grad-scene: linear-gradient(180deg, #1d1d36 0%, #131e2d 100%);
+  --vc-grad-chat: linear-gradient(135deg, #1e1d38 0%, #142238 100%);
+  --vc-grad-transfer: linear-gradient(135deg, #132838 0%, #16243a 100%);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+/* Modern light-dark() tokens automatically track computed color-scheme */
+@supports (color: light-dark(white, black)) {
+  :root {
+    --vc-canvas: light-dark(var(--vc-canvas-light), var(--vc-canvas-dark));
+    --vc-surface: light-dark(var(--vc-surface-light), var(--vc-surface-dark));
+    --vc-surface-solid: light-dark(
+      var(--vc-surface-solid-light),
+      var(--vc-surface-solid-dark)
+    );
+    --vc-well: light-dark(var(--vc-well-light), var(--vc-well-dark));
+    --vc-well-hover: light-dark(
+      var(--vc-well-hover-light),
+      var(--vc-well-hover-dark)
+    );
+    --vc-border: light-dark(var(--vc-border-light), var(--vc-border-dark));
+    --vc-border-strong: light-dark(
+      var(--vc-border-strong-light),
+      var(--vc-border-strong-dark)
+    );
+    --vc-map-bg: light-dark(var(--vc-map-bg-light), var(--vc-map-bg-dark));
+    --vc-error-bg: light-dark(
+      var(--vc-error-bg-light),
+      var(--vc-error-bg-dark)
+    );
+    --vc-pick-bg: light-dark(var(--vc-pick-bg-light), var(--vc-pick-bg-dark));
+    --vc-pill-glass: light-dark(
+      var(--vc-pill-glass-light),
+      var(--vc-pill-glass-dark)
+    );
+    --vc-dismiss-bg: light-dark(
+      var(--vc-dismiss-bg-light),
+      var(--vc-dismiss-bg-dark)
+    );
+    --vc-dismiss-hover: light-dark(
+      var(--vc-dismiss-hover-light),
+      var(--vc-dismiss-hover-dark)
+    );
+    --vc-progress-track: light-dark(
+      var(--vc-progress-track-light),
+      var(--vc-progress-track-dark)
+    );
+    --vc-saved-hover: light-dark(
+      var(--vc-saved-hover-light),
+      var(--vc-saved-hover-dark)
+    );
+    --vc-scrollbar-track: light-dark(
+      var(--vc-scrollbar-track-light),
+      var(--vc-scrollbar-track-dark)
+    );
+    --vc-scrollbar-thumb: light-dark(
+      var(--vc-scrollbar-thumb-light),
+      var(--vc-scrollbar-thumb-dark)
+    );
+    --ink: light-dark(var(--ink-light), var(--ink-dark));
+    --ink-secondary: light-dark(
+      var(--ink-secondary-light),
+      var(--ink-secondary-dark)
+    );
+    --ink-muted: light-dark(var(--ink-muted-light), var(--ink-muted-dark));
+    --muted: light-dark(var(--muted-light), var(--muted-dark));
+    --cobalt: light-dark(var(--cobalt-light), var(--cobalt-dark));
+    --cobalt-hover: light-dark(
+      var(--cobalt-hover-light),
+      var(--cobalt-hover-dark)
+    );
+    --cobalt-tint: light-dark(
+      var(--cobalt-tint-light),
+      var(--cobalt-tint-dark)
+    );
+    --cobalt-border: light-dark(
+      var(--cobalt-border-light),
+      var(--cobalt-border-dark)
+    );
+    --cobalt-deep: light-dark(
+      var(--cobalt-deep-light),
+      var(--cobalt-deep-dark)
+    );
+    --emerald: light-dark(var(--emerald-light), var(--emerald-dark));
+    --emerald-ink: light-dark(
+      var(--emerald-ink-light),
+      var(--emerald-ink-dark)
+    );
+    --emerald-tint: light-dark(
+      var(--emerald-tint-light),
+      var(--emerald-tint-dark)
+    );
+    --emerald-border: light-dark(
+      var(--emerald-border-light),
+      var(--emerald-border-dark)
+    );
+    --coral: light-dark(var(--coral-light), var(--coral-dark));
+    --coral-ink: light-dark(var(--coral-ink-light), var(--coral-ink-dark));
+    --coral-tint: light-dark(var(--coral-tint-light), var(--coral-tint-dark));
+    --coral-border: light-dark(
+      var(--coral-border-light),
+      var(--coral-border-dark)
+    );
+    --amber: light-dark(var(--amber-light), var(--amber-dark));
+    --amber-ink: light-dark(var(--amber-ink-light), var(--amber-ink-dark));
+    --amber-tint: light-dark(var(--amber-tint-light), var(--amber-tint-dark));
+    --amber-border: light-dark(
+      var(--amber-border-light),
+      var(--amber-border-dark)
+    );
+    --violet: light-dark(var(--violet-light), var(--violet-dark));
+    --violet-ink: light-dark(var(--violet-ink-light), var(--violet-ink-dark));
+    --violet-tint: light-dark(
+      var(--violet-tint-light),
+      var(--violet-tint-dark)
+    );
+    --violet-border: light-dark(
+      var(--violet-border-light),
+      var(--violet-border-dark)
+    );
+    --cyan: light-dark(var(--cyan-light), var(--cyan-dark));
+    --cyan-ink: light-dark(var(--cyan-ink-light), var(--cyan-ink-dark));
+    --cyan-tint: light-dark(var(--cyan-tint-light), var(--cyan-tint-dark));
+    --cyan-border: light-dark(
+      var(--cyan-border-light),
+      var(--cyan-border-dark)
+    );
+    --indigo: light-dark(var(--indigo-light), var(--indigo-dark));
+    --indigo-ink: light-dark(var(--indigo-ink-light), var(--indigo-ink-dark));
+    --indigo-tint: light-dark(
+      var(--indigo-tint-light),
+      var(--indigo-tint-dark)
+    );
+    --indigo-border: light-dark(
+      var(--indigo-border-light),
+      var(--indigo-border-dark)
+    );
+  }
 }
 
 /* Base interactive upgrades */
@@ -282,7 +713,7 @@ body.compose-redirect {
   padding: 32px;
   display: grid;
   place-items: center;
-  background: linear-gradient(135deg, #eef5ff 0%, #f4fbf8 52%, #fff6f2 100%);
+  background: var(--vc-grad-workspace);
   font-size: 14px;
 }
 
@@ -541,13 +972,13 @@ body.resizing-sidebar {
 }
 
 .workspace-heading {
-  padding: 16px 20px 12px;
+  padding: 12px 18px;
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-shrink: 0;
-  background: linear-gradient(135deg, #eef5ff 0%, #f4fbf8 52%, #fff6f2 100%);
+  background: var(--vc-grad-workspace);
   border-bottom: 1px solid var(--vc-border);
 }
 
@@ -556,8 +987,8 @@ body.resizing-sidebar {
 }
 
 .workspace-heading h1 {
-  font: 700 22px/1.18 var(--sans);
-  letter-spacing: -0.025em;
+  font: 700 18px/1.2 var(--sans);
+  letter-spacing: -0.02em;
   color: var(--ink);
   margin: 0;
 }
@@ -749,7 +1180,7 @@ body[data-tab="chat"] .sidebar > .execution-control {
 }
 
 .sidebar-content .query-section {
-  background: linear-gradient(180deg, #fffdf8 0%, #fff8eb 100%);
+  background: var(--vc-grad-query);
 }
 
 .sidebar-foot {
@@ -792,7 +1223,7 @@ body[data-tab="chat"] .sidebar > .execution-control {
   min-width: 0;
   height: 100%;
   overflow: hidden;
-  background: #e9f0f8;
+  background: var(--vc-map-bg);
 }
 
 #map {
@@ -911,7 +1342,7 @@ body[data-sidebar="closed"] .map-reopen-sidebar {
   justify-content: space-between;
   gap: 10px;
   color: var(--coral-ink);
-  background: rgba(255, 240, 236, 0.96);
+  background: var(--vc-error-bg);
   backdrop-filter: blur(12px);
   border: 1px solid var(--coral-border);
   border-left: 4px solid var(--coral);
@@ -929,7 +1360,7 @@ body[data-sidebar="closed"] .map-reopen-sidebar {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  background: rgba(230, 248, 240, 0.96);
+  background: var(--vc-pick-bg);
   backdrop-filter: blur(12px);
   color: var(--emerald-ink);
   border: 1px solid var(--emerald-border);
@@ -946,7 +1377,7 @@ body[data-sidebar="closed"] .map-reopen-sidebar {
   flex: none;
   border: 1px solid currentColor;
   border-radius: var(--vc-radius-pill);
-  background: rgba(255, 255, 255, 0.7);
+  background: var(--vc-dismiss-bg);
   color: inherit;
   padding: 3px 9px;
   font-size: 12px;
@@ -957,7 +1388,7 @@ body[data-sidebar="closed"] .map-reopen-sidebar {
 
 .banner-dismiss:hover {
   opacity: 1;
-  background: #ffffff;
+  background: var(--vc-dismiss-hover);
 }
 
 .draw-toolbar {
@@ -1091,16 +1522,16 @@ body[data-sidebar="closed"] .map-reopen-sidebar {
 
 .transport-card {
   position: absolute;
-  bottom: 86px;
+  bottom: 14px;
   left: 16px;
   z-index: 10;
   background: var(--vc-surface);
   backdrop-filter: blur(12px);
   border: 1px solid var(--vc-border);
-  border-radius: var(--vc-radius);
-  padding: 13px 15px;
-  width: min(312px, calc(100% - 32px));
-  box-shadow: var(--vc-shadow-panel);
+  border-radius: var(--vc-radius-md);
+  padding: 8px 12px;
+  width: min(286px, calc(100% - 32px));
+  box-shadow: var(--vc-shadow-card);
 }
 
 .transport-top {
@@ -1119,7 +1550,7 @@ body[data-sidebar="closed"] .map-reopen-sidebar {
 #ready-state {
   margin-left: auto;
   font: 700 11px var(--mono);
-  padding: 3px 8px;
+  padding: 2px 7px;
   border-radius: var(--vc-radius-pill);
   background: var(--emerald-tint);
   border: 1px solid var(--emerald-border);
@@ -1147,17 +1578,16 @@ body[data-sidebar="closed"] .map-reopen-sidebar {
 .transport-card p {
   font-size: 11px;
   color: var(--ink-secondary);
-  margin: 7px 0 10px;
-  line-height: 1.5;
+  margin: 4px 0 0;
+  line-height: 1.4;
 }
 
 .transport-toggles {
   display: flex;
   flex-wrap: wrap;
   gap: 8px 14px;
-  border-top: 1px solid var(--vc-border);
-  padding-top: 10px;
-  font-size: 11px;
+  padding-top: 6px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--ink);
 }
@@ -1365,7 +1795,7 @@ body[data-inspector="closed"] .inspector {
   padding: 14px;
   border: 1px solid var(--cyan-border);
   border-radius: var(--vc-radius);
-  background: linear-gradient(135deg, #f0f9fc 0%, #eef5ff 100%);
+  background: var(--vc-grad-transfer);
 }
 
 .transfer-value {
@@ -1891,9 +2321,117 @@ body[data-inspector="closed"] .inspector {
    Map Workbench & Composer (Sources / Layers & data / Appearance)
    ============================================================================ */
 .map-workbench-heading {
-  padding: 18px 20px 14px;
-  background: linear-gradient(135deg, #eef6ff 0%, #eefbfa 100%);
+  padding: 14px 18px 12px;
+  background: var(--vc-grad-heading);
   border-bottom: 1px solid var(--vc-border);
+}
+
+/* Connected Self-Hosted Server Profile Branding */
+.server-brand {
+  margin: 0 0 12px;
+}
+
+.server-brand-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 10px 12px;
+  border: 1px solid var(--vc-border);
+  border-radius: var(--vc-radius-md);
+  background: var(--vc-surface-solid);
+  box-shadow: var(--vc-shadow-card);
+}
+
+.server-brand-avatar {
+  position: relative;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border-radius: var(--vc-radius-sm);
+  overflow: hidden;
+  background: var(--brand-gradient);
+  display: grid;
+  place-items: center;
+}
+
+.server-brand-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.server-brand-monogram {
+  color: #ffffff;
+  font: 700 14px/1 var(--sans);
+  letter-spacing: 0.03em;
+  user-select: none;
+}
+
+.server-brand-body {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.server-brand-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.server-brand-name {
+  font: 700 14px/1.25 var(--sans);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.server-brand-region {
+  font: 600 11px/1.2 var(--sans);
+  padding: 2px 7px;
+  border-radius: var(--vc-radius-pill);
+  background: var(--cyan-tint);
+  border: 1px solid var(--cyan-border);
+  color: var(--cyan-ink);
+}
+
+.server-brand-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.server-brand-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 2px;
+  font-size: 11px;
+}
+
+.server-brand-link {
+  color: var(--cobalt-deep);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.server-brand-npub {
+  font: 500 11px var(--mono);
+  color: var(--muted);
+  background: var(--vc-well);
+  border: 1px solid var(--vc-border);
+  border-radius: 6px;
+  padding: 1px 6px;
 }
 
 .map-workbench-heading .eyebrow {
@@ -1957,10 +2495,10 @@ body[data-inspector="closed"] .inspector {
 .map-sections {
   display: flex;
   gap: 6px;
-  margin-top: 12px;
+  margin: 0 0 12px;
   padding: 4px;
   border-radius: var(--vc-radius-md);
-  background: rgba(255, 255, 255, 0.8);
+  background: var(--vc-pill-glass);
   border: 1px solid var(--vc-border);
 }
 
@@ -2006,7 +2544,7 @@ body[data-inspector="closed"] .inspector {
 }
 
 .map-saved-areas:hover {
-  background: #d5f2f7;
+  background: var(--vc-saved-hover);
   border-color: var(--cyan);
 }
 
@@ -2064,14 +2602,107 @@ body[data-inspector="closed"] .inspector {
 
 .composition-actions {
   display: flex;
+  align-items: center;
   gap: 8px;
-  margin-top: 12px;
+  margin-top: 4px;
   flex-wrap: wrap;
 }
 
 .composition-actions button {
   border-radius: var(--vc-radius-pill);
   padding: 7px 13px;
+}
+
+.composition-outline-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  margin-left: auto;
+}
+
+/* Collapsible Connection & Diagnostics disclosure (collapsed by default) */
+.connection-diagnostics {
+  margin-top: 16px;
+  border: 1px solid var(--vc-border);
+  border-radius: var(--vc-radius-md);
+  background: var(--vc-well);
+}
+
+.connection-diagnostics > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 13px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.connection-diagnostics > summary::-webkit-details-marker {
+  display: none;
+}
+
+.connection-diagnostics > summary::before {
+  content: "";
+  width: 0;
+  height: 0;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  border-left: 6px solid currentColor;
+  flex: none;
+  transform: rotate(0deg);
+}
+
+.connection-diagnostics[open] > summary {
+  color: var(--ink);
+  border-bottom: 1px solid var(--vc-border);
+}
+
+.connection-diagnostics[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.connection-diagnostics::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.connection-diagnostics:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .connection-diagnostics > summary::before {
+    transition: transform 0.18s ease;
+  }
+
+  .connection-diagnostics::details-content {
+    transition:
+      block-size 0.24s ease,
+      content-visibility 0.24s ease allow-discrete;
+  }
+}
+
+.connection-diagnostics-body {
+  padding: 12px;
+}
+
+.diagnostics-group-label {
+  display: block;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 4px;
 }
 
 .composition-rule {
@@ -2575,7 +3206,7 @@ body[data-inspector="closed"] .inspector {
    Search, Explore & Queries (Amber Sun accent)
    ============================================================================ */
 .search-section {
-  background: linear-gradient(180deg, #fffcf5 0%, #ffffff 100%);
+  background: var(--vc-grad-search);
 }
 
 .search-section .eyebrow,
@@ -3211,7 +3842,7 @@ body[data-inspector="closed"] .inspector {
 
 .reachability-section {
   border-top: 1px solid var(--vc-border);
-  background: linear-gradient(180deg, #f5fcf9 0%, #ffffff 100%);
+  background: var(--vc-grad-reach);
 }
 
 #transport-profile,
@@ -3548,7 +4179,32 @@ body[data-inspector="closed"] .inspector {
   border-color: var(--cobalt);
   background: var(--cobalt-tint);
   color: var(--cobalt-deep);
-  box-shadow: 0 0 0 2px rgba(29, 110, 242, 0.16);
+  box-shadow: 0 0 0 2px rgba(29, 110, 242, 0.2);
+}
+
+.style-presets .preset-auto-button {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 12px;
+}
+
+.style-presets .preset-auto-button .preset-swatch {
+  width: 24px;
+  height: 16px;
+  margin-bottom: 0;
+  flex: none;
+  border-radius: 4px;
+}
+
+.swatch-auto {
+  background: linear-gradient(
+    135deg,
+    #efeadd 0% 50%,
+    #101b24 50% 100%
+  );
 }
 
 .preset-swatch {
@@ -3708,7 +4364,7 @@ body[data-inspector="closed"] .inspector {
 }
 
 .scene-section {
-  background: linear-gradient(180deg, #f8f5ff 0%, #ffffff 100%);
+  background: var(--vc-grad-scene);
 }
 
 .scene-section .eyebrow {
@@ -3889,7 +4545,7 @@ body[data-tab="chat"] .sidebar-content {
 .chat-heading {
   padding: 16px 20px;
   border-bottom: 1px solid var(--vc-border);
-  background: linear-gradient(135deg, #f6f2ff 0%, #eef5ff 100%);
+  background: var(--vc-grad-chat);
 }
 
 .chat-heading h2 {
@@ -4619,7 +5275,7 @@ body[data-tab="chat"] .chat-read-note {
 }
 
 .chat-bar-track {
-  background: #e2ebf8;
+  background: var(--vc-progress-track);
   height: 10px;
   border-radius: var(--vc-radius-pill);
   overflow: hidden;
@@ -5007,9 +5663,9 @@ body[data-tab="chat"] .chat-read-note {
   }
   .transport-card {
     left: 10px;
-    bottom: 72px;
-    width: min(270px, calc(100% - 20px));
-    padding: 10px 12px;
+    bottom: 10px;
+    width: min(250px, calc(100% - 20px));
+    padding: 7px 10px;
   }
   .statusbar {
     padding: 0 10px;
