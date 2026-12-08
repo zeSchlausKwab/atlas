@@ -730,7 +730,7 @@ test("SSE streaming deltas coalesce to requestAnimationFrame and flush on export
 // ---------------------------------------------------------------------------
 
 test("agent enforces default & custom maxRounds cap and deterministically truncates oversized tool outputs", async () => {
-  expect(DEFAULT_MAX_ROUNDS).toBe(16);
+  expect(DEFAULT_MAX_ROUNDS).toBe(32);
 
   // Direct deterministic truncation check (valid JSON, strict length bound, marker, surrogate-safe).
   const huge = JSON.stringify({ data: "😀".repeat(1000) });
@@ -781,7 +781,12 @@ test("agent enforces default & custom maxRounds cap and deterministically trunca
   await session.send("Loop forever");
   expect(modelCalls).toBe(2);
   expect(session.getSnapshot().rounds).toBe(2);
-  expect(session.getSnapshot().error).toContain("maximum agent rounds (2)");
+  expect(session.getSnapshot().error).toBeUndefined();
+  expect(session.getSnapshot().pausedAtLimit).toEqual({
+    roundsUsed: 2,
+    maxRounds: 2,
+  });
+  expect(session.exportConversation().turns[0]?.status).toBe("paused_limit");
 
   // Round 2 observed the deterministically truncated tool response from Round 1.
   const toolMsg = seenHistories[1]!.find((m) => m.role === "tool")!;

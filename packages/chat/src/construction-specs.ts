@@ -13,6 +13,29 @@ const position = {
   minItems: 2,
   maxItems: 2,
 };
+
+/** Consolidated V2 field tool replacing field_create/contours/inspect/release. */
+export const fieldOpSpec: [string, string, Record<string, unknown>] = [
+  "field_op",
+  "Operate on continuous sampled numeric fields (sample arrays stay off-context). action='create' samples distance-to-geometry or Gaussian point density within bounds at cellMeters (requires result, kind, bounds, cellMeters; density requires bandwidthMeters) and returns a field ID (NOT geometry). action='contours' traces smooth bands or lines at strictly increasing thresholds from field into a drawable result. action='inspect' reads field units/range/resolution/provenance. action='release' frees field sample memory.",
+  objectSchema(
+    {
+      action: { enum: ["create", "contours", "inspect", "release"] },
+      result: ref,
+      field: ref,
+      kind: { enum: ["distance", "density"] },
+      bounds,
+      cellMeters: positive,
+      bandwidthMeters: positive,
+      weightField: ref,
+      weightUnit: ref,
+      thresholds: { type: "array", items: { type: "number" }, minItems: 1 },
+      mode: { enum: ["bands", "lines"] },
+    },
+    ["action"],
+  ),
+];
+
 export const constructionSpecs: Array<
   [string, string, Record<string, unknown>]
 > = [

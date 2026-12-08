@@ -432,8 +432,34 @@ function validateFilterNode(
       "invalid_request",
       "Filter exceeds maximum predicate count.",
     );
-  if (!fieldValid(f.field) || !LEAF_OPS.has(f.op))
-    throw new WorkspaceError("invalid_request", "Invalid typed filter.");
+  if (!fieldValid(f.field)) {
+    const rawField = typeof f.field === "string" ? f.field : String(f.field);
+    if (typeof f.field === "string" && f.field.startsWith("address.")) {
+      throw new WorkspaceError(
+        "invalid_request",
+        `Invalid filter field '${rawField}'. Valid address fields: address.houseNumber, address.street, address.place, address.city, address.postcode, address.country, address.source.`,
+      );
+    }
+    if (
+      typeof f.field === "string" &&
+      !f.field.startsWith("tags.") &&
+      /^[\w:.-]{1,256}$/.test(f.field)
+    ) {
+      throw new WorkspaceError(
+        "invalid_request",
+        `Invalid filter field '${rawField}'. OSM tags must be prefixed with 'tags.' (e.g. 'tags.${rawField}').`,
+      );
+    }
+    throw new WorkspaceError(
+      "invalid_request",
+      `Invalid filter field '${rawField}'. Use a top-level field (id, family, name, kind, category, heightMeters, geometryType), 'address.<field>', or 'tags.<osm_key>'.`,
+    );
+  }
+  if (!LEAF_OPS.has(f.op))
+    throw new WorkspaceError(
+      "invalid_request",
+      `Invalid filter operator '${String(f.op)}' for field '${f.field}'.`,
+    );
   if (f.op === "exists") {
     if (typeof f.value !== "boolean")
       throw new WorkspaceError("invalid_request", "Invalid typed filter.");

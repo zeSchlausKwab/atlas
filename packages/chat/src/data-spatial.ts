@@ -13,6 +13,7 @@ import {
   type SampledField,
 } from "../../spatial/src/fields";
 import {
+  aggregate,
   property,
   spatialOperation,
   type SpatialInput,
@@ -432,4 +433,156 @@ export async function runAnalyze(ctx: DataSpatialContext, input: any) {
     region,
   });
   return regionMeta ? { ...value, region: regionMeta } : value;
+}
+
+/** Consolidated V2 result_inspect dispatcher (rows | summary | stats | group | feature | check). */
+export async function runResultInspect(
+  ctx: DataSpatialContext,
+  input: any,
+  signal: AbortSignal,
+  progress: (message: string) => void,
+) {
+  const { mode, ...rest } = input ?? {};
+  switch (mode) {
+    case "rows":
+      return runResultRows(ctx, "result_rows", rest);
+    case "summary":
+      return runResultAnalysis(ctx, "result_summary", rest);
+    case "feature":
+      return runResultAnalysis(ctx, "feature_inspect", rest);
+    case "check":
+      return runResultCheck(ctx, rest, signal, progress);
+    case "stats": {
+      if (!rest.field || typeof rest.field !== "string")
+        throw new Error("result_inspect(mode='stats') requires a field name.");
+      const saved = ctx.snapshot(rest.result);
+      const rows = normalizeRows(saved.rows);
+      const values = rows.map((row) => property(row.properties, rest.field));
+      const stats = aggregate(values);
+      return {
+        result: rest.result,
+        mode: "stats",
+        field: rest.field,
+        count: rows.length,
+        known: stats.knownCount,
+        unknown: stats.unknownCount,
+        ...stats,
+        provenance: saved.meta,
+      };
+    }
+    case "group": {
+      if (!rest.field || typeof rest.field !== "string")
+        throw new Error("result_inspect(mode='group') requires a field name.");
+      const saved = ctx.snapshot(rest.result);
+      const rows = normalizeRows(saved.rows);
+      const counts = new Map<string, { value: unknown; count: number }>();
+      let unknown = 0;
+      for (const row of rows) {
+        const value = property(row.properties, rest.field);
+        if (value == null) {
+          unknown++;
+          continue;
+        }
+        const key = JSON.stringify(value);
+        const bucket = counts.get(key) ?? { value, count: 0 };
+        bucket.count++;
+        counts.set(key, bucket);
+      }
+      const groups = [...counts.values()].sort(
+        (a, b) =>
+          b.count - a.count || String(a.value).localeCompare(String(b.value)),
+      );
+      return {
+        result: rest.result,
+        mode: "group",
+        field: rest.field,
+        count: rows.length,
+        groups,
+        unknown,
+        provenance: saved.meta,
+      };
+    }
+    default:
+      throw new Error(
+        `Invalid result_inspect mode '${String(mode)}'. Expected one of: rows, summary, stats, group, feature, check.`,
+      );
+  }
+}
+
+/** Consolidated V2 result_transform dispatcher (filter | merge | style). */
+export async function runResultTransform(
+  ctx: DataSpatialContext,
+  input: any,
+) {
+  const { mode, ...rest } = input ?? {};
+  switch (mode) {
+    case "filter":
+      return runResultAnalysis(ctx, "result_filter", rest);
+    case "merge":
+      return runResultMerge(ctx, rest);
+    case "style":
+      return runResultStyle(ctx, rest);
+    default:
+      throw new Error(
+        `Invalid result_transform mode '${String(mode)}'. Expected one of: filter, merge, style.`,
+      );
+  }
+}
+
+const SPATIAL_STANDARD_ACTIONS = new Set([
+  "measure",
+  "points",
+  "buffer",
+  "overlay",
+  "clip",
+  "hull",
+  "nearest",
+  "filter",
+  "join",
+  "grid",
+]);
+
+/** Consolidated V2 spatial_op dispatcher covering all 12 native spatial geometry actions. */
+export async function runSpatialOp(
+  ctx: DataSpatialContext,
+  input: any,
+  signal: AbortSignal,
+  progress: (message: string) => void,
+) {
+  const { action, ...rest } = input ?? {};
+  if (action === "bands") {
+    return runBandsOrShape(ctx, "spatial_bands", rest, signal, progress);
+  }
+  if (action === "shape") {
+    return runBandsOrShape(ctx, "spatial_shape", rest, signal, progress);
+  }
+  if (typeof action === "string" && SPATIAL_STANDARD_ACTIONS.has(action)) {
+    return runSpatialOperation(ctx, `spatial_${action}`, rest, signal, progress);
+  }
+  throw new Error(
+    `Invalid spatial_op action '${String(action)}'. Expected one of: measure, points, buffer, overlay, clip, hull, nearest, filter, join, grid, bands, shape.`,
+  );
+}
+
+/** Consolidated V2 field_op dispatcher (create | contours | inspect | release). */
+export async function runFieldOp(
+  ctx: DataSpatialContext,
+  input: any,
+  signal: AbortSignal,
+  progress: (message: string) => void,
+) {
+  const { action, ...rest } = input ?? {};
+  switch (action) {
+    case "create":
+      return runFieldOperation(ctx, "field_create", rest, signal, progress);
+    case "contours":
+      return runFieldOperation(ctx, "field_contours", rest, signal, progress);
+    case "inspect":
+      return runFieldOperation(ctx, "field_inspect", rest, signal, progress);
+    case "release":
+      return runFieldOperation(ctx, "field_release", rest, signal, progress);
+  }
+  throw new Error(
+    `Invalid field_op action '${String(action)}'. Expected one of: create, contours, inspect, release.`,
+  );
 }

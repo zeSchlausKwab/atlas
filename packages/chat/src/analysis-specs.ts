@@ -1,18 +1,25 @@
 import { objectSchema } from "../../operations/src/registry";
-import { recipeSpecs } from "./recipe-specs";
-import { constructionSpecs } from "./construction-specs";
+import { colorSchema } from "./drawing-style";
+import { recipeOpSpec, recipeSpecs } from "./recipe-specs";
+import { constructionSpecs, fieldOpSpec } from "./construction-specs";
 const ref = { type: "string", minLength: 1 };
 const field = {
   type: "string",
   minLength: 1,
   description:
-    "Property name, or dotted path such as tags.highway or address.street. geometryType is available for filtering points, lines and polygons. Derived numeric metrics are numbers; OSM tags remain strings.",
+    "Property name or dotted path (e.g. tags.highway, address.street, geometryType). OSM tags require the 'tags.' prefix.",
 };
 const bounds = {
   type: "array",
   items: { type: "number" },
   minItems: 4,
   maxItems: 4,
+};
+const position = {
+  type: "array",
+  items: { type: "number" },
+  minItems: 2,
+  maxItems: 2,
 };
 const positive = { type: "number", exclusiveMinimum: 0 };
 export const conditionSchema = objectSchema(
@@ -23,9 +30,164 @@ export const conditionSchema = objectSchema(
   },
   ["field", "op", "value"],
 );
+
+/** Consolidated V2 inspection tool replacing workspace_result/result_rows/result_summary/result_check/feature_inspect/analyze. */
+export const resultInspectSpec: [string, string, Record<string, unknown>] = [
+  "result_inspect",
+  "Inspect any cached workspace or geometry RESULT ID without new reads. mode='rows' pages normalized attributes (offset, limit<=100, fields); mode='summary' reports fields, geometry types, and optional field stats/categories; mode='stats' computes numeric stats on field (reporting unknowns separately); mode='group' counts distinct values of field; mode='feature' reads one feature by id or index; mode='check' verifies polygon validity, summed area, optional disjointness, clip bounds, and excludeResult mask.",
+  objectSchema(
+    {
+      result: ref,
+      mode: { enum: ["rows", "summary", "stats", "group", "feature", "check"] },
+      field,
+      fields: { type: "array", items: ref },
+      offset: { type: "integer", minimum: 0 },
+      limit: { type: "integer", minimum: 1, maximum: 100 },
+      id: ref,
+      index: { type: "integer", minimum: 0 },
+      disjoint: { type: "boolean" },
+      bounds,
+      excludeResult: ref,
+      toleranceM2: { type: "number", minimum: 0 },
+    },
+    ["result", "mode"],
+  ),
+];
+
+/** Consolidated V2 transform tool replacing result_filter, result_merge, result_style. */
+export const resultTransformSpec: [string, string, Record<string, unknown>] = [
+  "result_transform",
+  "Transform cached results into a new reusable result with zero map reads. mode='filter' filters/sorts result (where AND conditions, ids, sort, limit); mode='merge' combines and deduplicates results[] by stable source ID; mode='style' applies thematic colors/breaks/categories/labelField/unit so map_draw inherits style and legend automatically.",
+  objectSchema(
+    {
+      mode: { enum: ["filter", "merge", "style"] },
+      result: ref,
+      results: { type: "array", items: ref, minItems: 1 },
+      where: { type: "array", items: conditionSchema },
+      ids: { type: "array", items: ref },
+      sort: objectSchema({ field, direction: { enum: ["asc", "desc"] } }, [
+        "field",
+      ]),
+      limit: { type: "integer", minimum: 1 },
+      field: ref,
+      breaks: { type: "array", minItems: 1, items: { type: "number" } },
+      categories: {
+        type: "array",
+        minItems: 1,
+        items: objectSchema(
+          { value: { type: ["string", "number", "boolean"] }, label: ref },
+          ["value"],
+        ),
+      },
+      colors: { type: "array", minItems: 1, items: colorSchema },
+      labelField: ref,
+      unit: ref,
+      unknownColor: colorSchema,
+    },
+    ["mode"],
+  ),
+];
+
+/** Consolidated V2 spatial geometry tool replacing all 12 spatial_* tools. */
+export const spatialOpSpec: [string, string, Record<string, unknown>] = [
+  "spatial_op",
+  "Run typed spherical/planar geometry operations on cached results with zero map reads. action: 'measure' (areaM2/lengthM/perimeterM), 'points' (mode: surface|centroid), 'buffer' (distanceMeters), 'overlay' (mode: union|intersection|difference, optional other), 'clip' (bounds), 'hull', 'nearest' (other, maxDistanceMeters, mode: source|connectors), 'filter' (other, mode: intersects|representative_within, invert?), 'join' (other, mode?, field?), 'grid' (bounds, cellMeters, field?), 'bands' (distancesMeters[], excludeSource?, excludeResult?, bounds?), 'shape' (kind: circle|rectangle|polygon|corridor, center/radiusMeters/bounds/rings/result).",
+  objectSchema(
+    {
+      action: {
+        enum: [
+          "measure",
+          "points",
+          "buffer",
+          "overlay",
+          "clip",
+          "hull",
+          "nearest",
+          "filter",
+          "join",
+          "grid",
+          "bands",
+          "shape",
+        ],
+      },
+      result: ref,
+      other: ref,
+      mode: {
+        enum: [
+          "surface",
+          "centroid",
+          "union",
+          "intersection",
+          "difference",
+          "source",
+          "connectors",
+          "intersects",
+          "representative_within",
+        ],
+      },
+      distanceMeters: positive,
+      maxDistanceMeters: positive,
+      distancesMeters: { type: "array", items: positive, minItems: 1 },
+      bounds,
+      cellMeters: positive,
+      field,
+      invert: { type: "boolean" },
+      excludeSameId: { type: "boolean" },
+      excludeSource: { type: "boolean" },
+      excludeResult: ref,
+      toleranceMeters: positive,
+      kind: { enum: ["circle", "rectangle", "polygon", "corridor"] },
+      center: position,
+      radiusMeters: positive,
+      rings: {
+        type: "array",
+        minItems: 1,
+        items: { type: "array", minItems: 3, items: position },
+      },
+    },
+    ["action"],
+  ),
+];
+
+/** Consolidated V2 chart tool replacing chart_show and chart_remove. */
+export const chartOpSpec: [string, string, Record<string, unknown>] = [
+  "chart_op",
+  "Show or remove linked interactive charts on the device from cached results. action='show' renders histogram/categories (needs field), scatter (needs x, y), or table (optional columns) with title and unit; action='remove' deletes chart by ID.",
+  objectSchema(
+    {
+      action: { enum: ["show", "remove"] },
+      result: ref,
+      chart: ref,
+      title: { type: "string", minLength: 1 },
+      kind: { enum: ["histogram", "categories", "scatter", "table"] },
+      field,
+      x: field,
+      y: field,
+      bins: { type: "integer", minimum: 1 },
+      columns: { type: "array", items: field, minItems: 1 },
+      unit: { type: "string" },
+    },
+    ["action"],
+  ),
+];
+
+export const analysisSpecsV2: Array<[string, string, Record<string, unknown>]> =
+  [
+    resultInspectSpec,
+    resultTransformSpec,
+    spatialOpSpec,
+    fieldOpSpec,
+    recipeOpSpec,
+  ];
+
+export const chartSpecsV2: Array<[string, string, Record<string, unknown>]> = [
+  chartOpSpec,
+];
+
 export const analysisSpecs: Array<[string, string, Record<string, unknown>]> = [
   ...constructionSpecs,
   ...recipeSpecs,
+  ...analysisSpecsV2,
   [
     "spatial_measure",
     "Add areaM2 for polygons, lengthM for roads/rails/water lines, perimeterM for polygon outer and hole boundaries. Spherical units; non-applicable values null. Returns a cached result with original attributes. Use result_summary, result_filter, chart_show or map_draw next.",

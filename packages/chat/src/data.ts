@@ -22,6 +22,7 @@ import {
   runRegionalSceneTool,
 } from "./data-scene";
 import {
+  runInspectLocationTool,
   runPlaceGeometryTool,
   runReverseTool,
   runSearchTool,
@@ -31,12 +32,16 @@ import { runQueryPeaksTool } from "./data-peaks";
 import {
   runAnalyze,
   runBandsOrShape,
+  runFieldOp,
   runFieldOperation,
   runResultAnalysis,
   runResultCheck,
+  runResultInspect,
   runResultMerge,
   runResultRows,
   runResultStyle,
+  runResultTransform,
+  runSpatialOp,
   runSpatialOperation,
   runStreetPattern,
   type DataSpatialContext,
@@ -46,6 +51,36 @@ import { GeometryResults, validateDrawing, type ResultMeta } from "./geometry";
 import { AnalysisRecipes } from "./recipes";
 
 const OBJECT_TOOLS = new Set(objectSpecs.map(([id]) => id));
+
+function normalizeRecipeDefinition(definition: any) {
+  if (!definition || !Array.isArray(definition.steps)) return definition;
+  return {
+    ...definition,
+    steps: definition.steps.map((step: any) => {
+      if (!step || typeof step !== "object" || !step.args) return step;
+      if (step.tool === "spatial_op" && typeof step.args.action === "string") {
+        const { action, ...rest } = step.args;
+        return { ...step, tool: `spatial_${action}`, args: rest };
+      }
+      if (step.tool === "field_op" && typeof step.args.action === "string") {
+        const { action, ...rest } = step.args;
+        return { ...step, tool: `field_${action}`, args: rest };
+      }
+      if (
+        step.tool === "result_transform" &&
+        typeof step.args.mode === "string"
+      ) {
+        const { mode, ...rest } = step.args;
+        return { ...step, tool: `result_${mode}`, args: rest };
+      }
+      if (step.tool === "result_inspect" && step.args.mode === "check") {
+        const { mode: _mode, ...rest } = step.args;
+        return { ...step, tool: "result_check", args: rest };
+      }
+      return step;
+    }),
+  };
+}
 
 export class ChatDataRuntime {
   private readonly fields = new Map<
@@ -167,7 +202,9 @@ export class ChatDataRuntime {
     signal.throwIfAborted();
     if (
       this.policy === "bounded" &&
-      ["field_create", "spatial_grid"].includes(name)
+      (["field_create", "spatial_grid"].includes(name) ||
+        (name === "field_op" && input?.action === "create") ||
+        (name === "spatial_op" && input?.action === "grid"))
     ) {
       const b = input.bounds;
       const cell = input.cellMeters;
@@ -207,8 +244,32 @@ export class ChatDataRuntime {
         input,
         signal,
       );
+    } else if (name === "recipe_op") {
+      if (input?.action === "define") {
+        const { action: _action, ...def } = input;
+        value = this.recipes.define(normalizeRecipeDefinition(def));
+      } else if (input?.action === "run") {
+        value = await this.recipes.run(
+          input.recipe,
+          input.parameters ?? {},
+          async (tool, args) => {
+            const validate = this.validators.get(tool);
+            if (!validate || !validate(args))
+              throw new Error(
+                `Invalid recipe arguments for ${tool}: ${JSON.stringify(validate?.errors)}`,
+              );
+            return this.invoke(tool, args, signal, progress);
+          },
+          signal,
+          progress,
+        );
+      } else {
+        throw new Error(
+          `Invalid recipe_op action '${String(input?.action)}'. Expected 'define' or 'run'.`,
+        );
+      }
     } else if (name === "recipe_define") {
-      value = this.recipes.define(input);
+      value = this.recipes.define(normalizeRecipeDefinition(input));
     } else if (name === "recipe_run") {
       value = await this.recipes.run(
         input.recipe,
@@ -224,6 +285,14 @@ export class ChatDataRuntime {
         signal,
         progress,
       );
+    } else if (name === "result_inspect") {
+      value = await runResultInspect(spatial, input, signal, progress);
+    } else if (name === "result_transform") {
+      value = await runResultTransform(spatial, input);
+    } else if (name === "spatial_op") {
+      value = await runSpatialOp(spatial, input, signal, progress);
+    } else if (name === "field_op") {
+      value = await runFieldOp(spatial, input, signal, progress);
     } else if (
       name === "result_rows" ||
       (name === "workspace_result" && input.result.startsWith("geo-"))
@@ -257,11 +326,57 @@ export class ChatDataRuntime {
         throw new Error(
           "Use map_draw with the result reference; raw geometry is not sent to the model.",
         );
-      const d = this.registry.describe(name);
-      if (!d) throw new Error("Unknown workspace tool");
-      value = await this.registry.invoke(d, input, signal, progress);
+      if (
+        name === "workspace_prepare" &&
+        input &&
+        typeof input.query === "object" &&
+        input.query !== null &&
+        !Array.isArray(input.query)
+      ) {
+        const { query, ...prepareInput } = input;
+        const prepDesc = this.registry.describe("workspace_prepare");
+        const queryDesc = this.registry.describe("workspace_query");
+        if (!prepDesc || !queryDesc) throw new Error("Unknown workspace tool");
+        const prepared: any = await this.registry.invoke(
+          prepDesc,
+          prepareInput,
+          signal,
+          progress,
+        );
+        const queried: any = await this.registry.invoke(
+          queryDesc,
+          { ...query, workspace: prepared.workspace },
+          signal,
+          progress,
+        );
+        value = {
+          ...prepared,
+          ...queried,
+          workspace: prepared.workspace,
+          result: queried.result,
+        };
+      } else {
+        const d = this.registry.describe(name);
+        if (!d) throw new Error("Unknown workspace tool");
+        value = await this.registry.invoke(d, input, signal, progress);
+      }
     } else if (name === "analyze") {
       value = await runAnalyze(spatial, input);
+    } else if (name === "object_query") {
+      const { mode, ...rest } = input ?? {};
+      if (mode !== "search" && mode !== "get" && mode !== "members") {
+        throw new Error(
+          `Invalid object_query mode '${String(mode)}'. Expected one of: search, get, members.`,
+        );
+      }
+      value = await runObjectTool(
+        this.readers,
+        this.results,
+        `object_${mode}`,
+        rest,
+        signal,
+        progress,
+      );
     } else if (OBJECT_TOOLS.has(name)) {
       value = await runObjectTool(
         this.readers,
@@ -293,6 +408,13 @@ export class ChatDataRuntime {
         this.readers,
         this.geocoders,
         this.results,
+        input,
+        signal,
+      );
+    } else if (name === "inspect_location") {
+      value = await runInspectLocationTool(
+        this.readers,
+        this.geocoders,
         input,
         signal,
       );

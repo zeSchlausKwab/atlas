@@ -1,4 +1,8 @@
 import type { FeatureCollection } from "geojson";
+import {
+  containingBoundaries,
+  hasBoundaries,
+} from "../../boundaries/src/index";
 import type { AtlasReader } from "../../format/src/reader";
 import {
   AtlasGeocoder,
@@ -337,10 +341,13 @@ export async function runReverseTool(
   geocoders: AtlasGeocoder[],
   point: [number, number],
   signal: AbortSignal,
+  limitMeters: number = REVERSE_LIMIT_METERS,
 ) {
   signal.throwIfAborted();
   if (!validPosition(point))
     throw new Error("Invalid longitude/latitude coordinate");
+  if (!Number.isFinite(limitMeters) || limitMeters <= 0 || limitMeters > 10000)
+    throw new Error("Invalid reverse lookup radius");
 
   const capableIndices: number[] = [];
   const activeIndices: number[] = [];
@@ -358,7 +365,7 @@ export async function runReverseTool(
   if (!activeIndices.length)
     throw new Error("Data purpose not enabled: search");
 
-  const angular = REVERSE_LIMIT_METERS / 6371000;
+  const angular = limitMeters / 6371000;
   const dy = (angular * 180) / Math.PI;
   const cosLat = Math.max(0.01, Math.cos((point[1] * Math.PI) / 180));
   const dx =
@@ -377,7 +384,7 @@ export async function runReverseTool(
     return {
       match: null,
       snapshots: activeIndices.map((i) => readers[i]!.index.manifest.snapshot),
-      limitMeters: REVERSE_LIMIT_METERS,
+      limitMeters,
       scope: "nearest retained street; not a house-number geocoder",
     };
   }
@@ -386,7 +393,10 @@ export async function runReverseTool(
   const outcomes = await Promise.allSettled(
     coveringIndices.map(async (i) => {
       signal.throwIfAborted();
-      const response = await geocoders[i]!.reverse(point, { signal });
+      const response = await geocoders[i]!.reverse(point, {
+        limitMeters,
+        signal,
+      });
       return {
         snapshot: readers[i]!.index.manifest.snapshot,
         response,
@@ -449,8 +459,152 @@ export async function runReverseTool(
     ...(building ? { building } : {}),
     ...(adminBoundaries.length ? { adminBoundaries } : {}),
     snapshots: fulfilled.map((f) => f.snapshot),
-    limitMeters: REVERSE_LIMIT_METERS,
+    limitMeters,
     scope: "nearest retained street; not a house-number geocoder",
+  };
+}
+
+/**
+ * V2 one-shot point inspection (upgraded reverse): queries nearest street, address, POI,
+ * building, and containing administrative boundaries across all covering maps in parallel.
+ */
+export async function runInspectLocationTool(
+  readers: AtlasReader[],
+  geocoders: AtlasGeocoder[],
+  input: { point: [number, number]; limitMeters?: number },
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const point = input.point;
+  const limitMeters = input.limitMeters ?? REVERSE_LIMIT_METERS;
+  if (!validPosition(point))
+    throw new Error("Invalid longitude/latitude coordinate");
+  if (!Number.isFinite(limitMeters) || limitMeters <= 0 || limitMeters > 10000)
+    throw new Error("Invalid inspect_location radius");
+
+  const reverseActive = new Set<number>();
+  let anyReverseCapable = false;
+  let anyBoundaryCapable = false;
+  const boundaryExtraIndices: number[] = [];
+
+  for (let i = 0; i < readers.length; i++) {
+    const reader = readers[i]!;
+    const caps = reader.index.manifest.capabilities;
+    const hasRev = caps.includes("reverse-street");
+    const hasBnd = hasBoundaries(reader);
+    if (hasRev) anyReverseCapable = true;
+    if (hasBnd) anyBoundaryCapable = true;
+
+    const searchAllowed =
+      !reader.options.purposes || reader.options.purposes.includes("search");
+    const featuresAllowed =
+      !reader.options.purposes || reader.options.purposes.includes("features");
+
+    if (hasRev && searchAllowed) {
+      reverseActive.add(i);
+    } else if (hasBnd && featuresAllowed) {
+      const b = reader.index.manifest.bounds;
+      if (
+        point[0] >= b[0] &&
+        point[0] <= b[2] &&
+        point[1] >= b[1] &&
+        point[1] <= b[3]
+      ) {
+        boundaryExtraIndices.push(i);
+      }
+    }
+  }
+
+  if (!anyReverseCapable && !anyBoundaryCapable)
+    throw new Error(
+      "Selected maps have neither reverse-street nor administrative boundary data",
+    );
+  if (reverseActive.size === 0 && boundaryExtraIndices.length === 0) {
+    // Either purposes are disabled or the point falls outside boundary-only maps.
+    const anyBoundaryEnabled = readers.some(
+      (r) =>
+        hasBoundaries(r) &&
+        (!r.options.purposes || r.options.purposes.includes("features")),
+    );
+    if (!anyBoundaryEnabled) {
+      throw new Error(
+        anyReverseCapable
+          ? "Data purpose not enabled: search"
+          : "Data purpose not enabled: features",
+      );
+    }
+    return {
+      point,
+      street: null,
+      match: null,
+      address: null,
+      poi: null,
+      building: null,
+      adminBoundaries: [],
+      snapshots: readers
+        .filter((r) => hasBoundaries(r))
+        .map((r) => r.index.manifest.snapshot),
+      limitMeters,
+      scope:
+        "nearest retained street, address, POI, building, and containing administrative boundaries",
+    };
+  }
+
+  const [revResult, extraBoundaryResults] = await Promise.all([
+    reverseActive.size > 0
+      ? runReverseTool(readers, geocoders, point, signal, limitMeters)
+      : Promise.resolve(null),
+    Promise.allSettled(
+      boundaryExtraIndices.map(async (i) => {
+        signal.throwIfAborted();
+        const reader = readers[i]!;
+        const found = await containingBoundaries(reader, point, signal);
+        return {
+          snapshot: reader.index.manifest.snapshot,
+          boundaries: found.features.map(
+            (f): ReverseBoundaryMatch => ({
+              id: f.id,
+              name: f.properties.name,
+              ...(f.properties.tags.admin_level
+                ? { adminLevel: f.properties.tags.admin_level }
+                : {}),
+              tags: f.properties.tags,
+            }),
+          ),
+        };
+      }),
+    ),
+  ]);
+  signal.throwIfAborted();
+
+  const extraLists: Array<ReverseBoundaryMatch[] | undefined> = [];
+  const snapshots = new Set<string>(revResult?.snapshots ?? []);
+  for (const outcome of extraBoundaryResults) {
+    if (outcome.status === "fulfilled") {
+      snapshots.add(outcome.value.snapshot);
+      extraLists.push(outcome.value.boundaries);
+    } else if (isFatalSearchError(outcome.reason, signal)) {
+      throw outcome.reason;
+    }
+  }
+
+  const adminBoundaries = mergeAdminBoundaries([
+    revResult?.adminBoundaries,
+    ...extraLists,
+  ]);
+  const street = revResult?.match ?? null;
+  return {
+    point,
+    street,
+    match: street,
+    address: revResult?.address ?? null,
+    poi: revResult?.poi ?? null,
+    building: revResult?.building ?? null,
+    adminBoundaries,
+    snapshots: [...snapshots],
+    limitMeters,
+    scope:
+      "nearest retained street, address, POI, building, and containing administrative boundaries",
   };
 }
 

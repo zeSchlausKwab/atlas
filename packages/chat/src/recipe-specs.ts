@@ -7,6 +7,49 @@ const bounds = {
   minItems: 4,
   maxItems: 4,
 };
+
+/** Consolidated V2 recipe tool replacing recipe_define and recipe_run. */
+export const recipeOpSpec: [string, string, Record<string, unknown>] = [
+  "recipe_op",
+  "Define or run reusable parameterized native analyses on cached results. action='define' saves title, numeric parameters ({value,min,max,step?,unit?,label?}), ordered steps ({id,tool,args} using $param.NAME and $step.ID refs), and output step ID. action='run' executes recipe with optional parameter overrides, reusing unchanged steps with zero map reads.",
+  objectSchema(
+    {
+      action: { enum: ["define", "run"] },
+      recipe: ref,
+      title: ref,
+      parameters: {
+        type: "object",
+        additionalProperties: {
+          oneOf: [
+            { type: "number" },
+            objectSchema(
+              {
+                value: { type: "number" },
+                min: { type: "number" },
+                max: { type: "number" },
+                step: { type: "number", exclusiveMinimum: 0 },
+                unit: ref,
+                label: ref,
+              },
+              ["value", "min", "max"],
+            ),
+          ],
+        },
+      },
+      steps: {
+        type: "array",
+        minItems: 1,
+        items: objectSchema(
+          { id: ref, tool: ref, args: { type: "object" } },
+          ["id", "tool", "args"],
+        ),
+      },
+      output: ref,
+    },
+    ["action"],
+  ),
+];
+
 export const recipeSpecs: Array<[string, string, Record<string, unknown>]> = [
   [
     "result_rows",
