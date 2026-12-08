@@ -1523,7 +1523,14 @@ export class Preparations {
         snapshot: capabilityChange!.targetSnapshot,
       });
     } else if (cached) {
-      validateSelectionScope(value, WORLD_SOURCE);
+      const expectedSnapshot =
+        (value as PackageSelection)?.snapshot === cached.sha256
+          ? cached.sha256
+          : WORLD_SOURCE.snapshot;
+      validateSelectionScope(value, {
+        ...WORLD_SOURCE,
+        snapshot: expectedSnapshot,
+      });
       planCachedBuild(value);
       if (
         previous?.cachedSource &&

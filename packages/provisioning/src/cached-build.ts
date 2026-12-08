@@ -46,9 +46,14 @@ export interface CachedBuildPlan {
   candidateTiles: number;
 }
 export { cachedBuildSpace } from "./capacity";
+const SHA256_RE = /^[a-f0-9]{64}$/;
 /** Regional admission guard: graph and semantic indexes still require one bounded root. */
 export function planCachedBuild(selection: PackageSelection): CachedBuildPlan {
-  validateSelectionScope(selection, WORLD_SOURCE);
+  const scope =
+    typeof selection?.snapshot === "string" && SHA256_RE.test(selection.snapshot)
+      ? { ...WORLD_SOURCE, snapshot: selection.snapshot }
+      : WORLD_SOURCE;
+  validateSelectionScope(selection, scope);
   const b = importBounds({ ...selection, maxSourceBytes: REGION_PBF_LIMIT });
   const nw = project(b[0], b[3]),
     se = project(b[2], b[1]);

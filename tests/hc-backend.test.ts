@@ -1346,7 +1346,7 @@ describe("4. Inhabited z5 Land-Cell Mask, Global Coverage & Donate X GB Auto-Pla
 });
 
 describe("5. Multi-Shard Batch Queueing, Scratch Auto-Pruning & Auto Root Manifest Refresh", () => {
-  test("buildBatchPlan expands world-geometry, regional-nav, regional-full, and world-overview with ocean=false by default", () => {
+  test("buildBatchPlan expands world-geometry, regional-nav, regional-full, and world-overview with ocean=false by default", async () => {
     const snap = "c".repeat(64);
     const euPlan = buildBatchPlan({
       template: "world-geometry",
@@ -1422,6 +1422,16 @@ describe("5. Multi-Shard Batch Queueing, Scratch Auto-Pruning & Auto Root Manife
     expect(navDrivingPlan.estimatedTotalBytes).toBeLessThan(
       navPlan.estimatedTotalBytes,
     );
+
+    // Cached PBF batch selections use 64-hex source sha256 snapshots and must pass planCachedBuild.
+    const { planCachedBuild } = await import(
+      "../packages/provisioning/src/cached-build"
+    );
+    expect(() => planCachedBuild(euPlan.items[0]!.selection)).not.toThrow();
+    expect(() => planCachedBuild(drivingPlan.items[0]!.selection)).not.toThrow();
+    expect(() =>
+      planCachedBuild(navDrivingPlan.items[0]!.selection),
+    ).not.toThrow();
   });
 
   test("scratch inspection & pruning reclaims finished scratch while NEVER deleting active/queued or leased scratch", async () => {
