@@ -206,12 +206,23 @@ export class ChatDataRuntime {
         (name === "field_op" && input?.action === "create") ||
         (name === "spatial_op" && input?.action === "grid"))
     ) {
-      const b = input.bounds;
-      const cell = input.cellMeters;
+      const b = input?.bounds;
+      if (
+        !Array.isArray(b) ||
+        b.length !== 4 ||
+        !b.every((v: unknown) => typeof v === "number" && Number.isFinite(v)) ||
+        b[0] >= b[2] ||
+        b[1] >= b[3]
+      )
+        throw new Error(
+          "Bounds [west, south, east, north] are required and must contain four finite numbers with west < east and south < north.",
+        );
+      const cell = input?.cellMeters;
       const dx =
         (b[2] - b[0]) * 111196 * Math.cos(((b[1] + b[3]) * Math.PI) / 360);
       const dy = (b[3] - b[1]) * 111196;
       if (
+        typeof cell !== "number" ||
         !Number.isFinite(cell) ||
         cell <= 0 ||
         (Math.ceil(dx / cell) + 2) * (Math.ceil(dy / cell) + 2) > 10000

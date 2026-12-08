@@ -51,6 +51,7 @@ export type MapCameraRequest =
     }
   | {
       action: "overview";
+      scope?: "maps" | "drawings" | "all";
     };
 
 export interface MapAnnotateStopInput {

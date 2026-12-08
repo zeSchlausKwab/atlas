@@ -505,7 +505,29 @@ test("V2 tool schemas compile cleanly with AJV + modelSchema and progressively g
 
     // Turn-0 schema footprint drops drastically from v1's 44.5 KB / 51 tools.
     expect(turn0Defs.length).toBeLessThanOrEqual(20);
-    expect(JSON.stringify(turn0Defs).length).toBeLessThan(20_000);
+    expect(JSON.stringify(turn0Defs).length).toBeLessThan(24_000);
+
+    // Device-mode workspace_prepare schema is augmented with optional inline `query` and passes AJV!
+    const prepDef = turn0Defs.find((d) => d.function.name === "workspace_prepare")!;
+    const validatePrep = ajv.compile(prepDef.function.parameters);
+    expect(
+      validatePrep({
+        bounds: [16, 48, 16.02, 48.02],
+        families: ["buildings"],
+        query: {
+          where: [{ field: "heightMeters", op: "gte", value: 10 }],
+          sort: { field: "heightMeters", direction: "desc" },
+          limit: 5,
+        },
+      }),
+    ).toBe(true);
+    expect(prepDef.function.description).toContain("query:");
+
+    // hasAppearance: false hides map_appearance and changes gatingCacheKey!
+    const noAppearance = { ...turn0State, hasAppearance: false };
+    expect(shouldIncludeTool("map_appearance", turn0State)).toBe(true);
+    expect(shouldIncludeTool("map_appearance", noAppearance)).toBe(false);
+    expect(gatingCacheKey(noAppearance)).not.toBe(gatingCacheKey(turn0State));
 
     // Once workspace state exists, full workbench unlocks automatically!
     const postLoadState = { ...turn0State, hasWorkspaceState: true };
@@ -651,7 +673,17 @@ test("headless map-tools builders validate camera, pin/stops/ruler annotations w
   ]);
   expect(overview).toEqual({
     action: "overview",
+    scope: "all",
     bounds: [14, 47, 17.2, 49],
+  });
+  expect(
+    normalizeMapCameraRequest({ action: "overview", scope: "drawings" }, [
+      [16, 48, 16.1, 48.1] as Bounds,
+    ]),
+  ).toEqual({
+    action: "overview",
+    scope: "drawings",
+    bounds: [16, 48, 16.1, 48.1],
   });
 
   // map_appearance normalization
@@ -960,6 +992,21 @@ test("ChatDataRuntime dispatches V2 consolidated tools (result_inspect, result_t
           sig(),
         ),
       ).rejects.toThrow("10,000");
+      // Missing or malformed bounds on bounded field_op(create) / spatial_op(grid) fails cleanly (no TypeError)!
+      await expect(
+        bounded.invoke(
+          "field_op",
+          { action: "create", result: "any", kind: "distance", cellMeters: 50 },
+          sig(),
+        ),
+      ).rejects.toThrow("Bounds [west, south, east, north] are required");
+      await expect(
+        bounded.invoke(
+          "spatial_op",
+          { action: "grid", result: "any", cellMeters: 50 },
+          sig(),
+        ),
+      ).rejects.toThrow("Bounds [west, south, east, north] are required");
     } finally {
       bounded.clear();
     }

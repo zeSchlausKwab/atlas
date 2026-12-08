@@ -22,6 +22,7 @@ export interface ToolGatingState {
   hasFields: boolean;
   hasCharts: boolean;
   hasLayers: boolean;
+  hasAppearance?: boolean;
   serverSupportedTools?: ReadonlySet<string>;
 }
 
@@ -126,6 +127,7 @@ export function deriveToolGatingState(input: {
   hasFields: boolean;
   hasCharts: boolean;
   hasLayers: boolean;
+  hasAppearance?: boolean;
   serverSupportedTools?: ReadonlySet<string>;
 }): ToolGatingState {
   const idx = input.serverIndex ?? 0;
@@ -175,6 +177,9 @@ export function deriveToolGatingState(input: {
     hasFields: input.hasFields,
     hasCharts: input.hasCharts,
     hasLayers: input.hasLayers,
+    ...(input.hasAppearance !== undefined
+      ? { hasAppearance: input.hasAppearance }
+      : {}),
     serverSupportedTools: input.serverSupportedTools,
   };
 }
@@ -238,6 +243,9 @@ export function shouldIncludeTool(
   if (name === "map_export") {
     return state.hasWorkspaceState || state.hasLayers;
   }
+  if (name === "map_appearance") {
+    return state.hasAppearance !== false;
+  }
   if (LAYER_EDIT_TOOLS.has(name)) return state.hasLayers;
   return serverAllows(name, state);
 }
@@ -260,6 +268,7 @@ export function gatingCacheKey(state: ToolGatingState): string {
     state.hasFields,
     state.hasCharts,
     state.hasLayers,
+    state.hasAppearance !== false,
   ]
     .map((v) => (typeof v === "boolean" ? (v ? "1" : "0") : v))
     .join(":");
@@ -280,20 +289,83 @@ export function filterChatToolSpecs(
   return specs.filter(([name]) => shouldIncludeTool(name, state));
 }
 
+function buildInlineQuerySchema(
+  queryDescriptor?: CatalogEntry,
+): Record<string, unknown> {
+  const queryProps = (
+    queryDescriptor?.inputSchema as
+      | { properties?: Record<string, unknown> }
+      | undefined
+  )?.properties;
+  const fields: Record<string, unknown> = {};
+  for (const key of ["ids", "text", "where", "sort", "limit", "offset"]) {
+    if (queryProps && Object.hasOwn(queryProps, key)) {
+      fields[key] = structuredClone(queryProps[key]);
+    }
+  }
+  if (Object.keys(fields).length === 0) {
+    fields.ids = { type: "array", items: { type: "string", minLength: 1 } };
+    fields.text = { type: "string", maxLength: 120 };
+    fields.where = { type: "array", items: { type: "object" } };
+    fields.sort = {
+      oneOf: [
+        { type: "object" },
+        { type: "array", items: { type: "object" }, minItems: 1 },
+      ],
+    };
+    fields.limit = { type: "integer", minimum: 1 };
+    fields.offset = { type: "integer", minimum: 0 };
+  }
+  return {
+    type: "object",
+    additionalProperties: false,
+    description:
+      "Optional inline query executed immediately on the prepared workspace, returning both workspace and result IDs in one call.",
+    properties: fields,
+  };
+}
+
 export function buildGatedToolDefinitions(
   descriptors: readonly CatalogEntry[],
   state: ToolGatingState,
 ): ToolDefinition[] {
+  const queryDescriptor = descriptors.find((d) => d.id === "workspace_query");
   const workspaceDefs = descriptors
     .filter((d) => shouldIncludeTool(d.id, state))
-    .map((d) => ({
-      type: "function" as const,
-      function: {
-        name: d.id,
-        description: d.description,
-        parameters: d.inputSchema,
-      },
-    }));
+    .map((d) => {
+      if (d.id === "workspace_prepare" && state.mode === "device") {
+        const cloned = structuredClone(d.inputSchema) as Record<
+          string,
+          unknown
+        >;
+        const props =
+          cloned.properties && typeof cloned.properties === "object"
+            ? (cloned.properties as Record<string, unknown>)
+            : {};
+        cloned.properties = {
+          ...props,
+          query: buildInlineQuerySchema(queryDescriptor),
+        };
+        return {
+          type: "function" as const,
+          function: {
+            name: d.id,
+            description:
+              d.description +
+              " Optionally pass query:{ids?,text?,where?,sort?,limit?,offset?} to prepare and query in a single call (returning both workspace and result IDs).",
+            parameters: cloned,
+          },
+        };
+      }
+      return {
+        type: "function" as const,
+        function: {
+          name: d.id,
+          description: d.description,
+          parameters: d.inputSchema,
+        },
+      };
+    });
 
   const specDefs = filterChatToolSpecs(v2ChatToolSpecs(), state).map(
     ([name, description, parameters]) => ({

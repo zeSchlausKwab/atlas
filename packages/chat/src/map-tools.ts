@@ -419,6 +419,7 @@ export type NormalizedCameraAction =
     }
   | {
       action: "overview";
+      scope: "maps" | "drawings" | "all";
       bounds: Bounds | null;
     };
 
@@ -472,8 +473,15 @@ export function normalizeMapCameraRequest(
     };
   }
   if (req.action === "overview") {
+    const scope = req.scope ?? "all";
+    if (scope !== "maps" && scope !== "drawings" && scope !== "all") {
+      throw new Error(
+        "map_camera(action='overview') scope must be 'maps', 'drawings', or 'all'.",
+      );
+    }
     return {
       action: "overview",
+      scope,
       bounds: unionBounds(overviewBoundsList),
     };
   }
@@ -556,7 +564,7 @@ const layerToggleProps = Object.fromEntries(
 export const mapToolSpecs: Array<[string, string, Record<string, unknown>]> = [
   [
     "map_camera",
-    "Control the map camera directly without drawing dummy geometry. action='fit' frames a cached result, drawing layer, or [west,south,east,north] bounds; action='fly_to' moves to center [lon,lat] and zoom (0–22); action='overview' fits loaded maps and drawings.",
+    "Control the map camera directly without drawing dummy geometry. action='fit' frames a cached result, drawing layer, or [west,south,east,north] bounds; action='fly_to' moves to center [lon,lat] and zoom (0–22); action='overview' fits loaded maps and/or drawings (optional scope: 'maps' | 'drawings' | 'all').",
     objectSchema(
       {
         action: { enum: ["fit", "fly_to", "overview"] },
@@ -566,6 +574,7 @@ export const mapToolSpecs: Array<[string, string, Record<string, unknown>]> = [
         center: positionSchema,
         zoom: { type: "number", minimum: 0, maximum: 22 },
         paddingPx: { type: "integer", minimum: 0, maximum: 200 },
+        scope: { enum: ["maps", "drawings", "all"] },
       },
       ["action"],
     ),
