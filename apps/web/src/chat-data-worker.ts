@@ -1,3 +1,4 @@
+import "../../../packages/format/src/uuid";
 import { AtlasReader } from "../../../packages/format/src/reader";
 import type { BlockStore } from "../../../packages/format/src/store";
 import { ChatDataRuntime } from "../../../packages/chat/src/data";

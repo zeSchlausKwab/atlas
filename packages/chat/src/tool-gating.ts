@@ -241,7 +241,7 @@ export function shouldIncludeTool(
     return state.hasWorkspaceState || state.hasSheets;
   }
   if (name === "map_export") {
-    return state.hasWorkspaceState || state.hasLayers;
+    return state.hasWorkspaceState || state.hasLayers || state.hasSheets;
   }
   if (name === "map_appearance") {
     return state.hasAppearance !== false;

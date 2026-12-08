@@ -1,3 +1,4 @@
+import "../../../packages/format/src/uuid";
 import { installedPlugins } from "../../../packages/operations/src/installed";
 import {
   OperationRegistry,

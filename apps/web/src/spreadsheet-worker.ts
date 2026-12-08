@@ -1,3 +1,4 @@
+import "../../../packages/format/src/uuid";
 import { parseSpreadsheet } from "./chat/parse-spreadsheet";
 self.onmessage = async ({ data }: { data: { file: File; sheet?: string } }) => {
   try {

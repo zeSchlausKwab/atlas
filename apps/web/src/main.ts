@@ -1,3 +1,4 @@
+import "../../../packages/format/src/uuid";
 import initCompositionRenderer from "../../../packages/renderer/pkg/atlas_renderer";
 import { ensureSpatialWasm } from "../../../packages/spatial/src/wasm";
 import {

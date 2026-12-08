@@ -551,10 +551,11 @@ test("V2 tool schemas compile cleanly with AJV + modelSchema and progressively g
       expect(postLoadNames.has(unlocked)).toBe(true);
     }
 
-    // Sheets unlock spreadsheet_rows + run_code without unlocking spatial_op.
+    // Sheets unlock spreadsheet_rows, run_code, and map_export without unlocking spatial_op.
     const sheetOnly = { ...turn0State, hasSheets: true };
     expect(shouldIncludeTool("spreadsheet_rows", sheetOnly)).toBe(true);
     expect(shouldIncludeTool("run_code", sheetOnly)).toBe(true);
+    expect(shouldIncludeTool("map_export", sheetOnly)).toBe(true);
     expect(shouldIncludeTool("spatial_op", sheetOnly)).toBe(false);
 
     // Layers unlock map_style, map_undo, and map_export.

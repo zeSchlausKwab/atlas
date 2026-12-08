@@ -290,7 +290,7 @@
               </div>
             </div>
 
-            <!-- Step 1: 5 Curated Template Cards -->
+            <!-- Step 1: Curated Template Cards -->
             <section class="hc-section" aria-labelledby="create-templates-heading">
               <div class="hc-section-head">
                 <h2 id="create-templates-heading">1. Choose a template</h2>
@@ -351,7 +351,7 @@
                 >
                   <div class="hc-template-top">
                     <strong>World / Continent Full Geometry (z0–16)</strong>
-                    <span class="hc-pill hc-pill-ok">~35–100 GiB</span>
+                    <span class="hc-pill hc-pill-ok">~70–190 GiB</span>
                   </div>
                   <p>
                     Auto-sharded canonical <code>z5</code> display &amp; labels
@@ -363,17 +363,51 @@
                 <button
                   type="button"
                   class="hc-template-card"
+                  data-template="world-geometry-driving"
+                  aria-pressed="false"
+                >
+                  <div class="hc-template-top">
+                    <strong>World / Continent Geometry + Driving</strong>
+                    <span class="hc-pill hc-pill-ok">+20% · ~84–228 GiB</span>
+                  </div>
+                  <p>
+                    Canonical <code>z5</code> display, labels, and
+                    <strong>driving-only</strong> <code>RCL4</code> routing
+                    without walk/bike graphs for lean global car navigation.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  class="hc-template-card"
+                  data-template="world-nav-driving"
+                  aria-pressed="false"
+                >
+                  <div class="hc-template-top">
+                    <strong>World / Continent Driving + Search</strong>
+                    <span class="hc-pill hc-pill-info">~117–319 GiB</span>
+                  </div>
+                  <p>
+                    Canonical <code>z5</code> display, labels, driving routing,
+                    and offline search/geocoding. Ideal
+                    <code>~106 GiB/host</code> 3-server global fleet recipe.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  class="hc-template-card"
                   data-template="regional-nav"
                   aria-pressed="true"
                 >
                   <div class="hc-template-top">
-                    <strong>Regional Nav + Search</strong>
+                    <strong>Regional Nav + Search (3-Mode)</strong>
                     <span class="hc-pill hc-pill-accent">Recommended</span>
                   </div>
                   <p>
                     Full <code>z0–16</code> display, labels, 3-mode offline
                     routing (walk/bike/drive), and search/reverse geocoding
-                    without heavy raw objects.
+                    (<code>~2.7×</code> geometry) without heavy raw objects.
                   </p>
                 </button>
 
@@ -385,7 +419,7 @@
                 >
                   <div class="hc-template-top">
                     <strong>Regional Full Stack (AI &amp; Analytics)</strong>
-                    <span class="hc-pill">All layers</span>
+                    <span class="hc-pill">~5.5× geom</span>
                   </div>
                   <p>
                     Complete cartography, 3-mode routing, search,
@@ -458,7 +492,7 @@
                     </p>
                   </div>
                   <span id="create-continent-estimate" class="hc-pill hc-pill-ok">
-                    Europe · ~35 GiB
+                    Europe · 35 shards · ~70 GiB
                   </span>
                 </div>
 
@@ -474,7 +508,7 @@
                     data-continent="all"
                     aria-pressed="false"
                   >
-                    All Inhabited (~100 GiB)
+                    All Inhabited (~190 GiB)
                   </button>
                   <button
                     type="button"
@@ -482,7 +516,7 @@
                     data-continent="europe"
                     aria-pressed="true"
                   >
-                    Europe (~35 GiB)
+                    Europe (~70 GiB)
                   </button>
                   <button
                     type="button"

@@ -1,3 +1,4 @@
+import "../../../packages/format/src/uuid";
 import { AtlasReader } from "../../../packages/format/src/reader";
 import { extract, type Selection } from "../../../packages/offline/src/index";
 let sequence = 0;

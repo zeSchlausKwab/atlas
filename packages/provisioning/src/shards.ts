@@ -293,7 +293,12 @@ export function shardsForBounds(
   return shardCoordsForBounds(bbox, z).map((c) => shardId(c.z, c.x, c.y));
 }
 
-export type CanonicalShardProfile = "display" | "navigation" | "full";
+export type CanonicalShardProfile =
+  | "display"
+  | "driving"
+  | "driving-nav"
+  | "navigation"
+  | "full";
 
 export interface CanonicalShardRecipeOptions {
   /** Target canonical `z5` shard (`"z5/x/y"` or `{ x, y }`). */
@@ -388,6 +393,34 @@ function profileDefaults(profile: CanonicalShardProfile): {
       profiles: [],
       search: false,
       reverse: false,
+      peaks: true,
+      featureKinds: [],
+      aiScene: false,
+    };
+  }
+  if (profile === "driving") {
+    return {
+      layers: [...MAP_LAYERS],
+      placeNames: true,
+      streetNames: true,
+      pois: true,
+      profiles: ["driving"],
+      search: false,
+      reverse: false,
+      peaks: true,
+      featureKinds: [],
+      aiScene: false,
+    };
+  }
+  if (profile === "driving-nav") {
+    return {
+      layers: [...MAP_LAYERS],
+      placeNames: true,
+      streetNames: true,
+      pois: true,
+      profiles: ["driving"],
+      search: true,
+      reverse: true,
       peaks: true,
       featureKinds: [],
       aiScene: false,

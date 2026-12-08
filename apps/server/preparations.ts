@@ -2362,7 +2362,7 @@ export class Preparations {
       storage: await this.inspectScratchStorage(),
     };
   }
-  /** Queue a Host Console v4 multi-shard or template batch (`world-overview`, `world-geometry`, `regional-nav`, `regional-full`). */
+  /** Queue a Host Console v4 multi-shard or template batch (`world-overview`, `world-geometry`, `world-geometry-driving`, `world-nav-driving`, `regional-nav`, `regional-full`). */
   async createBatch(raw: Record<string, unknown>): Promise<{
     batchId: string;
     template: BatchTemplateId;

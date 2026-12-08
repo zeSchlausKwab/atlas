@@ -53,7 +53,27 @@ export const PREPARATION_PRESETS: readonly PreparationPreset[] = [
     maxZoom: 16,
     fields: geometry,
     description:
-      "All six display layers and sea fill across the world at z0–16. No labels, routing, search or extractable source features. Full world means the supported map extent, 85°S–85°N. This is a major build even without routing; check temporary space as well as final size.",
+      "All six display layers across the world at z0–16 (~190 GiB across 281 inhabited z5 shards without ocean sea-fill). No routing, search or extractable source features.",
+  },
+  {
+    id: "world-geometry-driving",
+    label: "World · geometry + driving routing",
+    group: "World",
+    world: true,
+    maxZoom: 16,
+    fields: [...display, "profile-driving"],
+    description:
+      "Canonical z5 display, labels, and driving-only RCL4 routing (~228 GiB world, +20% over geometry). Skips walking and cycling graphs for lean global car navigation.",
+  },
+  {
+    id: "world-nav-driving",
+    label: "World · geometry + driving + search",
+    group: "World",
+    world: true,
+    maxZoom: 16,
+    fields: [...display, "profile-driving", "search", "reverse"],
+    description:
+      "Canonical z5 display, labels, driving routing, and offline address search/reverse geocoding (~319 GiB world, ~106 GiB/server across a 3-host fleet).",
   },
   {
     id: "view",

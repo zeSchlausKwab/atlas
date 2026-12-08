@@ -414,10 +414,12 @@ describe("Host Console v4 HTML markup & Modern Web Guidance compliance", () => {
     expect(panelNetworkTag?.[0]).toMatch(/\bhidden\b/);
     expect(panelServerTag?.[0]).toMatch(/\bhidden\b/);
 
-    // 5 Create template cards + continent chips + auto-prune/auto-manifest ON + collapsed Customize <details>
+    // Curated Create template cards + continent chips + auto-prune/auto-manifest ON + collapsed Customize <details>
     for (const tpl of [
       'data-template="world-overview"',
       'data-template="world-geometry"',
+      'data-template="world-geometry-driving"',
+      'data-template="world-nav-driving"',
       'data-template="regional-nav"',
       'data-template="regional-full"',
       'data-template="optional-upload"',

@@ -82,3 +82,37 @@ test("Excel display rounding preserves the stored coordinates and formatted orde
     "48.2151367",
   ]);
 });
+
+test("parseSpreadsheet works in non-secure HTTP contexts where crypto.randomUUID is absent and imports vienna-dispatch-messy.xlsx", async () => {
+  const messyBytes = new Uint8Array(
+    await Bun.file(
+      new URL("../examples/delivery/vienna-dispatch-messy.xlsx", import.meta.url),
+    ).arrayBuffer(),
+  );
+  const origDesc = Object.getOwnPropertyDescriptor(globalThis.crypto, "randomUUID");
+  const origFn = globalThis.crypto.randomUUID;
+  try {
+    Object.defineProperty(globalThis.crypto, "randomUUID", {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    const parsed = parseSpreadsheet("vienna-dispatch-messy.xlsx", messyBytes);
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.table).toBeDefined();
+    expect(parsed.table!.id).toMatch(
+      /^sheet-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(parsed.table!.rows.length).toBe(36);
+  } finally {
+    if (origDesc) {
+      Object.defineProperty(globalThis.crypto, "randomUUID", origDesc);
+    } else {
+      Object.defineProperty(globalThis.crypto, "randomUUID", {
+        value: origFn,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+});

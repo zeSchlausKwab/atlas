@@ -14,6 +14,10 @@ import {
 } from "./shards";
 import { worldOverviewSelection } from "./world-overview";
 import {
+  DRIVING_ROUTING_RATIO,
+  FULL_ROUTING_RATIO,
+  FULL_STACK_RATIO,
+  SEARCH_INDEX_RATIO,
   estimateZ5ShardBytes,
   getZ5LandCell,
   isValidContinentId,
@@ -24,12 +28,16 @@ import {
 export type BatchTemplateId =
   | "world-overview"
   | "world-geometry"
+  | "world-geometry-driving"
+  | "world-nav-driving"
   | "regional-nav"
   | "regional-full";
 
 export const BATCH_TEMPLATE_IDS: readonly BatchTemplateId[] = [
   "world-overview",
   "world-geometry",
+  "world-geometry-driving",
+  "world-nav-driving",
   "regional-nav",
   "regional-full",
 ] as const;
@@ -127,9 +135,37 @@ function defaultCollectionFor(
       ? "world-geometry"
       : `${continent}-geometry`;
   }
+  if (template === "world-geometry-driving") {
+    return continent === "world" || continent === "custom"
+      ? "world-geometry-driving"
+      : `${continent}-geometry-driving`;
+  }
+  if (template === "world-nav-driving") {
+    return continent === "world" || continent === "custom"
+      ? "world-nav-driving"
+      : `${continent}-nav-driving`;
+  }
   if (template === "regional-full") return "regional-full";
   if (template === "regional-nav") return "regional-nav";
   return "atlas-v4";
+}
+
+function estimateSelectionShardBytes(
+  shard: string,
+  selection: PackageSelection,
+): number {
+  const geom = estimateZ5ShardBytes(shard, "geometry");
+  if (selection.aiScene || (selection.featureKinds?.length ?? 0) > 0) {
+    return Math.round(geom * FULL_STACK_RATIO);
+  }
+  const modes = new Set(selection.profiles ?? []);
+  let routingRatio = 0;
+  if (modes.has("driving")) routingRatio += DRIVING_ROUTING_RATIO;
+  if (modes.has("cycling")) routingRatio += 0.48;
+  if (modes.has("walking")) routingRatio += 0.54;
+  if (modes.size === 3) routingRatio = FULL_ROUTING_RATIO;
+  const searchRatio = selection.search || selection.reverse ? SEARCH_INDEX_RATIO : 0;
+  return Math.round(geom * (1 + routingRatio + searchRatio));
 }
 
 function shardDisplayName(shard: string, prefix?: string): string {
@@ -165,8 +201,9 @@ function normalizeShardList(rawShards: readonly string[]): string[] {
 }
 
 /**
- * Expand a Host Console v4 template (`world-overview`, `world-geometry`, `regional-nav`,
- * `regional-full`) into an ordered sequential build plan with `ocean: false` by default,
+ * Expand a Host Console v4 template (`world-overview`, `world-geometry`,
+ * `world-geometry-driving`, `world-nav-driving`, `regional-nav`, `regional-full`)
+ * into an ordered sequential build plan with `ocean: false` by default,
  * canonical `z5` shard determinism (`paddingCells: 1`), and scratch auto-prune defaults.
  */
 export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
@@ -249,7 +286,22 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
     };
   }
 
-  if (template === "world-geometry") {
+  if (
+    template === "world-geometry" ||
+    template === "world-geometry-driving" ||
+    template === "world-nav-driving"
+  ) {
+    const profile: CanonicalShardProfile =
+      template === "world-geometry-driving"
+        ? "driving"
+        : template === "world-nav-driving"
+          ? "driving-nav"
+          : "display";
+    const defaultProfiles: readonly TransportMode[] =
+      profile === "display" ? [] : ["driving"];
+    const defaultSearch = profile === "driving-nav";
+    const defaultReverse = profile === "driving-nav";
+
     let resolvedScope: ContinentId | "world" | "custom" = "world";
     let targetShards: string[];
     if (Array.isArray(req.shards) && req.shards.length > 0) {
@@ -286,7 +338,7 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
       const recipe = buildCanonicalShardRecipe({
         shard,
         snapshot: req.snapshot,
-        profile: "display",
+        profile,
         name,
         minZoom: overrides.minZoom ?? 5,
         maxZoom: overrides.maxZoom ?? 16,
@@ -294,9 +346,9 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
         placeNames: overrides.placeNames ?? true,
         streetNames: overrides.streetNames ?? true,
         pois: overrides.pois ?? true,
-        profiles: overrides.profiles ?? [],
-        search: overrides.search ?? false,
-        reverse: overrides.reverse ?? false,
+        profiles: overrides.profiles ?? defaultProfiles,
+        search: overrides.search ?? defaultSearch,
+        reverse: overrides.reverse ?? defaultReverse,
         peaks: overrides.peaks ?? true,
         featureKinds: overrides.featureKinds ?? [],
         aiScene: overrides.aiScene ?? false,
@@ -304,7 +356,7 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
         maxBytes: overrides.maxBytes ?? NO_SIZE_LIMIT,
         ...(ocean ? { ocean } : {}),
       });
-      const est = estimateZ5ShardBytes(shard, "geometry");
+      const est = estimateSelectionShardBytes(shard, recipe.selection);
       estimatedTotalBytes += est;
       items.push({
         shard,
@@ -335,7 +387,6 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
   // regional-nav | regional-full
   const isFull = template === "regional-full";
   const shardProfile: CanonicalShardProfile = isFull ? "full" : "navigation";
-  const familyEstimateKind = isFull ? "full-stack" : "geometry";
   const collection =
     typeof req.manifestCollection === "string" && req.manifestCollection.trim()
       ? req.manifestCollection.trim()
@@ -396,8 +447,7 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
         maxBytes: overrides.maxBytes ?? NO_SIZE_LIMIT,
         ...(ocean ? { ocean } : {}),
       });
-      const baseEst = estimateZ5ShardBytes(shard, familyEstimateKind);
-      const est = isFull ? baseEst : Math.round(baseEst * 1.45);
+      const est = estimateSelectionShardBytes(shard, recipe.selection);
       estimatedTotalBytes += est;
       items.push({
         shard,
@@ -464,12 +514,12 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
     manifestCollection: collection,
     manifestRevision: revision,
     skippedShards: [],
-    estimatedTotalBytes: isFull ? 2 * 1024 * MIB : 1024 * MIB,
+    estimatedTotalBytes: isFull ? 5 * 1024 * MIB : Math.round(2.5 * 1024 * MIB),
     items: [
       {
         name,
         selection,
-        estimatedBytes: isFull ? 2 * 1024 * MIB : 1024 * MIB,
+        estimatedBytes: isFull ? 5 * 1024 * MIB : Math.round(2.5 * 1024 * MIB),
       },
     ],
   };

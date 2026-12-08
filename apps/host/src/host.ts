@@ -1,3 +1,4 @@
+import "../../../packages/format/src/uuid";
 import { ensureSpatialWasm } from "../../../packages/spatial/src/wasm";
 import {
   clientLinks,

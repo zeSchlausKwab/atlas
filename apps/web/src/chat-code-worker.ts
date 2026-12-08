@@ -1,3 +1,4 @@
+import "../../../packages/format/src/uuid";
 import { runCode } from "../../../packages/chat/src/sandbox";
 self.onmessage = async ({ data }) => {
   try {

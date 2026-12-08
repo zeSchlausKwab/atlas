@@ -1,3 +1,4 @@
+import { randomUuid } from "../../../packages/format/src/uuid";
 import { AtlasReader } from "../../../packages/format/src/reader";
 import { BrowserBlockStore } from "../../../packages/format/src/store";
 import {
@@ -98,7 +99,7 @@ async function execute(m: any, signal: AbortSignal) {
   if (m.action === "plan") {
     const request = input as AcquisitionRequest;
     job = {
-      id: crypto.randomUUID(),
+      id: randomUuid(),
       request,
       state: "planning",
       message: "Inspecting coverage and block dependencies…",

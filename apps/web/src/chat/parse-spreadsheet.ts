@@ -1,4 +1,5 @@
 import { read, utils } from "xlsx";
+import { randomUuid } from "../../../../packages/format/src/uuid";
 import type { ChatSheet } from "./spreadsheet";
 
 export function parseSpreadsheet(
@@ -100,7 +101,7 @@ export function parseSpreadsheet(
     )
       throw Error("This sheet is too large. Split it into smaller files.");
     const table: ChatSheet = {
-      id: "sheet-" + crypto.randomUUID(),
+      id: "sheet-" + randomUuid(),
       name,
       sheet,
       columns,

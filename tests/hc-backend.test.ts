@@ -1080,18 +1080,46 @@ describe("4. Inhabited z5 Land-Cell Mask, Global Coverage & Donate X GB Auto-Pla
     expect(summary.totalCells).toBeGreaterThanOrEqual(250);
     expect(summary.totalCells).toBeLessThanOrEqual(300);
     expect(Z5_LAND_CELL_MAP.size).toBe(summary.totalCells);
-    // Realistic planet geometry ~100 GiB (90–120 GiB) & Europe ~35 GiB
-    expect(summary.totalGeometryGib).toBeGreaterThanOrEqual(90);
-    expect(summary.totalGeometryGib).toBeLessThanOrEqual(120);
+    // Empirically calibrated planet geometry ~190 GiB (170–210 GiB) & Europe ~70 GiB
+    expect(summary.totalGeometryGib).toBeGreaterThanOrEqual(170);
+    expect(summary.totalGeometryGib).toBeLessThanOrEqual(210);
+    expect(summary.totalGeometryDrivingGib).toBeCloseTo(
+      summary.totalGeometryGib * 1.2,
+      0,
+    );
+    expect(summary.totalNavDrivingGib).toBeCloseTo(
+      summary.totalGeometryGib * 1.68,
+      0,
+    );
     const europeGib = summary.byContinent.europe.geometryBytes / GIB;
-    expect(europeGib).toBeGreaterThanOrEqual(30);
-    expect(europeGib).toBeLessThanOrEqual(42);
+    expect(europeGib).toBeGreaterThanOrEqual(62);
+    expect(europeGib).toBeLessThanOrEqual(78);
 
-    // Empirical z5/17/11 Central Europe anchor ≈ 7 GiB
+    // Empirical live anchors: z5/17/11 ≈ 6.98 GiB & z5/16/11 ≈ 9.32 GiB
     const centralEu = Z5_LAND_CELL_MAP.get("z5/17/11")!;
     expect(centralEu).toBeDefined();
     expect(centralEu.continent).toBe("europe");
-    expect(centralEu.estimatedGeometryBytes).toBeCloseTo(7 * GIB, -8);
+    expect(centralEu.estimatedGeometryBytes).toBeCloseTo(6.98 * GIB, -8);
+
+    const westAlps = Z5_LAND_CELL_MAP.get("z5/16/11")!;
+    expect(westAlps).toBeDefined();
+    expect(westAlps.estimatedGeometryBytes).toBeCloseTo(9.32 * GIB, -8);
+    expect(westAlps.estimatedGeometryDrivingBytes).toBeCloseTo(
+      westAlps.estimatedGeometryBytes * 1.2,
+      -6,
+    );
+    expect(westAlps.estimatedNavDrivingBytes).toBeCloseTo(
+      westAlps.estimatedGeometryBytes * 1.68,
+      -6,
+    );
+    expect(westAlps.estimatedNavFullBytes).toBeCloseTo(
+      westAlps.estimatedGeometryBytes * 2.7,
+      -6,
+    );
+    expect(westAlps.estimatedFullStackBytes).toBeCloseTo(
+      westAlps.estimatedGeometryBytes * 5.5,
+      -6,
+    );
 
     // Rural cells in 100–600 MiB range
     const rural = Z5_LAND_CELL_MAP.get("z5/27/18")!; // Red Centre Australia
@@ -1362,6 +1390,38 @@ describe("5. Multi-Shard Batch Queueing, Scratch Auto-Pruning & Auto Root Manife
     });
     expect(overview.items).toHaveLength(1);
     expect(overview.items[0]!.naturalEarth).toBe(true);
+
+    const drivingPlan = buildBatchPlan({
+      template: "world-geometry-driving",
+      continent: "europe",
+      snapshot: snap,
+      existingShards: ["z5/17/11"],
+    });
+    expect(drivingPlan.items.length).toBe(z5CellsByContinent("europe").length - 1);
+    expect(drivingPlan.manifestCollection).toBe("europe-geometry-driving");
+    expect(drivingPlan.items[0]!.selection.profiles).toEqual(["driving"]);
+    expect(drivingPlan.items[0]!.selection.search).toBe(false);
+    expect(drivingPlan.estimatedTotalBytes).toBeGreaterThan(
+      euPlan.estimatedTotalBytes * 1.18,
+    );
+    expect(drivingPlan.estimatedTotalBytes).toBeLessThan(
+      euPlan.estimatedTotalBytes * 1.22,
+    );
+
+    const navDrivingPlan = buildBatchPlan({
+      template: "world-nav-driving",
+      shards: ["z5/17/11", "z5/16/11"],
+      snapshot: snap,
+    });
+    expect(navDrivingPlan.items).toHaveLength(2);
+    expect(navDrivingPlan.manifestCollection).toBe("world-nav-driving");
+    expect(navDrivingPlan.items[0]!.selection.profiles).toEqual(["driving"]);
+    expect(navDrivingPlan.items[0]!.selection.search).toBe(true);
+    expect(navDrivingPlan.items[0]!.selection.reverse).toBe(true);
+    expect(navDrivingPlan.items[0]!.selection.aiScene).toBeUndefined();
+    expect(navDrivingPlan.estimatedTotalBytes).toBeLessThan(
+      navPlan.estimatedTotalBytes,
+    );
   });
 
   test("scratch inspection & pruning reclaims finished scratch while NEVER deleting active/queued or leased scratch", async () => {

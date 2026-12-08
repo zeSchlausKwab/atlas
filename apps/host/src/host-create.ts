@@ -6,6 +6,11 @@ import {
   shardPolygon,
   shardsForBounds,
 } from "../../../packages/provisioning/src/shards";
+import {
+  CONTINENTS,
+  z5LandMaskSummary,
+  type ContinentId,
+} from "../../../packages/provisioning/src/z5-land-mask";
 import type { SourceJob } from "../../../packages/provisioning/src/source-cache";
 import {
   apiJson,
@@ -38,6 +43,8 @@ import type { ValidationController } from "./host-validation";
 export type CreateTemplateId =
   | "world-overview"
   | "world-geometry"
+  | "world-geometry-driving"
+  | "world-nav-driving"
   | "regional-nav"
   | "regional-full"
   | "optional-upload";
@@ -45,15 +52,62 @@ export type CreateTemplateId =
 export type SourceMode = "compile" | "mirror";
 type AreaPickMode = "shard" | "rect" | "polygon";
 
-const CONTINENT_ESTIMATES: Record<string, string> = {
-  all: "All Inhabited · ~270 shards · ~100 GiB",
-  europe: "Europe · ~35 GiB",
-  "north-america": "North America · ~24 GiB",
-  asia: "Asia · ~25 GiB",
-  "south-america": "South America · ~8 GiB",
-  africa: "Africa · ~7 GiB",
-  oceania: "Oceania · ~3 GiB",
+const LAND_SUMMARY = z5LandMaskSummary();
+const CONTINENT_LABELS: Record<string, string> = {
+  all: "All Inhabited",
+  ...Object.fromEntries(CONTINENTS.map((c) => [c.id, c.label])),
 };
+
+function isContinentTemplate(
+  template: CreateTemplateId,
+): template is "world-geometry" | "world-geometry-driving" | "world-nav-driving" {
+  return (
+    template === "world-geometry" ||
+    template === "world-geometry-driving" ||
+    template === "world-nav-driving"
+  );
+}
+
+function continentStatsFor(
+  template: CreateTemplateId,
+  scope: string,
+): { label: string; cells: number; bytes: number } {
+  const pickBytes = (bucket: {
+    geometryBytes: number;
+    geometryDrivingBytes: number;
+    navDrivingBytes: number;
+  }) =>
+    template === "world-geometry-driving"
+      ? bucket.geometryDrivingBytes
+      : template === "world-nav-driving"
+        ? bucket.navDrivingBytes
+        : bucket.geometryBytes;
+
+  if (scope === "all") {
+    return {
+      label: CONTINENT_LABELS.all!,
+      cells: LAND_SUMMARY.totalCells,
+      bytes: pickBytes({
+        geometryBytes: LAND_SUMMARY.totalGeometryBytes,
+        geometryDrivingBytes: LAND_SUMMARY.totalGeometryDrivingBytes,
+        navDrivingBytes: LAND_SUMMARY.totalNavDrivingBytes,
+      }),
+    };
+  }
+  const bucket = LAND_SUMMARY.byContinent[scope as ContinentId];
+  if (bucket) {
+    return {
+      label: CONTINENT_LABELS[scope] ?? scope,
+      cells: bucket.cells,
+      bytes: pickBytes(bucket),
+    };
+  }
+  return {
+    label: scope,
+    cells: LAND_SUMMARY.totalCells,
+    bytes: LAND_SUMMARY.totalGeometryBytes,
+  };
+}
 
 const TEMPLATE_DEFAULTS: Record<
   Exclude<CreateTemplateId, "optional-upload">,
@@ -109,6 +163,56 @@ const TEMPLATE_DEFAULTS: Record<
       "profile-walking": false,
       "profile-cycling": false,
       "profile-driving": false,
+      "ai-scene": false,
+      "feature-boundaries": false,
+      "feature-objects": false,
+    },
+  },
+  "world-geometry-driving": {
+    minZoom: 5,
+    maxZoom: 16,
+    ocean: false,
+    props: {
+      "layer-land": true,
+      "layer-water": true,
+      "layer-roads": true,
+      "layer-railways": true,
+      "layer-buildings": true,
+      "layer-peaks": true,
+      places: true,
+      streets: true,
+      pois: true,
+      search: false,
+      reverse: false,
+      "query-peaks": false,
+      "profile-walking": false,
+      "profile-cycling": false,
+      "profile-driving": true,
+      "ai-scene": false,
+      "feature-boundaries": false,
+      "feature-objects": false,
+    },
+  },
+  "world-nav-driving": {
+    minZoom: 5,
+    maxZoom: 16,
+    ocean: false,
+    props: {
+      "layer-land": true,
+      "layer-water": true,
+      "layer-roads": true,
+      "layer-railways": true,
+      "layer-buildings": true,
+      "layer-peaks": true,
+      places: true,
+      streets: true,
+      pois: true,
+      search: true,
+      reverse: true,
+      "query-peaks": true,
+      "profile-walking": false,
+      "profile-cycling": false,
+      "profile-driving": true,
       "ai-scene": false,
       "feature-boundaries": false,
       "feature-objects": false,
@@ -305,7 +409,7 @@ export function createBuilderController(options: {
         mirrorPeersEl,
         `No remote peer currently offers ${selectedShard}. Switch to "Compile from OSM PBF" or pick a shard offered on Network & Contribute.`,
       );
-    } else if (activeTemplate === "world-geometry") {
+    } else if (isContinentTemplate(activeTemplate)) {
       const scopeCells = mirrorable.filter(
         (c) => selectedContinent === "all" || c.continent === selectedContinent,
       );
@@ -326,7 +430,7 @@ export function createBuilderController(options: {
   function syncViewState() {
     const isOptional = activeTemplate === "optional-upload";
     const isWorldOverview = activeTemplate === "world-overview";
-    const isContinent = activeTemplate === "world-geometry";
+    const isContinent = isContinentTemplate(activeTemplate);
     const isRegional =
       activeTemplate === "regional-nav" || activeTemplate === "regional-full";
 
@@ -337,10 +441,12 @@ export function createBuilderController(options: {
       btn.setAttribute("aria-pressed", String(btn.dataset.sourceMode === sourceMode));
     }
     for (const btn of continentButtons) {
-      btn.setAttribute(
-        "aria-pressed",
-        String(btn.dataset.continent === selectedContinent),
-      );
+      const scope = btn.dataset.continent ?? "all";
+      btn.setAttribute("aria-pressed", String(scope === selectedContinent));
+      if (isContinent) {
+        const stats = continentStatsFor(activeTemplate, scope);
+        setText(btn, `${stats.label} (~${storageSize(stats.bytes)})`);
+      }
     }
 
     if (buildForm) buildForm.hidden = isOptional;
@@ -351,21 +457,18 @@ export function createBuilderController(options: {
     if (mirrorBox) mirrorBox.hidden = isOptional || sourceMode !== "mirror";
     if (customizeDetails) customizeDetails.hidden = isOptional || isWorldOverview;
 
-    if (continentEstimateEl) {
-      const match = coverageData?.continents?.find(
-        (c) => c.id === selectedContinent,
+    if (continentEstimateEl && isContinent) {
+      const stats = continentStatsFor(activeTemplate, selectedContinent);
+      const recipeTag =
+        activeTemplate === "world-geometry-driving"
+          ? "Geometry + Driving"
+          : activeTemplate === "world-nav-driving"
+            ? "Driving + Search"
+            : "Geometry";
+      setText(
+        continentEstimateEl,
+        `${stats.label} · ${stats.cells} shards · ${recipeTag} · ~${storageSize(stats.bytes)}`,
       );
-      if (match?.estimatedGeometryBytes) {
-        setText(
-          continentEstimateEl,
-          `${match.label ?? match.name ?? selectedContinent} · ${match.totalCells ?? "?"} shards · ~${storageSize(match.estimatedGeometryBytes)}`,
-        );
-      } else {
-        setText(
-          continentEstimateEl,
-          CONTINENT_ESTIMATES[selectedContinent] ?? selectedContinent,
-        );
-      }
     }
 
     if (submitBtn) {
@@ -635,7 +738,7 @@ export function createBuilderController(options: {
       if (sourceMode === "mirror") {
         const mirrorable = mirrorableCells();
         const targetItems =
-          activeTemplate === "world-geometry"
+          isContinentTemplate(activeTemplate)
             ? mirrorable
                 .filter(
                   (c) =>
@@ -700,9 +803,9 @@ export function createBuilderController(options: {
         });
         setText(buildMessage, "Queued World Overview (z0–6).");
         reportHostNotice("World Overview queued.", "Create");
-      } else if (activeTemplate === "world-geometry") {
-        const res = await storageRequest("/admin/preparations/batch", {
-          template: "world-geometry",
+      } else if (isContinentTemplate(activeTemplate)) {
+        const batchPayload = {
+          template: activeTemplate,
           scope: selectedContinent === "all" ? "world" : "continent",
           continent:
             selectedContinent === "all" ? undefined : selectedContinent,
@@ -712,11 +815,32 @@ export function createBuilderController(options: {
           autoUpdateManifest,
           skipExistingShards: true,
           overrides: collectOverrides(),
-        });
+        };
+        let res;
+        try {
+          res = await storageRequest("/admin/preparations/batch", batchPayload);
+        } catch (err) {
+          if (
+            activeTemplate !== "world-geometry" &&
+            /Unsupported batch template/i.test(String(err))
+          ) {
+            const suffix = activeTemplate.replace(/^world-/, "");
+            res = await storageRequest("/admin/preparations/batch", {
+              ...batchPayload,
+              template: "world-geometry",
+              manifestCollection:
+                selectedContinent === "all"
+                  ? activeTemplate
+                  : `${selectedContinent}-${suffix}`,
+            });
+          } else {
+            throw err;
+          }
+        }
         const count = res?.queuedCount ?? res?.jobs?.length ?? 0;
         setText(
           buildMessage,
-          `Queued ${count} canonical z5 shards (${selectedContinent}).`,
+          `Queued ${count} canonical z5 shards (${selectedContinent} · ${activeTemplate}).`,
         );
         reportHostNotice(`Queued ${count} batch shards.`, "Create");
       } else {
