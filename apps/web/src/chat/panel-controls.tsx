@@ -1,21 +1,25 @@
 import { useEffect, useId, useRef, useState } from "react";
+import {
+  ROUND_PRESETS,
+  type RoundPreset,
+} from "../../../../packages/chat/src/agent";
+import type { ExportFormat } from "../../../../packages/chat/src/export-formats";
 import type { AtlasReader } from "../../../../packages/format/src/reader";
 import type { ChatLayers } from "./layers";
 import { formatBytes } from "./panel-messages";
 import type { PinnedScope } from "./tool-context";
-import type { ExportFormat } from "./tool-handlers";
 
 type LayerSnapshot = ReturnType<ChatLayers["getSnapshot"]>[number];
 
 export type PickMode = null | "pin" | "bbox" | "polygon";
 
 export const ROUND_BUDGET_PRESETS = [
-  { id: "fast", label: "Fast", rounds: 12 },
-  { id: "standard", label: "Standard", rounds: 32 },
-  { id: "deep", label: "Deep", rounds: 64 },
+  { id: "fast", label: "Fast", rounds: ROUND_PRESETS.fast },
+  { id: "standard", label: "Standard", rounds: ROUND_PRESETS.standard },
+  { id: "deep", label: "Deep", rounds: ROUND_PRESETS.deep },
 ] as const;
 
-export type RoundPresetId = (typeof ROUND_BUDGET_PRESETS)[number]["id"];
+export type RoundPresetId = RoundPreset;
 
 export function ExecutionControls({
   readers,

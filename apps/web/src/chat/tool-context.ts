@@ -1,21 +1,22 @@
+import {
+  buildCompactChatContext,
+  type Bounds,
+  type CompactChatContext,
+  type PinnedSpatialScope,
+} from "../../../../packages/chat/src/host-adapter";
 import type { AtlasReader } from "../../../../packages/format/src/reader";
 import type { WorkspaceMap } from "../../../../packages/renderer/src/workspace-map";
 import { routingCompatibility } from "../../../../packages/routing/src/composition";
-import { hasAutoScene } from "../../../../packages/scene/src/automatic";
-import { hasRegion } from "../../../../packages/scene/src/regional";
 import type { ChatInsights } from "./insights";
 import type { ChatLayers } from "./layers";
 import type { ChatRecipes } from "./recipes";
 import { sheetInfo, type ChatSheet } from "./spreadsheet";
 
-export type PinnedScope =
-  | { kind: "bbox"; bounds: [number, number, number, number] }
-  | { kind: "point"; coordinates: [number, number] }
-  | { kind: "polygon"; rings: [number, number][][] };
+export type PinnedScope = PinnedSpatialScope;
 
 export function boundsFromPinnedScope(
   scope?: PinnedScope,
-): [number, number, number, number] | undefined {
+): Bounds | undefined {
   if (!scope) return undefined;
   if (scope.kind === "bbox") return scope.bounds;
   if (scope.kind === "point") {
@@ -43,23 +44,35 @@ export function boundsFromPinnedScope(
   return [minLon, minLat, maxLon, maxLat];
 }
 
+export interface OmittedRoutingSourceSummary {
+  id: string;
+  snapshot: string;
+  name: string;
+}
+
 export interface ChatContextInput {
   mode: "device" | "server";
   readers: AtlasReader[];
   serverIndex: number;
   map: WorkspaceMap;
-  selectedBounds?: [number, number, number, number];
+  selectedBounds?: Bounds;
   pinnedScope?: PinnedScope;
   offline: boolean;
   enabledPurposes: ReadonlySet<string>;
   sheets: Map<string, ChatSheet>;
   hasRouter: boolean;
+  routingNote?: string;
+  omittedRoutingSources?: readonly OmittedRoutingSourceSummary[];
   recipes: ChatRecipes;
   insights: ChatInsights;
   layers: ChatLayers;
 }
 
-export function buildChatContext(input: ChatContextInput) {
+export interface WebChatContext extends CompactChatContext {
+  omittedRoutingSources?: Array<{ name: string; snapshot: string }>;
+}
+
+export function buildChatContext(input: ChatContextInput): WebChatContext {
   const {
     mode,
     readers,
@@ -71,6 +84,7 @@ export function buildChatContext(input: ChatContextInput) {
     enabledPurposes,
     sheets,
     hasRouter,
+    omittedRoutingSources,
     recipes,
     insights,
     layers,
@@ -82,64 +96,37 @@ export function buildChatContext(input: ChatContextInput) {
     mode === "server"
       ? !!readers[serverIndex]?.index.manifest.transport
       : hasRouter;
-  const routingNote =
+
+  let routingNote = mode === "device" ? input.routingNote : undefined;
+  if (
     mode === "device" &&
+    !routingNote &&
     !routingAvailable &&
     activeReaders.some((r) => !!r.index.manifest.transport)
-      ? routingCompatibility(activeReaders.map((r) => r.index.manifest)).message
-      : undefined;
-  return {
-    execution: mode,
-    serverMap:
-      mode === "server" ? readers[serverIndex]!.index.manifest.name : null,
-    referenceScope:
-      "Workspaces, results and recipes belong to their execution side and selected server map. Never reuse references from another execution side/map; prepare automatically on the selected side when needed.",
-    geographicScope: {
-      default: "user-request-or-established-task",
-      cameraIsFilter: false,
-      pinnedAreaUse:
-        "Only when the request refers to here/this spot/analysis area/selected area; named places override it.",
-      missingScope: "Ask the user which place or area.",
-    },
-    worksheets: [...sheets.values()].map(sheetInfo),
+  ) {
+    routingNote = routingCompatibility(
+      activeReaders.map((r) => r.index.manifest),
+    ).message;
+  }
+
+  const compact = buildCompactChatContext({
+    mode,
+    readers,
+    serverIndex,
     viewportBounds: map.viewBounds(),
-    selectedBounds: effectiveSelectedBounds ?? null,
-    pinnedScope: pinnedScope ?? null,
     zoom: map.zoom,
-    cacheOnly: offline,
-    enabledPurposes: [...enabledPurposes],
-    datasets: activeReaders.map((r) => ({
-      name: r.index.manifest.name,
-      snapshot: r.index.manifest.snapshot,
-      sourceRevision: r.index.manifest.source.sha256,
-      ...(hasAutoScene(r.index.manifest)
-        ? {
-            aiScene:
-              "Use scene_find for region-wide bridge and island evidence, then scene_sketch and map_draw.",
-          }
-        : {}),
-      ...(mode === "device" && hasRegion(r.index.manifest)
-        ? {
-            regionalScene:
-              "Use scene_read for the directory and its evidence pages, then scene_geometry and map_draw for grounded drawings.",
-          }
-        : {}),
-      bounds: r.index.manifest.bounds,
-      capabilities: r.index.manifest.capabilities,
-      featureKinds: r.index.manifest.featureKinds,
-      semantics: r.index.manifest.semantics,
-      featureSchema: r.index.manifest.featureSchema ?? 1,
-    })),
+    pinnedScope,
+    selectedBounds: effectiveSelectedBounds,
+    offline,
+    enabledPurposes,
     routingAvailable,
-    ...(routingNote ? { routingNote } : {}),
+    routingNote,
+    worksheets: [...sheets.values()].map(sheetInfo),
     recipes: recipes.getSnapshot().map((r) => ({
       recipe: r.recipe,
       title: r.definition.title,
-      parameters: r.parameters,
-      result: r.result,
-      count: r.count,
-      running: r.running,
-      error: r.error,
+      ...(r.result ? { result: r.result } : {}),
+      ...(r.count !== undefined ? { count: r.count } : {}),
     })),
     charts: insights
       .getSnapshot()
@@ -151,22 +138,23 @@ export function buildChatContext(input: ChatContextInput) {
       })),
     layers: layers
       .getSnapshot()
-      .map(({ id, title, count, result, color, style, legend, visible }) => ({
+      .map(({ id, title, count, result, visible }) => ({
         id,
         title,
         count,
-        result,
-        color,
-        style,
-        legend,
+        ...(result ? { result } : {}),
         visible,
       })),
-    limitations: [
-      "Coverage is retained source data, not real-world completeness.",
-      "Missing values are unknown.",
-      mode === "server"
-        ? "Map queries, preparation and analysis use only the selected server map. Server workspace limits apply. Drawing, downloads and custom JavaScript still use this device; model inference requires internet."
-        : "Map tools execute locally; model inference requires internet.",
-    ],
-  };
+  });
+
+  if (mode === "device" && omittedRoutingSources?.length) {
+    return {
+      ...compact,
+      omittedRoutingSources: omittedRoutingSources.map((s) => ({
+        name: s.name,
+        snapshot: s.snapshot.slice(0, 10),
+      })),
+    };
+  }
+  return compact;
 }

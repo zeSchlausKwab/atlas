@@ -412,7 +412,7 @@ test("user-attached images are visible only on round 0 and stripped on round 1+ 
 // 4. Context-gated tool filtering
 // ---------------------------------------------------------------------------
 
-test("context-gated tool filtering includes image, spreadsheet, scene, acquisition, and recipe tools only when relevant", () => {
+test("context-gated tool filtering includes consolidated V2 image, spreadsheet, acquisition, and post-load tools only when relevant", () => {
   const allSpecs = allChatToolSpecs();
   const makeReader = (manifest: Partial<Manifest>) =>
     ({
@@ -454,42 +454,49 @@ test("context-gated tool filtering includes image, spreadsheet, scene, acquisiti
   const bareNames = new Set(
     filterChatToolSpecs(allSpecs, bareState).map(([name]) => name),
   );
-  // All gated categories excluded when absent from capabilities/attachments/workspace state.
+  // All gated categories & retired v1 tools excluded when absent from capabilities/attachments/workspace state.
   for (const excluded of [
+    "image_op",
     "image_register",
-    "image_trace",
-    "image_trace_color",
     "spreadsheet_rows",
     "scene_find",
     "scene_sketch",
     "scene_read",
     "scene_geometry",
+    "acquisition_op",
     "acquisition_catalog",
-    "acquisition_plan",
-    "acquisition_save",
-    "acquisition_status",
+    "recipe_op",
     "recipe_define",
     "recipe_run",
     "route",
     "isochrone",
-    "route_waypoints",
     "search",
-    "geocode_addresses",
+    "inspect_location",
     "reverse",
     "query_peaks",
     "boundary_search",
+    "object_query",
     "object_search",
-    "field_contours",
-    "chart_remove",
+    "result_inspect",
+    "result_transform",
+    "spatial_op",
+    "field_op",
+    "chart_op",
+    "run_code",
     "map_style",
     "map_undo",
+    "map_export",
+    "map_view",
   ]) {
     expect(bareNames.has(excluded)).toBe(false);
   }
   expect(bareNames.has("map_context")).toBe(true);
   expect(bareNames.has("map_draw")).toBe(true);
+  expect(bareNames.has("map_camera")).toBe(true);
+  expect(bareNames.has("map_annotate")).toBe(true);
+  expect(bareNames.has("map_appearance")).toBe(true);
 
-  // Unlocking attachments, capabilities, and workspace/recipe state exposes matching toolsets cleanly.
+  // Unlocking attachments, capabilities, and workspace/recipe state exposes consolidated V2 toolsets cleanly.
   const richReader = makeReader({
     capabilities: [
       "vector-rendering",
@@ -499,15 +506,6 @@ test("context-gated tool filtering includes image, spreadsheet, scene, acquisiti
       "administrative-boundaries",
       "source-objects",
       "ai-scene",
-    ],
-    families: [
-      {
-        id: "atlas/regional-scene",
-        schema: { id: "atlas/regional-scene", version: 1 },
-        blockPrefix: "scene/regional/",
-        provenance: { url: "", fingerprint: "a".repeat(64) },
-        dependencies: [],
-      } as any,
     ],
     transport: { version: 1, profiles: {} } as any,
   });
@@ -538,35 +536,38 @@ test("context-gated tool filtering includes image, spreadsheet, scene, acquisiti
     filterChatToolSpecs(allSpecs, richState).map(([name]) => name),
   );
   for (const included of [
-    "image_register",
-    "image_trace",
-    "image_trace_color",
+    "image_op",
     "spreadsheet_rows",
-    "scene_find",
-    "scene_sketch",
-    "scene_read",
-    "scene_geometry",
-    "acquisition_catalog",
-    "acquisition_plan",
-    "acquisition_save",
-    "acquisition_status",
-    "recipe_define",
-    "recipe_run",
+    "acquisition_op",
+    "recipe_op",
     "route",
+    "isochrone",
     "search",
-    "reverse",
+    "inspect_location",
     "query_peaks",
     "boundary_search",
-    "object_search",
-    "field_contours",
-    "chart_remove",
+    "object_query",
+    "result_inspect",
+    "result_transform",
+    "spatial_op",
+    "field_op",
+    "chart_op",
+    "run_code",
     "map_style",
     "map_undo",
+    "map_export",
+    "map_camera",
+    "map_annotate",
+    "map_appearance",
   ]) {
     expect(richNames.has(included)).toBe(true);
   }
+  // Legacy ai-scene tools remain retired even when ai-scene capability is present.
+  for (const retired of ["scene_find", "scene_sketch", "scene_read", "scene_geometry"]) {
+    expect(richNames.has(retired)).toBe(false);
+  }
 
-  // Having workspace state without saved recipes unlocks recipe_define but keeps recipe_run gated.
+  // Having workspace state unlocks post-load analysis, spatial, code, chart, recipe, and export tools.
   const wsOnly = deriveToolGatingState({
     mode: "device",
     readers: [bareReader],
@@ -585,8 +586,16 @@ test("context-gated tool filtering includes image, spreadsheet, scene, acquisiti
   const wsNames = new Set(
     filterChatToolSpecs(allSpecs, wsOnly).map(([name]) => name),
   );
-  expect(wsNames.has("recipe_define")).toBe(true);
-  expect(wsNames.has("recipe_run")).toBe(false);
+  expect(wsNames.has("result_inspect")).toBe(true);
+  expect(wsNames.has("result_transform")).toBe(true);
+  expect(wsNames.has("spatial_op")).toBe(true);
+  expect(wsNames.has("field_op")).toBe(true);
+  expect(wsNames.has("recipe_op")).toBe(true);
+  expect(wsNames.has("chart_op")).toBe(true);
+  expect(wsNames.has("run_code")).toBe(true);
+  expect(wsNames.has("map_export")).toBe(true);
+  expect(wsNames.has("map_style")).toBe(false);
+  expect(wsNames.has("map_undo")).toBe(false);
 });
 
 // ---------------------------------------------------------------------------

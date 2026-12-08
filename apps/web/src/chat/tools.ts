@@ -1,7 +1,9 @@
 import Ajv, { type ValidateFunction } from "ajv";
-import type { AgentTools } from "../../../../packages/chat/src/agent";
+import {
+  SERIAL_TOOLS,
+  type AgentTools,
+} from "../../../../packages/chat/src/agent";
 import type { ToolDefinition } from "../../../../packages/chat/src/protocol";
-import { chatSpecs } from "../../../../packages/chat/src/tool-specs";
 import type {
   AtlasReader,
   ReadEvent,
@@ -12,11 +14,7 @@ import type {
 } from "../../../../packages/operations/src/index";
 import type { CatalogEntry } from "../../../../packages/operations/src/registry";
 import type { WorkspaceMap } from "../../../../packages/renderer/src/workspace-map";
-import { RoutingComposition } from "../../../../packages/routing/src/composition";
-import {
-  automaticSceneSpecs,
-  sceneSpecs,
-} from "../../../../packages/scene/src/tools";
+import { selectCompatibleRoutingGroup } from "../../../../packages/routing/src/composition";
 import type { BrowserAcquisition } from "../acquisition-client";
 import { WorkerRouter } from "../worker-router";
 import { ChatActivity } from "./activity";
@@ -24,17 +22,18 @@ import { CodeClient } from "./code-client";
 import { ChatDataClient } from "./data-client";
 import type { ImageInfo } from "./image";
 import type { ScanPixels } from "./image-colors";
-import { imageSpecs } from "./image-trace";
 import { ChatInsights } from "./insights";
 import { ChatLayers } from "./layers";
 import { ChatRecipes } from "./recipes";
-import { sheetRowsSpec, type ChatSheet } from "./spreadsheet";
+import type { ChatSheet } from "./spreadsheet";
 import {
   boundsFromPinnedScope,
   buildChatContext,
+  type OmittedRoutingSourceSummary,
   type PinnedScope,
 } from "./tool-context";
 import {
+  WORKSPACE_STATE_TOOLS,
   buildGatedToolDefinitions,
   deriveToolGatingState,
   gatingCacheKey,
@@ -42,46 +41,18 @@ import {
 import {
   createDocumentAppearanceController,
   executeAcquisitionTool,
-  executeDeviceRoutingTool,
   executeGeocodeTool,
   executeImageTool,
   executeMapUiTool,
   executeRouteWaypointsTool,
+  executeRoutingTool,
   executeRunCodeTool,
   type AttachedImageEntry,
   type ExportArtifact,
   type MapAppearanceController,
   type ToolHandlerEnv,
 } from "./tool-handlers";
-import { waypointSpecs, type WaypointProgress } from "./waypoints";
-
-const WORKSPACE_STATE_TOOLS = new Set([
-  "workspace_prepare",
-  "workspace_query",
-  "search",
-  "query_peaks",
-  "place_geometry",
-  "boundary_search",
-  "boundary_lookup",
-  "object_get",
-  "route",
-  "isochrone",
-  "geocode_addresses",
-  "route_waypoints",
-  "spatial_shape",
-  "spatial_bands",
-  "street_pattern",
-  "scene_sketch",
-  "scene_geometry",
-  "run_code",
-]);
-
-const SERIAL_BROWSER_TOOLS = new Set([
-  "map_camera",
-  "map_annotate",
-  "map_appearance",
-  "map_export",
-]);
+import type { WaypointProgress } from "./waypoints";
 
 export class ChatTools implements AgentTools {
   private screenshots = new Map<string, string>();
@@ -110,6 +81,8 @@ export class ChatTools implements AgentTools {
   readonly insights: ChatInsights;
   readonly recipes: ChatRecipes;
   private router?: WorkerRouter;
+  private routingNote?: string;
+  private omittedRoutingSources: OmittedRoutingSourceSummary[] = [];
   private catalogCache?: CatalogEntry[];
   private definitionsCache?: { key: string; defs: ToolDefinition[] };
   private validators = new Map<string, ValidateFunction>();
@@ -141,19 +114,22 @@ export class ChatTools implements AgentTools {
     this.layers = new ChatLayers(map);
     this.insights = new ChatInsights(this.data, this.layers);
     this.recipes = new ChatRecipes(this.data, this.layers);
-    try {
-      const composition = new RoutingComposition(
-        readers
-          .filter((r) => r.index.manifest.transport)
-          .map((reader, i) => ({ id: String(i), reader })),
-      );
-      this.router = new WorkerRouter(
-        composition,
-        (p) => this.progress?.("Routing · " + p.cells.length + " cells"),
-        { searchStates: 2_000_000 },
-      );
-    } catch {
-      /* Capability context explains absent/incompatible graph data. */
+
+    const routingSelection = selectCompatibleRoutingGroup(
+      readers.map((reader, i) => ({ id: String(i), reader })),
+    );
+    this.routingNote = routingSelection.note;
+    this.omittedRoutingSources = routingSelection.omittedSources;
+    if (routingSelection.composition) {
+      try {
+        this.router = new WorkerRouter(
+          routingSelection.composition,
+          (p) => this.progress?.("Routing · " + p.cells.length + " cells"),
+          { searchStates: 2_000_000 },
+        );
+      } catch {
+        /* Capability context explains absent/unavailable worker routing. */
+      }
     }
   }
 
@@ -197,7 +173,7 @@ export class ChatTools implements AgentTools {
   }
 
   isParallelSafe(name: string): boolean {
-    return !SERIAL_BROWSER_TOOLS.has(name);
+    return !SERIAL_TOOLS.has(name);
   }
 
   context() {
@@ -212,6 +188,8 @@ export class ChatTools implements AgentTools {
       enabledPurposes: this.enabled(),
       sheets: this.sheets,
       hasRouter: !!this.router,
+      routingNote: this.routingNote,
+      omittedRoutingSources: this.omittedRoutingSources,
       recipes: this.recipes,
       insights: this.insights,
       layers: this.layers,
@@ -390,23 +368,34 @@ export class ChatTools implements AgentTools {
         env.requirePurpose(f === "locations" ? "search" : "features");
     } else if (name === "search" || name === "reverse") {
       env.requirePurpose("search");
+    } else if (name === "inspect_location") {
+      if (!this.enabled().has("search") && !this.enabled().has("features")) {
+        env.requirePurpose("search");
+      }
     } else if (name === "query_peaks") {
       env.requirePurpose("queries");
     } else if (
       name === "place_geometry" ||
       name.startsWith("boundary_") ||
+      name === "source_catalog" ||
+      name === "object_query" ||
+      name.startsWith("object_") ||
       name === "scene_read" ||
       name === "scene_geometry"
     ) {
       env.requirePurpose("features");
     } else if (name === "scene_find" || name === "scene_sketch") {
       env.requirePurpose("ai-scene");
-    } else if (name === "route" || name === "isochrone") {
+    } else if (
+      name === "route" ||
+      name === "isochrone" ||
+      name === "route_waypoints"
+    ) {
       env.requirePurpose("routing");
     }
 
     let result: any;
-    if (name.startsWith("acquisition_")) {
+    if (name === "acquisition_op" || name.startsWith("acquisition_")) {
       result = await executeAcquisitionTool(env, name, i, signal, progress);
     } else if (name === "spreadsheet_rows") {
       const sheet = this.sheet(i.sheet);
@@ -422,6 +411,30 @@ export class ChatTools implements AgentTools {
       result = await executeRouteWaypointsTool(env, i, signal, progress);
     } else if (name === "map_context") {
       result = this.context();
+    } else if (name === "recipe_op") {
+      if (i.action === "define") {
+        if (!i.title || !i.parameters || !i.steps || !i.output) {
+          throw new Error(
+            "recipe_op(action='define') requires title, parameters, steps, and output.",
+          );
+        }
+        result = await this.data.call("recipe_op", i, signal, progress);
+        this.recipes.add(result);
+      } else if (i.action === "run") {
+        if (!i.recipe) {
+          throw new Error("recipe_op(action='run') requires recipe.");
+        }
+        result = await this.recipes.run(
+          i.recipe,
+          i.parameters ?? {},
+          signal,
+          progress,
+        );
+      } else {
+        throw new Error(
+          `Invalid recipe_op action '${String(i.action)}'. Expected 'define' or 'run'.`,
+        );
+      }
     } else if (name === "recipe_define") {
       result = await this.data.call(name, i, signal, progress);
       this.recipes.add(result);
@@ -432,6 +445,25 @@ export class ChatTools implements AgentTools {
         signal,
         progress,
       );
+    } else if (name === "chart_op") {
+      if (i.action === "show") {
+        const { action: _action, ...chartArgs } = i;
+        if (!chartArgs.result || !chartArgs.title || !chartArgs.kind) {
+          throw new Error(
+            "chart_op(action='show') requires result, title, and kind.",
+          );
+        }
+        result = await this.insights.show(chartArgs, signal);
+      } else if (i.action === "remove") {
+        if (!i.chart) {
+          throw new Error("chart_op(action='remove') requires chart.");
+        }
+        result = this.insights.remove(i.chart);
+      } else {
+        throw new Error(
+          `Invalid chart_op action '${String(i.action)}'. Expected 'show' or 'remove'.`,
+        );
+      }
     } else if (name === "chart_show") {
       result = await this.insights.show(i, signal);
     } else if (name === "chart_remove") {
@@ -457,7 +489,7 @@ export class ChatTools implements AgentTools {
       );
       if (result.count) this.layers.fit(layer.layer);
       result = { ...result, layer: layer.layer };
-    } else if (name.startsWith("image_")) {
+    } else if (name === "image_op" || name.startsWith("image_")) {
       result = await executeImageTool(env, name, i, signal, progress);
     } else if (
       name === "map_screenshot" ||
@@ -471,20 +503,8 @@ export class ChatTools implements AgentTools {
       name === "map_view"
     ) {
       result = await executeMapUiTool(env, name, i, signal);
-    } else if (
-      this.mode === "server" &&
-      (name === "route" || name === "isochrone")
-    ) {
-      result = await this.data.call(name, i, signal, progress);
     } else if (name === "route" || name === "isochrone") {
-      result = await executeDeviceRoutingTool(
-        env,
-        name,
-        i,
-        before,
-        signal,
-        progress,
-      );
+      result = await executeRoutingTool(env, name, i, before, signal, progress);
     } else {
       result = await this.data.call(name, i, signal, progress);
     }
@@ -492,12 +512,24 @@ export class ChatTools implements AgentTools {
     signal.throwIfAborted();
 
     // Update gating state when tools create/release workspace results, fields, recipes, charts, or layers.
-    if (WORKSPACE_STATE_TOOLS.has(name) || typeof result?.result === "string") {
+    if (
+      WORKSPACE_STATE_TOOLS.has(name) ||
+      typeof result?.result === "string" ||
+      typeof result?.workspace === "string"
+    ) {
       this.hasWorkspaceState = true;
     }
-    if (name === "field_create" && typeof result?.field === "string") {
+    if (
+      (name === "field_create" ||
+        (name === "field_op" && i.action === "create")) &&
+      typeof result?.field === "string"
+    ) {
       this.activeFields.add(result.field);
-    } else if (name === "field_release" && typeof result?.released === "string") {
+    } else if (
+      (name === "field_release" ||
+        (name === "field_op" && i.action === "release")) &&
+      typeof result?.released === "string"
+    ) {
       this.activeFields.delete(result.released);
     }
 

@@ -256,7 +256,7 @@ export class ChatActivity {
     ]) {
       if (point(candidate)) extraPoints.push(candidate);
     }
-    for (const list of [a.stops, a.items, a.points]) {
+    for (const list of [a.stops, a.items, a.points, a.waypoints]) {
       if (!Array.isArray(list)) continue;
       for (const entry of list) {
         if (extraPoints.length >= 10) break;
@@ -296,11 +296,13 @@ export class ChatActivity {
               ? a.title.slice(0, 100)
               : typeof a.action === "string"
                 ? a.action
-                : typeof a.format === "string"
-                  ? a.format.toUpperCase()
-                  : typeof a.kind === "string"
-                    ? a.kind
-                    : "",
+                : typeof a.mode === "string"
+                  ? a.mode
+                  : typeof a.format === "string"
+                    ? a.format.toUpperCase()
+                    : typeof a.kind === "string"
+                      ? a.kind
+                      : "",
       footprint,
       status: "running",
       started: Date.now(),

@@ -14,9 +14,15 @@ import {
 import { createRoot } from "react-dom/client";
 import {
   AtlasAgentSession,
+  DEFAULT_CONTINUE_ROUNDS,
+  ROUND_PRESETS,
   type ChatMessage,
-  type ChatState,
+  type RoundPreset,
 } from "../../../../packages/chat/src/agent";
+import {
+  serializeFeaturesForExport,
+  type ExportFormat,
+} from "../../../../packages/chat/src/export-formats";
 import { MAX_CHAT_IMAGES } from "../../../../packages/chat/src/image";
 import { project, unproject } from "../../../../packages/format/src/index";
 import type {
@@ -30,21 +36,17 @@ import {
   type Camera,
 } from "../../../../packages/renderer/src/camera";
 import type { WorkspaceMap } from "../../../../packages/renderer/src/workspace-map";
-import { hasAutoScene } from "../../../../packages/scene/src/automatic";
-import { hasRegion } from "../../../../packages/scene/src/regional";
 import type { BrowserAcquisition } from "../acquisition-client";
 import { AttachmentPicker, type ChatAttachment } from "./attachment-picker";
 import { InsightsPanel } from "./insights-panel";
 import type { InspectedFeature } from "./layers";
 import {
   DrawingsList,
-  ROUND_BUDGET_PRESETS,
   SettingsPopover,
   SpatialPickBar,
   SpatialScopeChip,
   SpatialScopeToolbar,
   type PickMode,
-  type RoundPresetId,
 } from "./panel-controls";
 import {
   AssistantMessage,
@@ -64,29 +66,18 @@ import { RecipePanel } from "./recipe-panel";
 import { sheetInfo } from "./spreadsheet";
 import type { PinnedScope } from "./tool-context";
 import {
-  serializeFeaturesForExport,
   triggerBrowserDownload,
-  type ExportFormat,
   type MapAppearanceController,
 } from "./tool-handlers";
 import { ChatTools } from "./tools";
 
 const ROUND_PRESET_STORAGE_KEY = "atlas.chat.roundPreset";
 
-type ExtendedChatState = ChatState & {
-  pausedAtLimit?: { roundsUsed: number; maxRounds: number };
-};
-
-type ExtendedAgentSession = AtlasAgentSession & {
-  setMaxRounds?: (n: number) => void;
-  continueTurn?: (extraRounds?: number) => Promise<void>;
-};
-
 function screenPoint(p: [number, number], camera: Camera) {
   return worldToScreen(project(p[0], p[1]), camera);
 }
 
-function readStoredRoundPreset(): RoundPresetId {
+function readStoredRoundPreset(): RoundPreset {
   try {
     const raw = localStorage.getItem(ROUND_PRESET_STORAGE_KEY);
     if (raw === "fast" || raw === "standard" || raw === "deep") return raw;
@@ -94,20 +85,6 @@ function readStoredRoundPreset(): RoundPresetId {
     /* Storage is optional. */
   }
   return "standard";
-}
-
-function roundsForPreset(preset: RoundPresetId): number {
-  return (
-    ROUND_BUDGET_PRESETS.find((p) => p.id === preset)?.rounds ?? 32
-  );
-}
-
-function applyAgentMaxRounds(agent: ExtendedAgentSession, rounds: number) {
-  if (typeof agent.setMaxRounds === "function") {
-    agent.setMaxRounds(rounds);
-  } else {
-    (agent as unknown as { maxRounds: number }).maxRounds = rounds;
-  }
 }
 
 export function mountChat(
@@ -122,7 +99,7 @@ export function mountChat(
   appearance?: MapAppearanceController,
 ) {
   const initialPreset = readStoredRoundPreset();
-  const initialMaxRounds = roundsForPreset(initialPreset);
+  const initialMaxRounds = ROUND_PRESETS[initialPreset];
   const tools = new ChatTools(
     map,
     readers,
@@ -133,17 +110,14 @@ export function mountChat(
     remotes,
     appearance,
   );
-  const agent: ExtendedAgentSession = new AtlasAgentSession(tools, undefined, {
+  const agent = new AtlasAgentSession(tools, undefined, {
     maxRounds: initialMaxRounds,
   });
   let dead = false;
   const root = createRoot(element);
 
   function Panel() {
-    const state = useSyncExternalStore(
-      agent.subscribe,
-      agent.getSnapshot,
-    ) as ExtendedChatState;
+    const state = useSyncExternalStore(agent.subscribe, agent.getSnapshot);
     const activity = useSyncExternalStore(
       tools.activity.subscribe,
       tools.activity.getSnapshot,
@@ -163,9 +137,8 @@ export function mountChat(
       model: "deepseek-flash",
     });
     const [available, setAvailable] = useState(false);
-    const [roundPreset, setRoundPreset] =
-      useState<RoundPresetId>(initialPreset);
-    const maxRounds = roundsForPreset(roundPreset);
+    const [roundPreset, setRoundPreset] = useState<RoundPreset>(initialPreset);
+    const maxRounds = ROUND_PRESETS[roundPreset];
     const [pinnedScope, setPinnedScope] = useState<PinnedScope | undefined>(
       undefined,
     );
@@ -187,13 +160,8 @@ export function mountChat(
         return false;
       }
     });
-    const showRegionalPrompts =
-      !serverMode && readers.some((r) => hasRegion(r.index.manifest));
     const [executionReady, setExecutionReady] = useState(!serverMode);
     const [serverIndex, setServerIndex] = useState(tools.data.serverIndex);
-    const showAutomaticPrompt = (
-      serverMode ? [readers[serverIndex]!] : readers
-    ).some((r) => r && hasAutoScene(r.index.manifest));
     const [changingMode, setChangingMode] = useState(false);
     const modeAbort = useRef<AbortController | null>(null);
     const executionLabel = changingMode
@@ -246,10 +214,9 @@ export function mountChat(
       return () => modeAbort.current?.abort();
     }, []);
 
-    const changeRoundPreset = (next: RoundPresetId) => {
+    const changeRoundPreset = (next: RoundPreset) => {
       setRoundPreset(next);
-      const nextRounds = roundsForPreset(next);
-      applyAgentMaxRounds(agent, nextRounds);
+      agent.setMaxRounds(ROUND_PRESETS[next]);
       try {
         localStorage.setItem(ROUND_PRESET_STORAGE_KEY, next);
       } catch {
@@ -788,26 +755,12 @@ export function mountChat(
         r.index.manifest.bounds[0] < 16.38 && r.index.manifest.bounds[2] > 16.38,
     );
 
-    const legacyRoundLimitHit =
-      !state.running &&
-      !state.pausedAtLimit &&
-      Boolean(
-        state.error &&
-          /maximum agent rounds|round limit/i.test(state.error),
-      );
-    const showContinueCheckpoint =
-      !state.running && (Boolean(state.pausedAtLimit) || legacyRoundLimitHit);
+    const showContinueCheckpoint = !state.running && Boolean(state.pausedAtLimit);
 
     const handleContinue = async () => {
       if (controlsBusy || !executionReady || !available) return;
       setProblem("");
-      if (typeof agent.continueTurn === "function") {
-        await agent.continueTurn(16);
-      } else {
-        await sendMessage(
-          "Continue from the cached workspaces and results and complete the remaining steps.",
-        );
-      }
+      await agent.continueTurn(DEFAULT_CONTINUE_ROUNDS);
     };
 
     return (
@@ -877,8 +830,8 @@ export function mountChat(
             {!state.messages.length && (
               <WelcomePrompts
                 disabled={!available || changingMode || !executionReady}
-                showAutomaticPrompt={showAutomaticPrompt}
-                showRegionalPrompts={showRegionalPrompts}
+                showAutomaticPrompt={false}
+                showRegionalPrompts={false}
                 onSelect={(prompt) => void sendMessage(prompt)}
               />
             )}
@@ -908,12 +861,10 @@ export function mountChat(
               </p>
             )}
           </ThreadPrimitive.Viewport>
-          {showContinueCheckpoint && (
+          {showContinueCheckpoint && state.pausedAtLimit && (
             <div className="chat-checkpoint" role="status">
               <span>
-                {state.pausedAtLimit
-                  ? `Paused at ${state.pausedAtLimit.roundsUsed}/${state.pausedAtLimit.maxRounds} rounds. Cached results and drawings are ready.`
-                  : "Reached the round budget. Cached results and drawings are ready."}
+                {`Paused at ${state.pausedAtLimit.roundsUsed}/${state.pausedAtLimit.maxRounds} rounds. Cached results and drawings are ready.`}
               </span>
               <button
                 type="button"
@@ -921,12 +872,11 @@ export function mountChat(
                 disabled={controlsBusy || !executionReady || !available}
                 onClick={() => void handleContinue()}
               >
-                Continue (+16 rounds)
+                Continue (+{DEFAULT_CONTINUE_ROUNDS} rounds)
               </button>
             </div>
           )}
-          {((state.error && !state.pausedAtLimit && !legacyRoundLimitHit) ||
-            problem) && (
+          {((state.error && !state.pausedAtLimit) || problem) && (
             <p className="chat-error" role="alert">
               {problem || state.error}
             </p>
