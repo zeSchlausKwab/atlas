@@ -1772,6 +1772,533 @@ impl<W: Write, R: Read> DisplayOutput<W, R> {
     }
 }
 
+const COARSE_GENERALIZE_MAX_ZOOM: u8 = 12;
+const COARSE_GENERALIZE_TARGET_POINTS: u64 = 2_400_000;
+
+fn encode_til3_parts(parts: &[Vec<[u16; 2]>]) -> (Vec<u8>, u16, u32) {
+    let total_points: u32 = parts.iter().map(|p| p.len() as u32).sum();
+    let est_cap = parts.len() * 8 + (total_points as usize) * 3;
+    let mut parts_bytes = Vec::with_capacity(est_cap);
+    for part in parts {
+        parts_bytes.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        if part.is_empty() {
+            continue;
+        }
+        let x0 = part[0][0].min(TILE_EXTENT_U16);
+        let y0 = part[0][1].min(TILE_EXTENT_U16);
+        parts_bytes.extend_from_slice(&x0.to_le_bytes());
+        parts_bytes.extend_from_slice(&y0.to_le_bytes());
+        let mut prev_x = x0 as i32;
+        let mut prev_y = y0 as i32;
+        for &[rx, ry] in &part[1..] {
+            let x = rx.min(TILE_EXTENT_U16) as i32;
+            let y = ry.min(TILE_EXTENT_U16) as i32;
+            til3::write_uleb128(&mut parts_bytes, til3::zigzag_encode(x - prev_x));
+            til3::write_uleb128(&mut parts_bytes, til3::zigzag_encode(y - prev_y));
+            prev_x = x;
+            prev_y = y;
+        }
+    }
+    (parts_bytes, parts.len() as u16, total_points)
+}
+
+fn decode_til3_parts(bytes: &[u8], part_count: u16) -> Result<Vec<Vec<[u16; 2]>>, Error> {
+    let mut pos = 0usize;
+    let mut parts = Vec::with_capacity(part_count as usize);
+    for _ in 0..part_count {
+        if pos + 4 > bytes.len() {
+            return Err("Truncated TIL3 part point count".into());
+        }
+        let n = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if n == 0 {
+            parts.push(Vec::new());
+            continue;
+        }
+        if pos + 4 > bytes.len() {
+            return Err("Truncated TIL3 part origin point".into());
+        }
+        let x0 = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap());
+        let y0 = u16::from_le_bytes(bytes[pos + 2..pos + 4].try_into().unwrap());
+        pos += 4;
+        let mut pts = Vec::with_capacity(n);
+        pts.push([x0, y0]);
+        let mut prev_x = x0 as i32;
+        let mut prev_y = y0 as i32;
+        for _ in 1..n {
+            let dx = til3::zigzag_decode(til3::read_uleb128(bytes, &mut pos)?);
+            let dy = til3::zigzag_decode(til3::read_uleb128(bytes, &mut pos)?);
+            prev_x += dx;
+            prev_y += dy;
+            pts.push([
+                prev_x.clamp(0, TILE_EXTENT_U16 as i32) as u16,
+                prev_y.clamp(0, TILE_EXTENT_U16 as i32) as u16,
+            ]);
+        }
+        parts.push(pts);
+    }
+    Ok(parts)
+}
+
+fn decode_til2_parts(bytes: &[u8]) -> Result<(Vec<u8>, u8, Vec<Vec<[u16; 2]>>), Error> {
+    if bytes.len() < 4 {
+        return Err("Truncated TIL2 record header".into());
+    }
+    let cls = bytes[0];
+    let kind = bytes[1];
+    let part_count = u16::from_le_bytes(bytes[2..4].try_into().unwrap()) as usize;
+    let header_len = if cls == 2 { 13 } else { 4 };
+    if bytes.len() < header_len {
+        return Err("Truncated TIL2 building height header".into());
+    }
+    let prefix = bytes[..header_len].to_vec();
+    let mut pos = header_len;
+    let mut parts = Vec::with_capacity(part_count);
+    for _ in 0..part_count {
+        if pos + 4 > bytes.len() {
+            return Err("Truncated TIL2 part count".into());
+        }
+        let n = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        let needed = n.checked_mul(4).ok_or("TIL2 part size overflow")?;
+        if pos + needed > bytes.len() {
+            return Err("Truncated TIL2 part coordinates".into());
+        }
+        let mut pts = Vec::with_capacity(n);
+        for _ in 0..n {
+            let x = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap());
+            let y = u16::from_le_bytes(bytes[pos + 2..pos + 4].try_into().unwrap());
+            pos += 4;
+            pts.push([x, y]);
+        }
+        parts.push(pts);
+    }
+    Ok((prefix, kind, parts))
+}
+
+fn encode_til2_parts(prefix: &[u8], parts: &[Vec<[u16; 2]>]) -> (Vec<u8>, u32) {
+    let total_points: u32 = parts.iter().map(|p| p.len() as u32).sum();
+    let capacity = prefix.len() + parts.iter().map(|p| 4 + p.len() * 4).sum::<usize>();
+    let mut out = Vec::with_capacity(capacity);
+    out.extend_from_slice(prefix);
+    let pc = (parts.len() as u16).to_le_bytes();
+    out[2] = pc[0];
+    out[3] = pc[1];
+    for part in parts {
+        out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        for &[px, py] in part {
+            out.extend_from_slice(&px.min(TILE_EXTENT_U16).to_le_bytes());
+            out.extend_from_slice(&py.min(TILE_EXTENT_U16).to_le_bytes());
+        }
+    }
+    (out, total_points)
+}
+
+fn simplify_tile_line(pts: &[[u16; 2]], sq_tol: f64) -> Vec<[u16; 2]> {
+    let n = pts.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    if sq_tol <= 0.0 || n == 2 {
+        return pts.to_vec();
+    }
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+    let mut stack = vec![(0usize, n - 1)];
+    while let Some((first, last)) = stack.pop() {
+        let a = [pts[first][0] as f64, pts[first][1] as f64];
+        let b = [pts[last][0] as f64, pts[last][1] as f64];
+        let mut max_sq = 0.0;
+        let mut idx = 0usize;
+        for (i, pt) in pts.iter().enumerate().take(last).skip(first + 1) {
+            let d = sq_seg_dist([pt[0] as f64, pt[1] as f64], a, b);
+            if d > max_sq {
+                max_sq = d;
+                idx = i;
+            }
+        }
+        if max_sq > sq_tol {
+            keep[idx] = true;
+            if idx - first > 1 {
+                stack.push((first, idx));
+            }
+            if last - idx > 1 {
+                stack.push((idx, last));
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    for (i, &p) in pts.iter().enumerate() {
+        if keep[i] && out.last() != Some(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn simplify_tile_ring(ring: &[[u16; 2]], sq_tol: f64, want_positive: bool) -> Vec<[u16; 2]> {
+    if ring.len() < 4 {
+        return Vec::new();
+    }
+    let mut out = simplify_tile_line(ring, sq_tol);
+    if out.len() < 3 {
+        return Vec::new();
+    }
+    if out.first() != out.last() {
+        out.push(out[0]);
+    }
+    if out.len() < 4 {
+        return Vec::new();
+    }
+    let area2 = ring_twice_area_i64(&out);
+    if area2 == 0 {
+        return Vec::new();
+    }
+    if (area2 > 0) != want_positive {
+        out.reverse();
+    }
+    out
+}
+
+fn feature_prominence(geometry: u8, parts: &[Vec<[u16; 2]>]) -> i64 {
+    match geometry {
+        3 => parts
+            .iter()
+            .map(|r| ring_twice_area_i64(r).max(0))
+            .sum::<i64>(),
+        2 => {
+            let mut span = 0i64;
+            for l in parts {
+                for seg in l.windows(2) {
+                    let dx = seg[1][0] as i64 - seg[0][0] as i64;
+                    let dy = seg[1][1] as i64 - seg[0][1] as i64;
+                    span = span.saturating_add(dx * dx + dy * dy);
+                }
+            }
+            span.max(1)
+        }
+        _ => 1,
+    }
+}
+
+struct CoarseWorkItem {
+    orig_idx: usize,
+    geometry: u8,
+    parts: Vec<Vec<[u16; 2]>>,
+    points: u32,
+    prominence: i64,
+    modified: bool,
+    alive: bool,
+}
+
+fn apply_coarse_step(
+    items: &mut [CoarseWorkItem],
+    min_hole_area2: i64,
+    sq_tol: f64,
+    min_ext_area2: i64,
+) -> (u64, usize) {
+    let mut total_points = 0u64;
+    let mut active_features = 0usize;
+    for item in items.iter_mut() {
+        if !item.alive {
+            continue;
+        }
+        let mut changed = false;
+        if item.geometry == 3 {
+            let mut next_parts: Vec<Vec<[u16; 2]>> = Vec::with_capacity(item.parts.len());
+            let mut keep_exterior = false;
+            for ring in &item.parts {
+                let area2 = ring_twice_area_i64(ring);
+                if area2 > 0 {
+                    if area2 < min_ext_area2 {
+                        keep_exterior = false;
+                        changed = true;
+                        continue;
+                    }
+                    let simplified = if sq_tol > 0.0 {
+                        simplify_tile_ring(ring, sq_tol, true)
+                    } else {
+                        ring.clone()
+                    };
+                    if simplified.is_empty() || ring_twice_area_i64(&simplified) < min_ext_area2 {
+                        keep_exterior = false;
+                        changed = true;
+                        continue;
+                    }
+                    if simplified.len() != ring.len() {
+                        changed = true;
+                    }
+                    keep_exterior = true;
+                    next_parts.push(simplified);
+                } else if area2 < 0 {
+                    if !keep_exterior || (-area2) < min_hole_area2 {
+                        changed = true;
+                        continue;
+                    }
+                    let simplified = if sq_tol > 0.0 {
+                        simplify_tile_ring(ring, sq_tol, false)
+                    } else {
+                        ring.clone()
+                    };
+                    if simplified.is_empty() || (-ring_twice_area_i64(&simplified)) < min_hole_area2 {
+                        changed = true;
+                        continue;
+                    }
+                    if simplified.len() != ring.len() {
+                        changed = true;
+                    }
+                    next_parts.push(simplified);
+                } else {
+                    changed = true;
+                }
+            }
+            if next_parts.is_empty() {
+                item.alive = false;
+                item.parts.clear();
+                item.points = 0;
+                item.prominence = 0;
+                item.modified = true;
+                continue;
+            }
+            if changed {
+                item.points = next_parts.iter().map(|p| p.len() as u32).sum();
+                item.prominence = feature_prominence(3, &next_parts);
+                item.parts = next_parts;
+                item.modified = true;
+            }
+        } else if item.geometry == 2 && sq_tol > 0.0 {
+            let mut next_parts: Vec<Vec<[u16; 2]>> = Vec::with_capacity(item.parts.len());
+            for line in &item.parts {
+                let simplified = simplify_tile_line(line, sq_tol);
+                if simplified.len() >= 2 {
+                    if simplified.len() != line.len() {
+                        changed = true;
+                    }
+                    next_parts.push(simplified);
+                } else {
+                    changed = true;
+                }
+            }
+            if next_parts.is_empty() {
+                item.alive = false;
+                item.parts.clear();
+                item.points = 0;
+                item.prominence = 0;
+                item.modified = true;
+                continue;
+            }
+            if changed {
+                item.points = next_parts.iter().map(|p| p.len() as u32).sum();
+                item.prominence = feature_prominence(2, &next_parts);
+                item.parts = next_parts;
+                item.modified = true;
+            }
+        }
+        total_points += item.points as u64;
+        active_features += 1;
+    }
+    (total_points, active_features)
+}
+
+/// Deterministic multi-stage generalization for crowded coarse tiles (`z < 13`).
+/// Order is visually gentle first (sub-pixel holes -> sub-pixel DP -> coarser holes/DP ->
+/// smallest-area exteriors -> prominence-ranked hard cap) and strictly deterministic.
+fn generalize_coarse_items(items: &mut [CoarseWorkItem]) -> (u64, usize) {
+    // Progressive schedule: (min_hole_area2, tile_unit_tol, min_ext_area2).
+    // On a 512px tile (extent 4096), 8 tile units = 1 px; twice-area 128 = 1 px^2.
+    const SCHEDULE: &[(i64, f64, i64)] = &[
+        // 1. Drop sub-pixel & tiny interior holes (exteriors untouched)
+        (128, 0.0, 1),
+        (512, 0.0, 1),
+        // 2. Sub-pixel vertex simplification (0.25px, 0.5px) keeping major holes intact
+        (512, 2.0, 1),
+        (512, 4.0, 1),
+        // 3. Drop remaining small/medium holes and apply 1px..8px simplification
+        (2048, 4.0, 1),
+        (8192, 8.0, 1),
+        (i64::MAX, 8.0, 1),
+        (i64::MAX, 16.0, 1),
+        (i64::MAX, 32.0, 1),
+        (i64::MAX, 64.0, 1),
+        // 4. Prune smallest polygon exteriors progressively (2px^2 -> 512px^2)
+        (i64::MAX, 64.0, 256),
+        (i64::MAX, 64.0, 512),
+        (i64::MAX, 64.0, 1024),
+        (i64::MAX, 64.0, 2048),
+        (i64::MAX, 64.0, 4096),
+        (i64::MAX, 64.0, 8192),
+        (i64::MAX, 64.0, 16384),
+        (i64::MAX, 64.0, 32768),
+        (i64::MAX, 64.0, 65536),
+    ];
+
+    let mut total_points: u64 = items.iter().filter(|i| i.alive).map(|i| i.points as u64).sum();
+    let mut active_features: usize = items.iter().filter(|i| i.alive).count();
+
+    for &(min_hole, tol, min_ext) in SCHEDULE {
+        if total_points <= COARSE_GENERALIZE_TARGET_POINTS
+            && active_features <= MAX_TILE_FEATURES
+        {
+            break;
+        }
+        let (pts, feats) = apply_coarse_step(items, min_hole, tol * tol, min_ext);
+        total_points = pts;
+        active_features = feats;
+    }
+
+    // 5. Final deterministic hard-cap fallback: keep visually largest features within decoder limits.
+    if total_points > MAX_TILE_POINTS as u64 || active_features > MAX_TILE_FEATURES {
+        let mut order: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.alive)
+            .map(|(i, _)| i)
+            .collect();
+        order.sort_by(|&a, &b| {
+            items[b]
+                .prominence
+                .cmp(&items[a].prominence)
+                .then_with(|| items[a].orig_idx.cmp(&items[b].orig_idx))
+        });
+        let mut kept_points = 0u64;
+        let mut kept_features = 0usize;
+        let mut keep_mask = vec![false; items.len()];
+        for idx in order {
+            let pts = items[idx].points as u64;
+            if kept_features < MAX_TILE_FEATURES
+                && kept_points + pts <= MAX_TILE_POINTS as u64
+            {
+                keep_mask[idx] = true;
+                kept_points += pts;
+                kept_features += 1;
+            }
+        }
+        for (i, item) in items.iter_mut().enumerate() {
+            if item.alive && !keep_mask[i] {
+                item.alive = false;
+                item.parts.clear();
+                item.points = 0;
+                item.modified = true;
+            }
+        }
+        total_points = kept_points;
+        active_features = kept_features;
+    }
+
+    (total_points, active_features)
+}
+
+fn sort_til3_records(recs: &mut [Til3Record]) {
+    // Strict canonical sorting (§6.2): primary (layer_class, subclass, osm_id), deterministic tie-break.
+    recs.sort_by(|a, b| {
+        (a.layer_class, a.subclass, a.osm_id, a.osm_kind)
+            .cmp(&(b.layer_class, b.subclass, b.osm_id, b.osm_kind))
+            .then_with(|| {
+                (a.geometry, a.attr_flags, a.z_layer, a.grade_rank)
+                    .cmp(&(b.geometry, b.attr_flags, b.z_layer, b.grade_rank))
+            })
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.ref_str.cmp(&b.ref_str))
+            .then_with(|| a.building.cmp(&b.building))
+            .then_with(|| a.ele_m.cmp(&b.ele_m))
+            .then_with(|| a.parts_bytes.cmp(&b.parts_bytes))
+    });
+}
+
+fn generalize_coarse_til3(
+    key_str: &str,
+    recs: &mut Vec<Til3Record>,
+) -> Result<(), Error> {
+    sort_til3_records(recs);
+    let orig_points: u64 = recs.iter().map(|r| r.points as u64).sum();
+    let orig_features = recs.len();
+
+    let mut items = Vec::with_capacity(recs.len());
+    for (idx, r) in recs.iter().enumerate() {
+        let parts = decode_til3_parts(&r.parts_bytes, r.part_count)?;
+        let prominence = feature_prominence(r.geometry, &parts);
+        items.push(CoarseWorkItem {
+            orig_idx: idx,
+            geometry: r.geometry,
+            parts,
+            points: r.points,
+            prominence,
+            modified: false,
+            alive: true,
+        });
+    }
+
+    let (new_points, new_features) = generalize_coarse_items(&mut items);
+
+    let mut next_recs = Vec::with_capacity(new_features);
+    for (mut rec, item) in recs.drain(..).zip(items.into_iter()) {
+        if !item.alive {
+            continue;
+        }
+        if item.modified {
+            let (parts_bytes, part_count, points) = encode_til3_parts(&item.parts);
+            rec.parts_bytes = parts_bytes;
+            rec.part_count = part_count;
+            rec.points = points;
+        }
+        next_recs.push(rec);
+    }
+    *recs = next_recs;
+    eprintln!(
+        "Generalized crowded display tile {key_str}: {orig_points} -> {new_points} pts, {orig_features} -> {new_features} features"
+    );
+    Ok(())
+}
+
+fn generalize_coarse_til2(
+    key_str: &str,
+    til2_recs: &mut Vec<(u8, u32, Vec<u8>)>,
+) -> Result<(), Error> {
+    til2_recs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    let orig_points: u64 = til2_recs.iter().map(|r| r.1 as u64).sum();
+    let orig_features = til2_recs.len();
+
+    let mut prefixes = Vec::with_capacity(til2_recs.len());
+    let mut items = Vec::with_capacity(til2_recs.len());
+    for (idx, (_, points, bytes)) in til2_recs.iter().enumerate() {
+        let (prefix, kind, parts) = decode_til2_parts(bytes)?;
+        let prominence = feature_prominence(kind, &parts);
+        prefixes.push(prefix);
+        items.push(CoarseWorkItem {
+            orig_idx: idx,
+            geometry: kind,
+            parts,
+            points: *points,
+            prominence,
+            modified: false,
+            alive: true,
+        });
+    }
+
+    let (new_points, new_features) = generalize_coarse_items(&mut items);
+
+    let mut next_recs = Vec::with_capacity(new_features);
+    for ((cls, orig_pts, orig_bytes), (prefix, item)) in
+        til2_recs.drain(..).zip(prefixes.into_iter().zip(items.into_iter()))
+    {
+        if !item.alive {
+            continue;
+        }
+        if item.modified {
+            let (bytes, pts) = encode_til2_parts(&prefix, &item.parts);
+            next_recs.push((cls, pts, bytes));
+        } else {
+            next_recs.push((cls, orig_pts, orig_bytes));
+        }
+    }
+    *til2_recs = next_recs;
+    eprintln!(
+        "Generalized crowded display tile {key_str}: {orig_points} -> {new_points} pts, {orig_features} -> {new_features} features"
+    );
+    Ok(())
+}
+
 fn assemble_til2(
     key: TileKey,
     records: Vec<EncodedRecord>,
@@ -1789,13 +2316,20 @@ fn assemble_til2(
             }
         }
     }
-    til2_recs.sort_by_key(|r| r.0);
-    let feature_count = til2_recs.len();
-    let total_points: u64 = til2_recs.iter().map(|r| r.1 as u64).sum();
     let key_str = format!(
         "tile/{}/{}/{}/{}",
         LAYER_NAMES[key.layer as usize], key.z, key.x, key.y
     );
+    let mut feature_count = til2_recs.len();
+    let mut total_points: u64 = til2_recs.iter().map(|r| r.1 as u64).sum();
+    if key.z <= COARSE_GENERALIZE_MAX_ZOOM
+        && (total_points > MAX_TILE_POINTS as u64 || feature_count > MAX_TILE_FEATURES)
+    {
+        generalize_coarse_til2(&key_str, &mut til2_recs)?;
+        feature_count = til2_recs.len();
+        total_points = til2_recs.iter().map(|r| r.1 as u64).sum();
+    }
+    til2_recs.sort_by_key(|r| r.0);
     if total_points > MAX_TILE_POINTS as u64 {
         return Err(format!(
             "Tile {key_str} exceeds its 3,000,000-point limit after display filtering; finer display partitioning is required"
@@ -1832,8 +2366,15 @@ fn assemble_til3(key: TileKey, records: Vec<EncodedRecord>) -> Result<(Vec<u8>, 
         "tile/{}/{}/{}/{}",
         LAYER_NAMES[key.layer as usize], key.z, key.x, key.y
     );
-    let feature_count = recs.len();
-    let total_points: u64 = recs.iter().map(|r| r.points as u64).sum();
+    let mut feature_count = recs.len();
+    let mut total_points: u64 = recs.iter().map(|r| r.points as u64).sum();
+    if key.z <= COARSE_GENERALIZE_MAX_ZOOM
+        && (total_points > MAX_TILE_POINTS as u64 || feature_count > MAX_TILE_FEATURES)
+    {
+        generalize_coarse_til3(&key_str, &mut recs)?;
+        feature_count = recs.len();
+        total_points = recs.iter().map(|r| r.points as u64).sum();
+    }
     if total_points > MAX_TILE_POINTS as u64 {
         return Err(format!(
             "Tile {key_str} exceeds its 3,000,000-point limit after display filtering; finer display partitioning is required"
@@ -1847,20 +2388,7 @@ fn assemble_til3(key: TileKey, records: Vec<EncodedRecord>) -> Result<(Vec<u8>, 
         .into());
     }
 
-    // Strict canonical sorting (§6.2): primary (layer_class, subclass, osm_id), deterministic tie-break.
-    recs.sort_by(|a, b| {
-        (a.layer_class, a.subclass, a.osm_id, a.osm_kind)
-            .cmp(&(b.layer_class, b.subclass, b.osm_id, b.osm_kind))
-            .then_with(|| {
-                (a.geometry, a.attr_flags, a.z_layer, a.grade_rank)
-                    .cmp(&(b.geometry, b.attr_flags, b.z_layer, b.grade_rank))
-            })
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.ref_str.cmp(&b.ref_str))
-            .then_with(|| a.building.cmp(&b.building))
-            .then_with(|| a.ele_m.cmp(&b.ele_m))
-            .then_with(|| a.parts_bytes.cmp(&b.parts_bytes))
-    });
+    sort_til3_records(&mut recs);
 
     let mut string_set: BTreeSet<&str> = BTreeSet::new();
     let mut has_peaks = false;
@@ -3555,5 +4083,216 @@ mod tests {
             keys.push(key);
         }
         assert_eq!(keys, vec!["tile/land/10/1/1", "metadata"]);
+    }
+
+    fn make_square_ring(x: u16, y: u16, side: u16, steps_per_edge: u16, clockwise: bool) -> Vec<[u16; 2]> {
+        let mut pts = Vec::with_capacity((steps_per_edge as usize) * 4 + 1);
+        let step = (side / steps_per_edge).max(1);
+        for i in 0..steps_per_edge {
+            pts.push([x + i * step, y]);
+        }
+        for i in 0..steps_per_edge {
+            pts.push([x + side, y + i * step]);
+        }
+        for i in 0..steps_per_edge {
+            pts.push([x + side - i * step, y + side]);
+        }
+        for i in 0..steps_per_edge {
+            pts.push([x, y + side - i * step]);
+        }
+        pts.push(pts[0]);
+        let a = ring_twice_area_i64(&pts);
+        if (a > 0) != clockwise {
+            pts.reverse();
+        }
+        pts
+    }
+
+    fn make_til3_poly_record(osm_id: i64, parts: Vec<Vec<[u16; 2]>>) -> EncodedRecord {
+        let (parts_bytes, part_count, points) = encode_til3_parts(&parts);
+        EncodedRecord::Til3(Til3Record {
+            osm_id,
+            osm_kind: til3::OSM_KIND_WAY,
+            layer_class: CLASS_LAND,
+            subclass: til3::LAND_FOREST,
+            geometry: til3::GEOM_POLYGON,
+            attr_flags: 0,
+            z_layer: 0,
+            grade_rank: 0,
+            part_count,
+            building: None,
+            ele_m: None,
+            name: None,
+            ref_str: None,
+            points,
+            parts_bytes,
+        })
+    }
+
+    #[test]
+    fn coarse_z5_til3_over_3m_points_generalizes_deterministically() {
+        // 3,200 features * ~1,005 points = ~3,216,000 points > MAX_TILE_POINTS (3,000,000).
+        // Each feature has a visible exterior (400x400 with dense collinear/near-collinear
+        // vertices) plus 160 tiny sub-pixel interior holes (side=4 -> area2=-32 < 128).
+        let mut recs = Vec::with_capacity(3200);
+        for i in 0..3200usize {
+            let bx = ((i % 32) * 110 + 10) as u16;
+            let by = (((i / 32) % 32) * 110 + 10) as u16;
+            let mut parts = Vec::with_capacity(161);
+            parts.push(make_square_ring(bx, by, 100, 50, true)); // 201 pts
+            for h in 0..160u16 {
+                let hx = bx + 2 + (h % 16) * 5;
+                let hy = by + 2 + (h / 16) * 5;
+                parts.push(make_square_ring(hx, hy, 4, 1, false)); // 5 pts * 160 = 800 pts
+            }
+            recs.push(make_til3_poly_record(10_000 + i as i64, parts));
+        }
+        let mut reversed = recs.clone();
+        reversed.reverse();
+
+        let key = TileKey {
+            layer: 0,
+            z: 5,
+            x: 16,
+            y: 11,
+        };
+        let (bytes_a, feats_a) = assemble_til3(key, recs).expect("z5 land tile must recover");
+        let (bytes_b, feats_b) =
+            assemble_til3(key, reversed).expect("reversed input must recover identically");
+
+        assert_eq!(bytes_a, bytes_b, "coarse generalization must be order-independent");
+        assert_eq!(feats_a, feats_b);
+        assert_eq!(feats_a, 3200, "all visible exteriors preserved after dropping sub-pixel holes");
+
+        let decoded = til3::decode_til3(&bytes_a).expect("generalized TIL3 must decode cleanly");
+        assert_eq!(decoded.features.len(), 3200);
+        let decoded_pts: usize = decoded
+            .features
+            .iter()
+            .flat_map(|f| f.parts.iter())
+            .map(Vec::len)
+            .sum();
+        assert!(decoded_pts <= MAX_TILE_POINTS);
+        // Verify zero orphan holes: every feature starts with a positive-area exterior ring.
+        for f in &decoded.features {
+            assert!(!f.parts.is_empty());
+            assert!(ring_twice_area_i64(&f.parts[0]) > 0);
+        }
+    }
+
+    #[test]
+    fn coarse_z5_til3_over_500k_features_prunes_to_largest_deterministically() {
+        // 505,000 tiny squares (side=10 -> area2=200) + 10 large squares (side=500 -> area2=500,000).
+        let tiny_parts = vec![make_square_ring(100, 100, 10, 1, true)];
+        let (tiny_bytes, tiny_pc, tiny_pts) = encode_til3_parts(&tiny_parts);
+        let mut recs = Vec::with_capacity(505_010);
+        for i in 0..505_000i64 {
+            recs.push(EncodedRecord::Til3(Til3Record {
+                osm_id: i + 100,
+                osm_kind: til3::OSM_KIND_WAY,
+                layer_class: CLASS_LAND,
+                subclass: til3::LAND_GRASS,
+                geometry: til3::GEOM_POLYGON,
+                attr_flags: 0,
+                z_layer: 0,
+                grade_rank: 0,
+                part_count: tiny_pc,
+                building: None,
+                ele_m: None,
+                name: None,
+                ref_str: None,
+                points: tiny_pts,
+                parts_bytes: tiny_bytes.clone(),
+            }));
+        }
+        for i in 0..10i64 {
+            recs.push(make_til3_poly_record(
+                i + 1,
+                vec![make_square_ring(200 + (i as u16) * 20, 200, 500, 1, true)],
+            ));
+        }
+
+        let key = TileKey {
+            layer: 0,
+            z: 5,
+            x: 16,
+            y: 11,
+        };
+        let (bytes, feats) = assemble_til3(key, recs).expect("z5 feature overflow must recover");
+        assert!(feats > 0 && (feats as usize) <= MAX_TILE_FEATURES);
+        let decoded = til3::decode_til3(&bytes).expect("decoded TIL3 must be valid");
+        assert_eq!(decoded.features.len(), feats as usize);
+        // All 10 large exteriors must survive.
+        let large_kept = decoded
+            .features
+            .iter()
+            .filter(|f| ring_twice_area_i64(&f.parts[0]) >= 500_000)
+            .count();
+        assert_eq!(large_kept, 10);
+    }
+
+    #[test]
+    fn detail_z13_til3_over_3m_points_still_errors() {
+        let poly = make_square_ring(100, 100, 1000, 250, true); // 1001 pts
+        let (parts_bytes, part_count, points) = encode_til3_parts(&[poly]);
+        let recs: Vec<EncodedRecord> = (0..3100i64)
+            .map(|i| {
+                EncodedRecord::Til3(Til3Record {
+                    osm_id: i,
+                    osm_kind: til3::OSM_KIND_WAY,
+                    layer_class: CLASS_LAND,
+                    subclass: til3::LAND_FOREST,
+                    geometry: til3::GEOM_POLYGON,
+                    attr_flags: 0,
+                    z_layer: 0,
+                    grade_rank: 0,
+                    part_count,
+                    building: None,
+                    ele_m: None,
+                    name: None,
+                    ref_str: None,
+                    points,
+                    parts_bytes: parts_bytes.clone(),
+                })
+            })
+            .collect();
+        let err = assemble_til3(
+            TileKey {
+                layer: 0,
+                z: 13,
+                x: 4000,
+                y: 2800,
+            },
+            recs,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("3,000,000-point limit"));
+    }
+
+    #[test]
+    fn coarse_z5_til2_over_3m_points_generalizes_cleanly() {
+        let poly = make_square_ring(100, 100, 2000, 250, true); // 1001 pts (simplifies to 5 pts)
+        let prefix = vec![0u8, 3u8, 1u8, 0u8];
+        let (rec_bytes, pts) = encode_til2_parts(&prefix, &[poly]);
+        let recs: Vec<EncodedRecord> = (0..3100)
+            .map(|_| EncodedRecord::Til2 {
+                class: 0,
+                points: pts,
+                bytes: rec_bytes.clone(),
+            })
+            .collect();
+        let (key_str, bytes, feats) = assemble_til2(
+            TileKey {
+                layer: 0,
+                z: 5,
+                x: 16,
+                y: 11,
+            },
+            recs,
+        )
+        .expect("z5 TIL2 must recover via simplification");
+        assert_eq!(key_str, "tile/land/5/16/11");
+        assert_eq!(feats, 3100);
+        assert_eq!(&bytes[0..4], b"TIL2");
     }
 }
