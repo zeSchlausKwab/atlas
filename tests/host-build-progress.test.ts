@@ -174,3 +174,47 @@ test("source payload and local index usage remain separately visible", () => {
   expect(m.staging).toBe("3 GiB");
   expect(m.index).toBe("512 MiB");
 });
+
+test("structured byte totals keep byte units alongside way counts, and queued jobs mark all stages pending", () => {
+  const running = job();
+  running.selection.profiles = [];
+  running.selection.featureKinds = [];
+  running.selection.search = false;
+  running.selection.placeNames = true;
+  running.progress = {
+    phase: "compiling",
+    stage: "source-ways",
+    message: "Source geometry: 56456000 ways",
+    completed: 1964946057,
+    total: 3001464724,
+    unit: "bytes",
+    readBytes: 0,
+    writtenBytes: 0,
+    stagePercent: 65.466,
+    etaSeconds: 365,
+    elapsedSeconds: 692,
+    checkpointAt: "2026-12-08T16:38:01.000Z",
+  };
+  const m = buildProgressModel(running);
+  expect(m.step).toBe("Step 2 of 5");
+  expect(m.percent).toBeCloseTo(65.466, 2);
+  expect(m.counter).toContain("GiB /");
+  expect(m.counter).toContain((56456000).toLocaleString() + " ways");
+  expect(m.eta).toBe("7 min");
+  expect(m.elapsed).toBe("12 min");
+  expect(m.checkpoint).toBeTruthy();
+
+  const queued = job();
+  queued.state = "queued";
+  queued.progress = {
+    phase: "planning",
+    message: "Queued; starts when the compiler is available",
+    completed: 0,
+    total: 0,
+    readBytes: 0,
+    writtenBytes: 0,
+  };
+  const qm = buildProgressModel(queued);
+  expect(qm.stages.length).toBeGreaterThan(0);
+  expect(qm.stages.every((s) => s.state === "pending")).toBe(true);
+});

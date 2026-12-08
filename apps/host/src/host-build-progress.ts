@@ -47,6 +47,7 @@ function stagesWithActive(names: string[], activeIndex: number): Stage[] {
 function inferredStages(job: PreparationJob): Stage[] {
   const p = job.progress;
   const detail = `${p.stage ?? ""} ${p.message}`.toLowerCase();
+  const isQueued = job.state === "queued";
 
   if (job.cachedSource) {
     const s = job.selection;
@@ -66,6 +67,7 @@ function inferredStages(job: PreparationJob): Stage[] {
       ...(s.layers.length ? ["Display tiles"] : []),
       "Assembly & verification",
     ];
+    if (isQueued) return stagesWithActive(names, -1);
     let label: string | undefined;
     if (
       ["planning", "downloading", "extracting"].includes(p.phase) ||
@@ -102,6 +104,7 @@ function inferredStages(job: PreparationJob): Stage[] {
       "Packing archive",
       "Verifying archive",
     ];
+    if (isQueued) return stagesWithActive(names, -1);
     const active =
       p.phase === "downloading" || /download|reusing pinned/.test(detail)
         ? 0
@@ -122,6 +125,7 @@ function inferredStages(job: PreparationJob): Stage[] {
       "Packing imagery archive",
       "Verifying archive",
     ];
+    if (isQueued) return stagesWithActive(names, -1);
     const active =
       p.phase === "planning"
         ? 0
@@ -144,6 +148,7 @@ function inferredStages(job: PreparationJob): Stage[] {
         "Writing Atlas archive",
         "Verifying archive",
       ];
+      if (isQueued) return stagesWithActive(names, -1);
       const active =
         p.stage === "fingerprint" || p.stage === "opening" || p.phase === "planning"
           ? 0
@@ -163,6 +168,7 @@ function inferredStages(job: PreparationJob): Stage[] {
       "Verifying block checksums",
       "Registering map",
     ];
+    if (isQueued) return stagesWithActive(names, -1);
     const active =
       p.stage === "opening" || p.phase === "planning"
         ? 0
@@ -184,6 +190,7 @@ function inferredStages(job: PreparationJob): Stage[] {
       "Finalizing archive",
       "Verifying archive",
     ];
+    if (isQueued) return stagesWithActive(names, -1);
     const hasDownload = job.capabilityChange?.sourceKind === "download";
     const offset = hasDownload ? 1 : 0;
     const active =
@@ -207,6 +214,7 @@ function inferredStages(job: PreparationJob): Stage[] {
       "Packing composition",
       "Verifying archive",
     ];
+    if (isQueued) return stagesWithActive(names, -1);
     const active =
       p.stage === "opening-members" || p.phase === "planning"
         ? 0
@@ -223,6 +231,7 @@ function inferredStages(job: PreparationJob): Stage[] {
       "Packing archive",
       "Verifying archive",
     ];
+    if (isQueued) return stagesWithActive(names, -1);
     const active =
       p.phase === "downloading" || p.phase === "planning"
         ? 0
@@ -235,6 +244,14 @@ function inferredStages(job: PreparationJob): Stage[] {
   }
 
   return [];
+}
+
+/** Add thousands separators to raw 5+ digit counters inside compiler messages (e.g. "56456000 ways"). */
+export function formatProgressMessage(message: string): string {
+  return message.replace(
+    /(?<=[:·\s])(\d{5,})(?=\s+(?:nodes|ways|relations|objects|tiles|cells|records|terms|blocks|edges|vertices|features|items)\b)/gi,
+    (digits) => Number(digits).toLocaleString(),
+  );
 }
 
 const STAGE_LABELS: Record<string, string> = {
@@ -271,11 +288,19 @@ export function buildProgressModel(
   const p = view?.progress ?? job.progress;
   const stages = view?.stages ?? inferredStages({ ...job, progress: p });
   const legacy = p.message.match(
-    /(?:·|:)\s*([\d,]+)\s*(objects|ways|cells|records|terms|blocks)\s*$/i,
+    /(?:·|:)\s*([\d,]+)\s*(nodes|ways|relations|objects|tiles|cells|records|terms|blocks)\s*$/i,
   );
-  const count = legacy ? Number(legacy[1].replaceAll(",", "")) : p.completed;
-  const unit = legacy ? legacy[2] : (p.unit ?? "blocks");
   const total = p.total > 0 ? p.total : undefined;
+  const hasStructuredUnit = Boolean(total && p.unit);
+  const count =
+    !hasStructuredUnit && legacy
+      ? Number(legacy[1]!.replaceAll(",", ""))
+      : p.completed;
+  const unit = !hasStructuredUnit && legacy ? legacy[2]! : (p.unit ?? "blocks");
+  const extraCountSuffix =
+    hasStructuredUnit && p.unit === "bytes" && legacy
+      ? ` · ${Number(legacy[1]!.replaceAll(",", "")).toLocaleString()} ${legacy[2]}`
+      : "";
   const percent =
     p.stagePercent ?? (total ? (100 * p.completed) / total : undefined);
   const clampedPercent =
@@ -302,10 +327,11 @@ export function buildProgressModel(
 
   return {
     stages,
+    activeIndex: active,
     previousPasses: previousPasses
       .filter((c) => c.stage !== p.stage)
       .map((c) => ({
-        label: c.message,
+        label: formatProgressMessage(c.message),
         counter:
           c.unit === "bytes"
             ? `${storageSize(c.completed)} / ${c.total > 0 ? storageSize(c.total) : "?"}`
@@ -322,7 +348,7 @@ export function buildProgressModel(
     overallPercent,
     counter: total
       ? unit === "bytes"
-        ? `${storageSize(p.completed)} / ${storageSize(total)}`
+        ? `${storageSize(p.completed)} / ${storageSize(total)}${extraCountSuffix}`
         : `${p.completed.toLocaleString()} / ${total.toLocaleString()} ${unit}`
       : count > 0 && unit !== "stages"
         ? unit === "bytes"
@@ -343,6 +369,7 @@ export function buildProgressModel(
       p.checkpointAt && Number.isFinite(Date.parse(p.checkpointAt))
         ? new Date(p.checkpointAt).toLocaleTimeString()
         : undefined,
+    read: p.readBytes > 0 ? storageSize(p.readBytes) : undefined,
     saved: storageSize(p.writtenBytes),
     staging:
       p.stagingBytes === undefined ? undefined : storageSize(p.stagingBytes),
@@ -504,6 +531,7 @@ export function updateProgressPanel(
   else if (m.observed) metricPairs.push(["Observed this pass", m.observed]);
   if (m.stages.length > 1 && m.overallPercent !== undefined)
     metricPairs.push(["End-to-end estimate", `${m.overallPercent.toFixed(0)}%`]);
+  if (m.read) metricPairs.push(["Source read", m.read]);
   metricPairs.push([
     job.cachedSource ? "Saved stage data" : "Atlas written",
     m.saved,
