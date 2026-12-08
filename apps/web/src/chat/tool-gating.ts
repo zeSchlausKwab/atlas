@@ -1,3 +1,5 @@
+import { colorSchema } from "../../../../packages/chat/src/drawing-style";
+import { objectSchema, positionSchema } from "../../../../packages/operations/src/registry";
 import type { AtlasReader } from "../../../../packages/format/src/reader";
 import type { CatalogEntry } from "../../../../packages/operations/src/registry";
 import type { ToolDefinition } from "../../../../packages/chat/src/protocol";
@@ -33,6 +35,7 @@ export interface ToolGatingState {
   hasFields: boolean;
   hasCharts: boolean;
   hasLayers: boolean;
+  hasAppearance?: boolean;
   serverSupportedTools?: ReadonlySet<string>;
 }
 
@@ -80,6 +83,7 @@ export function deriveToolGatingState(input: {
   hasFields: boolean;
   hasCharts: boolean;
   hasLayers: boolean;
+  hasAppearance?: boolean;
   serverSupportedTools?: ReadonlySet<string>;
 }): ToolGatingState {
   const activeReaders = (
@@ -137,6 +141,7 @@ export function deriveToolGatingState(input: {
     hasFields: input.hasFields,
     hasCharts: input.hasCharts,
     hasLayers: input.hasLayers,
+    hasAppearance: input.hasAppearance,
     serverSupportedTools: input.serverSupportedTools,
   };
 }
@@ -186,6 +191,8 @@ export function shouldIncludeTool(
   if (FIELD_FOLLOWUP_TOOLS.has(name)) return state.hasFields;
   if (name === "chart_remove") return state.hasCharts;
   if (LAYER_EDIT_TOOLS.has(name)) return state.hasLayers;
+  if (name === "map_export") return state.hasWorkspaceState || state.hasLayers;
+  if (name === "map_appearance") return state.hasAppearance !== false;
   return true;
 }
 
@@ -209,6 +216,7 @@ export function gatingCacheKey(state: ToolGatingState): string {
     state.hasFields,
     state.hasCharts,
     state.hasLayers,
+    state.hasAppearance !== false,
   ]
     .map((v) => (typeof v === "boolean" ? (v ? "1" : "0") : v))
     .join(":");
@@ -218,15 +226,143 @@ export function gatingCacheKey(state: ToolGatingState): string {
   return `${flags}|${serverKey}`;
 }
 
-export function allChatToolSpecs(): ToolSpecEntry[] {
+const refSchema = { type: "string", minLength: 1, maxLength: 100 };
+const boundsSchema = {
+  type: "array",
+  items: { type: "number" },
+  minItems: 4,
+  maxItems: 4,
+};
+
+const annotationItemSchema = objectSchema(
+  {
+    coordinates: positionSchema,
+    label: { type: "string", minLength: 1, maxLength: 120 },
+    title: { type: "string", minLength: 1, maxLength: 120 },
+    name: { type: "string", minLength: 1, maxLength: 120 },
+    note: { type: "string", maxLength: 300 },
+    color: colorSchema,
+  },
+  ["coordinates"],
+);
+
+export const browserMapInteractionSpecs: ToolSpecEntry[] = [
+  [
+    "map_camera",
+    "Control the map camera directly without creating a dummy layer. Use action:'fit' with bounds, layer, or result; action:'fly_to' with center [lon,lat] and optional zoom; or action:'overview' to frame loaded maps or drawings.",
+    objectSchema(
+      {
+        action: { enum: ["fit", "fly_to", "overview"] },
+        result: refSchema,
+        layer: refSchema,
+        bounds: boundsSchema,
+        center: positionSchema,
+        zoom: { type: "number", minimum: 0, maximum: 20 },
+        scope: { enum: ["maps", "drawings", "all"] },
+      },
+      ["action"],
+    ),
+  ],
+  [
+    "map_annotate",
+    "Add storytelling map annotations without raw GeoJSON boilerplate: callout pins (kind:'pin'), numbered sequence stops (kind:'stops'), or geodesic distance/bearing rulers (kind:'ruler'). Set fit:true to frame immediately.",
+    objectSchema(
+      {
+        kind: { enum: ["pin", "stops", "ruler"] },
+        title: { type: "string", minLength: 1, maxLength: 80 },
+        color: colorSchema,
+        fit: { type: "boolean" },
+        coordinates: positionSchema,
+        label: { type: "string", minLength: 1, maxLength: 120 },
+        note: { type: "string", maxLength: 300 },
+        items: { type: "array", items: annotationItemSchema, minItems: 1, maxItems: 50 },
+        stops: { type: "array", items: annotationItemSchema, minItems: 1, maxItems: 50 },
+        connect: { type: "boolean" },
+        from: positionSchema,
+        to: positionSchema,
+        points: { type: "array", items: positionSchema, minItems: 2, maxItems: 50 },
+      },
+      ["kind"],
+    ),
+  ],
+  [
+    "map_appearance",
+    "Toggle base map display layers (land, water, roads, railways, buildings, peaks, boundaries, labels, coverageOutlines), switch theme ('dark', 'light', 'system'), or reset:true to restore defaults.",
+    objectSchema(
+      {
+        layers: objectSchema(
+          {
+            land: { type: "boolean" },
+            water: { type: "boolean" },
+            roads: { type: "boolean" },
+            railways: { type: "boolean" },
+            buildings: { type: "boolean" },
+            peaks: { type: "boolean" },
+            boundaries: { type: "boolean" },
+            labels: { type: "boolean" },
+            coverageOutlines: { type: "boolean" },
+          },
+          [],
+        ),
+        theme: { enum: ["dark", "light", "system"] },
+        reset: { type: "boolean" },
+      },
+      [],
+    ),
+  ],
+  [
+    "map_export",
+    "Generate a downloadable GeoJSON, CSV, or GPX file card inside chat from a cached result or drawn layer.",
+    objectSchema(
+      {
+        format: { enum: ["geojson", "csv", "gpx"] },
+        result: refSchema,
+        layer: refSchema,
+        title: { type: "string", minLength: 1, maxLength: 80 },
+      },
+      ["format"],
+    ),
+  ],
+];
+
+function augmentMapDrawSpec(spec: ToolSpecEntry): ToolSpecEntry {
+  const [name, description, parameters] = spec;
+  if (name !== "map_draw") return spec;
+  const props = (parameters as { properties?: Record<string, unknown> }).properties;
+  if (!props || "fit" in props) return spec;
   return [
-    ...chatSpecs,
+    name,
+    description + " Pass fit:true to frame the map to the new drawing in the same call.",
+    {
+      ...parameters,
+      properties: {
+        ...props,
+        fit: {
+          type: "boolean",
+          description: "Frame the map camera to this drawing immediately.",
+        },
+      },
+    },
+  ];
+}
+
+export function allChatToolSpecs(): ToolSpecEntry[] {
+  const baseSpecs: ToolSpecEntry[] = [
+    ...chatSpecs.map(augmentMapDrawSpec),
     ...imageSpecs,
     ...waypointSpecs,
     sheetRowsSpec,
     ...automaticSceneSpecs,
     ...sceneSpecs,
   ];
+  const seen = new Set(baseSpecs.map(([name]) => name));
+  for (const spec of browserMapInteractionSpecs) {
+    if (!seen.has(spec[0])) {
+      baseSpecs.push(spec);
+      seen.add(spec[0]);
+    }
+  }
+  return baseSpecs;
 }
 
 export function filterChatToolSpecs(

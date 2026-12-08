@@ -29,13 +29,18 @@ import { ChatInsights } from "./insights";
 import { ChatLayers } from "./layers";
 import { ChatRecipes } from "./recipes";
 import { sheetRowsSpec, type ChatSheet } from "./spreadsheet";
-import { buildChatContext } from "./tool-context";
+import {
+  boundsFromPinnedScope,
+  buildChatContext,
+  type PinnedScope,
+} from "./tool-context";
 import {
   buildGatedToolDefinitions,
   deriveToolGatingState,
   gatingCacheKey,
 } from "./tool-gating";
 import {
+  createDocumentAppearanceController,
   executeAcquisitionTool,
   executeDeviceRoutingTool,
   executeGeocodeTool,
@@ -44,6 +49,8 @@ import {
   executeRouteWaypointsTool,
   executeRunCodeTool,
   type AttachedImageEntry,
+  type ExportArtifact,
+  type MapAppearanceController,
   type ToolHandlerEnv,
 } from "./tool-handlers";
 import { waypointSpecs, type WaypointProgress } from "./waypoints";
@@ -69,11 +76,22 @@ const WORKSPACE_STATE_TOOLS = new Set([
   "run_code",
 ]);
 
+const SERIAL_BROWSER_TOOLS = new Set([
+  "map_camera",
+  "map_annotate",
+  "map_appearance",
+  "map_export",
+]);
+
 export class ChatTools implements AgentTools {
   private screenshots = new Map<string, string>();
+  private exports = new Map<string, ExportArtifact>();
   latestScreenshot?: { id: string; url: string };
   screenshotPixels(id: string) {
     return this.screenshots.get(id);
+  }
+  exportArtifact(id: string) {
+    return this.exports.get(id);
   }
   readonly images = new Map<string, AttachedImageEntry>();
   attachImage(info: ImageInfo, pixels: ScanPixels) {
@@ -99,6 +117,13 @@ export class ChatTools implements AgentTools {
   private hasWorkspaceState = false;
   private activeFields = new Set<string>();
   selectedBounds?: [number, number, number, number];
+  pinnedScope?: PinnedScope;
+  readonly appearance?: MapAppearanceController;
+
+  setPinnedScope(scope?: PinnedScope) {
+    this.pinnedScope = scope;
+    this.selectedBounds = boundsFromPinnedScope(scope);
+  }
 
   constructor(
     readonly map: WorkspaceMap,
@@ -108,7 +133,9 @@ export class ChatTools implements AgentTools {
     readonly onTransfer?: (event: ReadEvent) => void,
     readonly acquisition?: BrowserAcquisition,
     remotes?: Array<RemoteOperations | undefined>,
+    appearance: MapAppearanceController | undefined = createDocumentAppearanceController(),
   ) {
+    this.appearance = appearance;
     this.data = new ChatDataClient(readers, offline, onTransfer, remotes);
     this.activity = new ChatActivity(map);
     this.layers = new ChatLayers(map);
@@ -169,6 +196,10 @@ export class ChatTools implements AgentTools {
     );
   }
 
+  isParallelSafe(name: string): boolean {
+    return !SERIAL_BROWSER_TOOLS.has(name);
+  }
+
   context() {
     return buildChatContext({
       mode: this.mode,
@@ -176,6 +207,7 @@ export class ChatTools implements AgentTools {
       serverIndex: this.data.serverIndex,
       map: this.map,
       selectedBounds: this.selectedBounds,
+      pinnedScope: this.pinnedScope,
       offline: this.offline(),
       enabledPurposes: this.enabled(),
       sheets: this.sheets,
@@ -201,6 +233,7 @@ export class ChatTools implements AgentTools {
       hasFields: this.activeFields.size > 0,
       hasCharts: this.insights.getSnapshot().charts.length > 0,
       hasLayers: this.layers.getSnapshot().length > 0,
+      hasAppearance: Boolean(this.appearance),
       serverSupportedTools: this.data.server?.supportedTools,
     });
   }
@@ -273,8 +306,10 @@ export class ChatTools implements AgentTools {
       code: this.code,
       router: this.router,
       acquisition: this.acquisition,
+      appearance: this.appearance,
       images: this.images,
       screenshots: this.screenshots,
+      exports: this.exports,
       setLatestScreenshot: (entry) => {
         this.latestScreenshot = entry;
       },
@@ -427,6 +462,10 @@ export class ChatTools implements AgentTools {
     } else if (
       name === "map_screenshot" ||
       name === "map_draw" ||
+      name === "map_annotate" ||
+      name === "map_camera" ||
+      name === "map_appearance" ||
+      name === "map_export" ||
       name === "map_style" ||
       name === "map_undo" ||
       name === "map_view"
@@ -491,8 +530,18 @@ export class ChatTools implements AgentTools {
     };
   }
 
+  private clearExports() {
+    for (const item of this.exports.values()) {
+      if (item.url && typeof URL !== "undefined") {
+        URL.revokeObjectURL(item.url);
+      }
+    }
+    this.exports.clear();
+  }
+
   async clear(signal: AbortSignal) {
     this.screenshots.clear();
+    this.clearExports();
     this.latestScreenshot = undefined;
     this.sheets.clear();
     this.images.clear();
@@ -509,6 +558,7 @@ export class ChatTools implements AgentTools {
 
   destroy() {
     this.screenshots.clear();
+    this.clearExports();
     this.latestScreenshot = undefined;
     this.sheets.clear();
     this.images.clear();

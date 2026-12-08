@@ -20,10 +20,13 @@ import {
 export interface InspectedFeature {
   id?: string | number;
   layer: string;
+  layerId?: string;
+  color?: string;
   result?: string;
   properties: Feature["properties"];
   geometryType: string;
   provenance?: Record<string, unknown>;
+  coordinates?: [number, number];
 }
 export interface ChatLayer {
   id: string;
@@ -32,6 +35,7 @@ export interface ChatLayer {
   color: string;
   style: DrawingStyle;
   legend: LegendEntry[];
+  visible: boolean;
   result?: string;
   collection: FeatureCollection;
   provenance?: Record<string, unknown>;
@@ -131,6 +135,7 @@ export class ChatLayers {
   private remove: () => void;
   private listeners = new Set<() => void>();
   private cachedKey = "";
+  private hitCtx: CanvasRenderingContext2D | null = null;
   private projectedFeatures = new WeakMap<Feature, ProjectedChatGeometry>();
   private layerMercatorBounds = new WeakMap<
     ChatLayer,
@@ -143,6 +148,11 @@ export class ChatLayers {
     area: boolean;
     point: boolean;
     color: string;
+    screenBounds: [number, number, number, number];
+    annotationKind?: string;
+    arrowHead?: { x: number; y: number; angle: number };
+    pointCenters?: Array<[number, number]>;
+    pointRadius: number;
   }> = [];
   private labels: Array<{
     x: number;
@@ -153,9 +163,17 @@ export class ChatLayers {
     color: string;
     size: number;
     badge: boolean;
+    pill: boolean;
     radius: number;
     labelColor: string;
   }> = [];
+
+  private getHitContext(): CanvasRenderingContext2D | null {
+    if (this.hitCtx) return this.hitCtx;
+    if (typeof document === "undefined") return null;
+    this.hitCtx = document.createElement("canvas").getContext("2d");
+    return this.hitCtx;
+  }
 
   private getProjected(feature: Feature): ProjectedChatGeometry {
     let cached = this.projectedFeatures.get(feature);
@@ -189,6 +207,7 @@ export class ChatLayers {
           // Pad viewport bounds so markers/strokes near edges aren't prematurely culled.
           const view = cameraBounds(camera, 24);
           for (const layer of this.values) {
+            if (!layer.visible) continue;
             const lb = this.getLayerWorldBounds(layer);
             if (
               lb &&
@@ -211,27 +230,63 @@ export class ChatLayers {
                 continue;
               }
               const visual = featureStyle(f, layer.color, layer.style);
+              const annotationKind =
+                typeof f.properties?._annotationKind === "string"
+                  ? f.properties._annotationKind
+                  : undefined;
               const path = new Path2D();
               const anchors: Array<[number, number]> = [];
-              const extent = [Infinity, Infinity, -Infinity, -Infinity];
+              const pointCenters: Array<[number, number]> = [];
+              const screenExtent: [number, number, number, number] = [
+                Infinity,
+                Infinity,
+                -Infinity,
+                -Infinity,
+              ];
+              let arrowHead: { x: number; y: number; angle: number } | undefined;
+              const expandScreen = (x: number, y: number, pad = 0) => {
+                if (x - pad < screenExtent[0]) screenExtent[0] = x - pad;
+                if (y - pad < screenExtent[1]) screenExtent[1] = y - pad;
+                if (x + pad > screenExtent[2]) screenExtent[2] = x + pad;
+                if (y + pad > screenExtent[3]) screenExtent[3] = y + pad;
+              };
+              const radius =
+                annotationKind === "pin"
+                  ? Math.max(visual.radius, 7)
+                  : visual.radius;
               for (let i = 0; i < proj.dots.length; i += 2) {
                 const [x, y] = screen([proj.dots[i]!, proj.dots[i + 1]!]);
                 anchors.push([x, y]);
-                path.moveTo(x + visual.radius, y);
-                path.arc(x, y, visual.radius, 0, Math.PI * 2);
+                pointCenters.push([x, y]);
+                expandScreen(x, y, radius + 4);
+                path.moveTo(x + radius, y);
+                path.arc(x, y, radius, 0, Math.PI * 2);
               }
               for (const ring of proj.rings) {
                 const pts = ring.points;
+                let prevX = 0;
+                let prevY = 0;
                 for (let i = 0; i < pts.length; i += 2) {
                   const [x, y] = screen([pts[i]!, pts[i + 1]!]);
-                  if (visual.label) {
-                    if (x < extent[0]!) extent[0] = x;
-                    if (y < extent[1]!) extent[1] = y;
-                    if (x > extent[2]!) extent[2] = x;
-                    if (y > extent[3]!) extent[3] = y;
+                  expandScreen(x, y, 6);
+                  if (i) {
+                    path.lineTo(x, y);
+                    if (
+                      annotationKind === "ruler" &&
+                      i === pts.length - 2 &&
+                      Math.hypot(x - prevX, y - prevY) > 4
+                    ) {
+                      arrowHead = {
+                        x,
+                        y,
+                        angle: Math.atan2(y - prevY, x - prevX),
+                      };
+                    }
+                  } else {
+                    path.moveTo(x, y);
                   }
-                  if (i) path.lineTo(x, y);
-                  else path.moveTo(x, y);
+                  prevX = x;
+                  prevY = y;
                 }
                 if (ring.closed) path.closePath();
               }
@@ -242,25 +297,37 @@ export class ChatLayers {
                 area: proj.area,
                 point: proj.point,
                 color: visual.color,
+                screenBounds: screenExtent,
+                annotationKind,
+                arrowHead,
+                pointCenters: pointCenters.length ? pointCenters : undefined,
+                pointRadius: radius,
               });
               if (visual.label) {
-                if (!anchors.length && Number.isFinite(extent[0]))
+                if (!anchors.length && Number.isFinite(screenExtent[0]))
                   anchors.push([
-                    (extent[0]! + extent[2]!) / 2,
-                    (extent[1]! + extent[3]!) / 2,
+                    (screenExtent[0] + screenExtent[2]) / 2,
+                    (screenExtent[1] + screenExtent[3]) / 2,
                   ]);
                 const size = layer.style.labelSize ?? 12;
                 ctx.font = `600 ${size}px "Avenir Next", sans-serif`;
                 const badge =
                   proj.point && layer.style.labelPlacement === "center";
+                const pill =
+                  !badge &&
+                  (annotationKind === "pin" || annotationKind === "ruler");
                 const textWidth = ctx.measureText(visual.label).width;
-                const radius = Math.max(
-                  visual.radius,
+                const badgeRadius = Math.max(
+                  radius,
                   size * 0.7,
                   textWidth / 2 + 5,
                 );
-                const halfWidth = badge ? radius : textWidth / 2 + 4;
-                const halfHeight = badge ? radius : size * 0.65 + 3;
+                const halfWidth = badge
+                  ? badgeRadius
+                  : textWidth / 2 + (pill ? 8 : 4);
+                const halfHeight = badge
+                  ? badgeRadius
+                  : size * 0.65 + (pill ? 5 : 3);
                 for (const [ax, ay] of anchors) {
                   if (
                     ax < 0 ||
@@ -271,7 +338,9 @@ export class ChatLayers {
                     continue;
                   const baseY =
                     ay -
-                    (proj.point && !badge ? visual.radius + halfHeight + 5 : 0);
+                    (proj.point && !badge
+                      ? radius + halfHeight + (pill ? 8 : 5)
+                      : 0);
                   // Nearby tour stops keep their real coordinates; labels may move with leader lines.
                   const place = occupied.place(
                     ax,
@@ -291,11 +360,57 @@ export class ChatLayers {
                     color: visual.color,
                     size,
                     badge,
-                    radius,
+                    pill,
+                    radius: badgeRadius,
                     labelColor:
                       layer.style.labelColor ??
-                      (badge ? contrastingInk(visual.color) : "#263c33"),
+                      (badge || pill
+                        ? contrastingInk(visual.color)
+                        : "#263c33"),
                   });
+                }
+              }
+              if (
+                annotationKind === "stop" &&
+                typeof f.properties?._stopCaption === "string" &&
+                f.properties._stopCaption.trim() &&
+                anchors.length
+              ) {
+                const caption = f.properties._stopCaption.trim();
+                const capSize = Math.max(10, (layer.style.labelSize ?? 12) - 1);
+                ctx.font = `600 ${capSize}px "Avenir Next", sans-serif`;
+                const capHalfW = ctx.measureText(caption).width / 2 + 7;
+                const capHalfH = capSize * 0.65 + 4;
+                const [ax, ay] = anchors[0]!;
+                if (
+                  ax >= 0 &&
+                  ay >= 0 &&
+                  ax <= camera.width &&
+                  ay <= camera.height
+                ) {
+                  const place = occupied.place(
+                    ax,
+                    ay - Math.max(radius, 12) - capHalfH - 6,
+                    capHalfW,
+                    capHalfH,
+                    camera.width,
+                    camera.height,
+                  );
+                  if (place) {
+                    this.labels.push({
+                      x: place[0],
+                      y: place[1],
+                      ax,
+                      ay,
+                      text: caption,
+                      color: visual.color,
+                      size: capSize,
+                      badge: false,
+                      pill: true,
+                      radius: 0,
+                      labelColor: contrastingInk(visual.color),
+                    });
+                  }
                 }
               }
             }
@@ -303,10 +418,90 @@ export class ChatLayers {
         }
         ctx.lineJoin = "round";
         ctx.lineCap = "round";
-        for (const { layer, path, area, point, color } of this.paths) {
+        for (const entry of this.paths) {
+          const {
+            layer,
+            path,
+            area,
+            point,
+            color,
+            annotationKind,
+            arrowHead,
+            pointCenters,
+            pointRadius,
+          } = entry;
           ctx.fillStyle = color;
           ctx.strokeStyle = color;
-          ctx.lineWidth = layer.style.strokeWidth ?? (area ? 1.5 : 3.5);
+          const lineWidth = layer.style.strokeWidth ?? (area ? 1.5 : 3.5);
+          if (annotationKind === "ruler") {
+            ctx.save();
+            ctx.setLineDash([7, 5]);
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = lineWidth + 3;
+            ctx.globalAlpha = 0.85;
+            ctx.stroke(path);
+            ctx.strokeStyle = color;
+            ctx.lineWidth = lineWidth;
+            ctx.globalAlpha = 1;
+            ctx.stroke(path);
+            ctx.setLineDash([]);
+            if (arrowHead) {
+              const size = Math.max(8, lineWidth * 3.2);
+              ctx.beginPath();
+              ctx.moveTo(arrowHead.x, arrowHead.y);
+              ctx.lineTo(
+                arrowHead.x - size * Math.cos(arrowHead.angle - 0.45),
+                arrowHead.y - size * Math.sin(arrowHead.angle - 0.45),
+              );
+              ctx.lineTo(
+                arrowHead.x - size * Math.cos(arrowHead.angle + 0.45),
+                arrowHead.y - size * Math.sin(arrowHead.angle + 0.45),
+              );
+              ctx.closePath();
+              ctx.fillStyle = color;
+              ctx.fill();
+              ctx.strokeStyle = "#ffffff";
+              ctx.lineWidth = 1.5;
+              ctx.stroke();
+            }
+            ctx.restore();
+            continue;
+          }
+          if (annotationKind === "stop-connector") {
+            ctx.save();
+            ctx.setLineDash([6, 5]);
+            ctx.strokeStyle = color;
+            ctx.lineWidth = Math.max(2, lineWidth * 0.7);
+            ctx.globalAlpha = 0.72;
+            ctx.stroke(path);
+            ctx.restore();
+            continue;
+          }
+          if (annotationKind === "pin" && pointCenters?.length) {
+            ctx.save();
+            for (const [px, py] of pointCenters) {
+              ctx.beginPath();
+              ctx.arc(px, py, pointRadius + 3.5, 0, Math.PI * 2);
+              ctx.fillStyle = color;
+              ctx.globalAlpha = 0.22;
+              ctx.fill();
+              ctx.globalAlpha = 1;
+              ctx.beginPath();
+              ctx.arc(px, py, pointRadius, 0, Math.PI * 2);
+              ctx.fillStyle = color;
+              ctx.fill();
+              ctx.strokeStyle = "#ffffff";
+              ctx.lineWidth = 2.5;
+              ctx.stroke();
+              ctx.beginPath();
+              ctx.arc(px, py, Math.max(2.2, pointRadius * 0.34), 0, Math.PI * 2);
+              ctx.fillStyle = "#ffffff";
+              ctx.fill();
+            }
+            ctx.restore();
+            continue;
+          }
+          ctx.lineWidth = lineWidth;
           if (area || point) {
             ctx.globalAlpha = layer.style.fillOpacity ?? (point ? 0.9 : 0.27);
             ctx.fill(path, "evenodd");
@@ -336,11 +531,31 @@ export class ChatLayers {
             ctx.strokeStyle = "#fffdf5";
             ctx.lineWidth = 2;
             ctx.stroke();
+          } else if (l.pill) {
+            ctx.font = `600 ${l.size}px "Avenir Next", sans-serif`;
+            const w = ctx.measureText(l.text).width + 14;
+            const h = l.size + 8;
+            const rx = l.x - w / 2;
+            const ry = l.y - h / 2;
+            const r = Math.min(8, h / 2);
+            ctx.beginPath();
+            if (typeof ctx.roundRect === "function") {
+              ctx.roundRect(rx, ry, w, h, r);
+            } else {
+              ctx.rect(rx, ry, w, h);
+            }
+            ctx.fillStyle = l.color;
+            ctx.fill();
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 1.75;
+            ctx.stroke();
           }
           ctx.font = `600 ${l.size}px "Avenir Next", sans-serif`;
-          ctx.lineWidth = l.badge ? 2 : 4;
-          ctx.strokeStyle = l.badge ? l.color : contrastingInk(l.labelColor);
-          ctx.strokeText(l.text, l.x, l.y);
+          if (!l.pill) {
+            ctx.lineWidth = l.badge ? 2 : 4;
+            ctx.strokeStyle = l.badge ? l.color : contrastingInk(l.labelColor);
+            ctx.strokeText(l.text, l.x, l.y);
+          }
           ctx.fillStyle = l.labelColor;
           ctx.fillText(l.text, l.x, l.y);
         }
@@ -377,6 +592,7 @@ export class ChatLayers {
       color,
       style: structuredClone(style),
       legend: structuredClone(legend),
+      visible: true,
       result,
       collection: structuredClone(fc),
       provenance: provenance ? structuredClone(provenance) : undefined,
@@ -386,8 +602,41 @@ export class ChatLayers {
     this.changed();
     return this.describe(layer);
   }
+  getLayer(id: string): ChatLayer | undefined {
+    return this.values.find((l) => l.id === id);
+  }
+  setVisible(id: string, visible: boolean) {
+    const old = this.values.find((l) => l.id === id);
+    if (!old) throw new Error("Unknown drawing layer");
+    if (old.visible === visible) return { layer: id, visible };
+    this.values = this.values.map((l) =>
+      l.id === id ? { ...l, visible } : l,
+    );
+    this.changed();
+    return { layer: id, visible };
+  }
+  toggleVisible(id: string) {
+    const old = this.values.find((l) => l.id === id);
+    if (!old) throw new Error("Unknown drawing layer");
+    return this.setVisible(id, !old.visible);
+  }
+  boundsOfVisible(): [number, number, number, number] | null {
+    let minLon = Infinity;
+    let minLat = Infinity;
+    let maxLon = -Infinity;
+    let maxLat = -Infinity;
+    for (const l of this.values) {
+      if (!l.visible || !l.bounds) continue;
+      if (l.bounds[0] < minLon) minLon = l.bounds[0];
+      if (l.bounds[1] < minLat) minLat = l.bounds[1];
+      if (l.bounds[2] > maxLon) maxLon = l.bounds[2];
+      if (l.bounds[3] > maxLat) maxLat = l.bounds[3];
+    }
+    return Number.isFinite(minLon) ? [minLon, minLat, maxLon, maxLat] : null;
+  }
   private describe(layer: ChatLayer) {
-    const { id, title, count, result, bounds, color, style, legend } = layer;
+    const { id, title, count, result, bounds, color, style, legend, visible } =
+      layer;
     return {
       layer: id,
       title,
@@ -397,6 +646,7 @@ export class ChatLayers {
       color,
       style,
       legend,
+      visible,
       labels:
         "Screen labels declutter when dense; displaced point labels have leader lines. Polygon/line anchors use screen bounds, not entrances.",
     };
@@ -430,12 +680,57 @@ export class ChatLayers {
     this.changed();
     return this.describe(layer);
   }
-  inspect(point: [number, number]): InspectedFeature | null {
-    const ctx = document.createElement("canvas").getContext("2d")!;
-    const [x, y] = worldProjector(this.map.camera)(project(...point));
+  inspectScreen(
+    x: number,
+    y: number,
+    coordinates?: [number, number],
+  ): InspectedFeature | null {
+    if (!this.paths.length) return null;
+    const ctx = this.getHitContext();
+    if (!ctx) return null;
     for (let i = this.paths.length - 1; i >= 0; i--) {
-      const { path, feature, layer, area, point: marker } = this.paths[i]!;
-      ctx.lineWidth = Math.max(8, layer.style.strokeWidth ?? 3.5);
+      const {
+        path,
+        feature,
+        layer,
+        area,
+        point: marker,
+        color,
+        screenBounds,
+        pointCenters,
+        pointRadius,
+      } = this.paths[i]!;
+      if (!layer.visible) continue;
+      const hitPad = Math.max(8, layer.style.strokeWidth ?? 3.5);
+      if (
+        x < screenBounds[0] - hitPad ||
+        x > screenBounds[2] + hitPad ||
+        y < screenBounds[1] - hitPad ||
+        y > screenBounds[3] + hitPad
+      ) {
+        continue;
+      }
+      if (pointCenters?.length) {
+        const hitRadius = Math.max(10, pointRadius + 4);
+        if (
+          pointCenters.some(
+            ([px, py]) => Math.hypot(x - px, y - py) <= hitRadius,
+          )
+        ) {
+          return {
+            id: feature.id,
+            layer: layer.title,
+            layerId: layer.id,
+            color,
+            result: layer.result,
+            properties: feature.properties,
+            geometryType: feature.geometry.type,
+            provenance: layer.provenance,
+            coordinates,
+          };
+        }
+      }
+      ctx.lineWidth = Math.max(10, (layer.style.strokeWidth ?? 3.5) + 4);
       if (
         ((area || marker) && ctx.isPointInPath(path, x, y, "evenodd")) ||
         ctx.isPointInStroke(path, x, y)
@@ -443,13 +738,20 @@ export class ChatLayers {
         return {
           id: feature.id,
           layer: layer.title,
+          layerId: layer.id,
+          color,
           result: layer.result,
           properties: feature.properties,
           geometryType: feature.geometry.type,
           provenance: layer.provenance,
+          coordinates,
         };
     }
     return null;
+  }
+  inspect(point: [number, number]): InspectedFeature | null {
+    const [x, y] = worldProjector(this.map.camera)(project(...point));
+    return this.inspectScreen(x, y, point);
   }
   undo(id = this.values.at(-1)?.id) {
     if (!id || !this.values.some((v) => v.id === id))

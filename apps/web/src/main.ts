@@ -35,7 +35,13 @@ import { ReachabilityControls } from "./reachability";
 import { BrowserBlockStore } from "../../../packages/format/src/store";
 const blockStore =
   typeof indexedDB !== "undefined" ? new BrowserBlockStore() : undefined;
-import { StyleControls } from "./style";
+import { StyleControls, isDarkStyle } from "./style";
+import { MIDNIGHT, PAPER } from "../../../packages/renderer/src/style";
+import type {
+  BaseDisplayLayerKey,
+  MapAppearancePatch,
+  MapAppearanceState,
+} from "./chat/tool-handlers";
 import {
   fetchServerProfile,
   renderServerProfile,
@@ -1445,6 +1451,132 @@ function setLayers() {
   saveLayers();
   world?.refresh();
 }
+function readAppearanceState(): MapAppearanceState {
+  const active = new Set<string>(selectedLayers());
+  const placeOn = Boolean(document.getElementById("place-labels") && el<HTMLInputElement>("place-labels").checked);
+  const streetOn = Boolean(document.getElementById("street-labels") && el<HTMLInputElement>("street-labels").checked);
+  const poiOn = Boolean(document.getElementById("poi-labels") && el<HTMLInputElement>("poi-labels").checked);
+  const coverageInput = document.getElementById("composition-coverage") as HTMLInputElement | null;
+  const boundaryInputs = [
+    ...document.querySelectorAll<HTMLLabelElement>("#composition-sources label"),
+  ]
+    .filter((label) => label.textContent?.includes("Administrative borders"))
+    .map((label) => label.querySelector<HTMLInputElement>('input[type="checkbox"]'))
+    .filter((input): input is HTMLInputElement => Boolean(input));
+  return {
+    layers: {
+      land: active.has("land"),
+      water: active.has("water"),
+      roads: active.has("roads"),
+      railways: active.has("railways"),
+      buildings: active.has("buildings"),
+      peaks: active.has("peaks"),
+      boundaries: boundaryInputs.length ? boundaryInputs.some((i) => i.checked) : true,
+      labels: placeOn || streetOn || poiOn,
+      coverageOutlines: coverageInput ? coverageInput.checked : false,
+    },
+    theme:
+      appearance.mode === "auto"
+        ? "system"
+        : isDarkStyle(appearance.style)
+          ? "dark"
+          : "light",
+    styleName: appearance.style.name,
+  };
+}
+document.addEventListener("atlas-chat-appearance", (event) => {
+  const detail = (
+    event as CustomEvent<{
+      patch?: MapAppearancePatch;
+      result?: MapAppearanceState;
+      error?: string;
+    }>
+  ).detail;
+  if (!detail?.patch) return;
+  try {
+    const patch = detail.patch;
+    const setMask = (layer: MapLayer, checked: boolean) => {
+      const input = document.querySelector<HTMLInputElement>(
+        `[data-mask="${LAYER_MASKS[layer]}"]`,
+      );
+      if (input && !input.disabled) input.checked = checked;
+    };
+    const setCoverage = (checked: boolean) => {
+      const coverageInput = document.getElementById(
+        "composition-coverage",
+      ) as HTMLInputElement | null;
+      if (coverageInput) {
+        coverageInput.checked = checked;
+        coverageInput.dispatchEvent(new Event("change"));
+      } else if (map instanceof CompositionMap) {
+        map.coverage = checked;
+        map.invalidate();
+      }
+    };
+    const setBoundaries = (checked: boolean) => {
+      for (const label of document.querySelectorAll<HTMLLabelElement>(
+        "#composition-sources label",
+      )) {
+        if (!label.textContent?.includes("Administrative borders")) continue;
+        const input = label.querySelector<HTMLInputElement>(
+          'input[type="checkbox"]',
+        );
+        if (input && input.checked !== checked) {
+          input.checked = checked;
+          input.dispatchEvent(new Event("change"));
+        }
+      }
+    };
+    let layersDirty = false;
+    let labelsDirty = false;
+    if (patch.reset) {
+      for (const layer of MAP_LAYERS) setMask(layer, true);
+      layersDirty = true;
+      for (const id of ["place-labels", "street-labels", "poi-labels"]) {
+        const input = document.getElementById(id) as HTMLInputElement | null;
+        if (input && !input.disabled) input.checked = true;
+      }
+      labelsDirty = true;
+      setCoverage(true);
+      setBoundaries(true);
+      appearance.useSystemTheme();
+    }
+    if (patch.layers) {
+      for (const [key, value] of Object.entries(patch.layers) as Array<
+        [BaseDisplayLayerKey, boolean | undefined]
+      >) {
+        if (typeof value !== "boolean") continue;
+        if (MAP_LAYERS.includes(key as MapLayer)) {
+          setMask(key as MapLayer, value);
+          layersDirty = true;
+        } else if (key === "labels") {
+          for (const id of ["place-labels", "street-labels", "poi-labels"]) {
+            const input = document.getElementById(id) as HTMLInputElement | null;
+            if (input && !input.disabled) input.checked = value;
+          }
+          labelsDirty = true;
+        } else if (key === "coverageOutlines") {
+          setCoverage(value);
+        } else if (key === "boundaries") {
+          setBoundaries(value);
+        }
+      }
+    }
+    if (layersDirty) setLayers();
+    if (labelsDirty) setLabels();
+    if (patch.theme === "system") {
+      appearance.useSystemTheme();
+    } else if (patch.theme === "dark") {
+      appearance.load(MIDNIGHT, appearance.scene);
+    } else if (patch.theme === "light") {
+      appearance.load(PAPER, appearance.scene);
+    }
+    document.dispatchEvent(new Event("atlas-view-change"));
+    detail.result = readAppearanceState();
+  } catch (err) {
+    detail.error = err instanceof Error ? err.message : String(err);
+  }
+});
 el("zoom-in").onclick = () => map?.smoothZoom(1);
 el("zoom-out").onclick = () => map?.smoothZoom(-1);
 el("fit").onclick = () => map?.fit();

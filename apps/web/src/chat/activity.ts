@@ -23,11 +23,25 @@ export type ActivityStep = {
 const names: Record<string, string> = {
   search: "Find a place",
   reverse: "Identify a street",
+  inspect_location: "Inspect location",
   query_peaks: "Find highest peaks",
   workspace_prepare: "Prepare map data",
   workspace_query: "Select workspace features",
   object_search: "Search source objects",
+  object_query: "Query source objects",
+  result_inspect: "Inspect result",
+  result_transform: "Transform result",
+  spatial_op: "Run spatial operation",
+  field_op: "Run field operation",
+  chart_op: "Update chart",
+  recipe_op: "Run recipe",
+  image_op: "Process image",
+  acquisition_op: "Manage offline areas",
   map_draw: "Draw a result",
+  map_annotate: "Add map annotations",
+  map_camera: "Move the map view",
+  map_appearance: "Update map appearance",
+  map_export: "Prepare map export",
   run_code: "Calculate from saved results",
   route: "Find a route",
   geocode_addresses: "Locate addresses",
@@ -230,7 +244,27 @@ export class ChatActivity {
       a.layer,
       ...(Array.isArray(a.results) && a.results.length === 1 ? a.results : []),
     ].find((r) => this.refs.has(r));
-    const points = [a.point, a.start, a.end].filter(point);
+    const extraPoints: Point[] = [];
+    for (const candidate of [
+      a.point,
+      a.start,
+      a.end,
+      a.center,
+      a.coordinates,
+      a.from,
+      a.to,
+    ]) {
+      if (point(candidate)) extraPoints.push(candidate);
+    }
+    for (const list of [a.stops, a.items, a.points]) {
+      if (!Array.isArray(list)) continue;
+      for (const entry of list) {
+        if (extraPoints.length >= 10) break;
+        if (point(entry)) extraPoints.push(entry);
+        else if (point(entry?.coordinates)) extraPoints.push(entry.coordinates);
+      }
+    }
+    const points = extraPoints;
     const anchor = this.candidates.get(a.result + ":" + a.id);
     const footprint =
       tool === "street_pattern" &&
@@ -257,12 +291,20 @@ export class ChatActivity {
           ? a.query.slice(0, 100)
           : Array.isArray(a.families)
             ? a.families.join(", ")
-            : "",
+            : typeof a.title === "string"
+              ? a.title.slice(0, 100)
+              : typeof a.action === "string"
+                ? a.action
+                : typeof a.format === "string"
+                  ? a.format.toUpperCase()
+                  : typeof a.kind === "string"
+                    ? a.kind
+                    : "",
       footprint,
       status: "running",
       started: Date.now(),
     };
-    if (tool === "map_draw") this.clearPreview();
+    if (tool === "map_draw" || tool === "map_annotate") this.clearPreview();
     this.steps = [step, ...this.steps].slice(0, 24);
     this.changed();
     return step.id;

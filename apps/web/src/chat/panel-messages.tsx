@@ -7,6 +7,7 @@ import {
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { ChatMessage } from "../../../../packages/chat/src/agent";
+import type { ExportArtifact } from "./tool-handlers";
 
 export const formatDuration = (ms: number) =>
   ms < 1000
@@ -47,6 +48,10 @@ export const convertMessage = (m: ChatMessage): ThreadMessageLike => ({
 
 export const ScreenshotContext = createContext<
   ((id: string) => string | undefined) | undefined
+>(undefined);
+
+export const ExportContext = createContext<
+  ((id: string) => ExportArtifact | undefined) | undefined
 >(undefined);
 
 export const ProviderContext = createContext<string>("Model");
@@ -102,6 +107,7 @@ function ToolCall({
   artifact,
 }: ToolCallMessagePartProps) {
   const screenshotLookup = useContext(ScreenshotContext);
+  const exportLookup = useContext(ExportContext);
   let input: unknown = args;
   try {
     if (argsText) input = JSON.parse(argsText);
@@ -109,6 +115,10 @@ function ToolCall({
     input = argsText;
   }
   const r = result as any;
+  const exportItem =
+    toolName === "map_export" && !isError && r?.exportId
+      ? exportLookup?.(String(r.exportId))
+      : undefined;
   const a = artifact as
     | { elapsedMs?: number; progress?: string; startedAt?: string }
     | undefined;
@@ -122,46 +132,75 @@ function ToolCall({
     a?.elapsedMs ??
     (a?.startedAt ? Math.max(0, now - new Date(a.startedAt).getTime()) : 0);
   return (
-    <details className={"chat-tool" + (isError ? " chat-tool-error" : "")}>
-      <summary>
-        <span>
-          {result === undefined ? "◌" : isError ? "!" : "✓"}{" "}
-          <code>{toolName}</code>
-        </span>
-        <small>
-          {result === undefined ? "Working · " : ""}
-          {formatDuration(elapsed)}
-        </small>
-        {result === undefined && (
-          <span className="chat-tool-progress" role="status">
-            {a?.progress ?? "Preparing operation…"}
+    <>
+      <details className={"chat-tool" + (isError ? " chat-tool-error" : "")}>
+        <summary>
+          <span>
+            {result === undefined ? "◌" : isError ? "!" : "✓"}{" "}
+            <code>{toolName}</code>
           </span>
-        )}
-      </summary>
-      {result !== undefined && a?.progress && <p>{a.progress}</p>}
-      {r?.execution && (
-        <p className="chat-evidence">
-          {r.execution.side === "server" ? "Server" : "This device"} ·{" "}
-          {formatBytes(r.execution.sourceBytes ?? 0)} source reads
-          {r.execution.responseBytes > 0 && (
-            <> · {formatBytes(r.execution.responseBytes)} returned</>
+          <small>
+            {result === undefined ? "Working · " : ""}
+            {formatDuration(elapsed)}
+          </small>
+          {result === undefined && (
+            <span className="chat-tool-progress" role="status">
+              {a?.progress ?? "Preparing operation…"}
+            </span>
           )}
-        </p>
-      )}
-      {r?.count !== undefined && <p>{r.count.toLocaleString()} results</p>}
-      {r?.error && <p role="alert">{r.error}</p>}
-      {toolName === "map_screenshot" &&
-        r?.captureId &&
-        screenshotLookup?.(r.captureId) && (
-          <img
-            className="chat-map-screenshot"
-            src={screenshotLookup(r.captureId)}
-            alt="Map screenshot sent to Atlas"
-          />
+        </summary>
+        {result !== undefined && a?.progress && <p>{a.progress}</p>}
+        {r?.execution && (
+          <p className="chat-evidence">
+            {r.execution.side === "server" ? "Server" : "This device"} ·{" "}
+            {formatBytes(r.execution.sourceBytes ?? 0)} source reads
+            {r.execution.responseBytes > 0 && (
+              <> · {formatBytes(r.execution.responseBytes)} returned</>
+            )}
+          </p>
         )}
-      <TraceData title="Arguments" value={input} />
-      {result !== undefined && <TraceData title="Response" value={result} />}
-    </details>
+        {r?.count !== undefined && <p>{r.count.toLocaleString()} results</p>}
+        {r?.error && <p role="alert">{r.error}</p>}
+        {toolName === "map_screenshot" &&
+          r?.captureId &&
+          screenshotLookup?.(r.captureId) && (
+            <img
+              className="chat-map-screenshot"
+              src={screenshotLookup(r.captureId)}
+              alt="Map screenshot sent to Atlas"
+            />
+          )}
+        <TraceData title="Arguments" value={input} />
+        {result !== undefined && <TraceData title="Response" value={result} />}
+      </details>
+      {toolName === "map_export" && !isError && r?.filename && (
+        <div className="chat-export-card" role="region" aria-label="Map export download">
+          <div className="chat-export-meta">
+            <span className="chat-export-badge">
+              {String(r.format ?? "file").toUpperCase()}
+            </span>
+            <div className="chat-export-text">
+              <strong>{String(r.filename)}</strong>
+              <small>
+                {Number(r.featureCount ?? 0).toLocaleString()} features ·{" "}
+                {formatBytes(Number(r.bytes ?? 0))}
+              </small>
+            </div>
+          </div>
+          {exportItem?.url ? (
+            <a
+              className="chat-export-download"
+              href={exportItem.url}
+              download={exportItem.filename}
+            >
+              Download ↓
+            </a>
+          ) : (
+            <span className="chat-export-expired">Session export expired</span>
+          )}
+        </div>
+      )}
+    </>
   );
 }
 

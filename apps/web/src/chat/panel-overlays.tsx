@@ -1,6 +1,7 @@
+import { useEffect } from "react";
 import { createPortal } from "react-dom";
 import type { ActivityStep, ChatActivity } from "./activity";
-import type { ChatLayers } from "./layers";
+import type { ChatLayers, InspectedFeature } from "./layers";
 
 type LayerSnapshot = ReturnType<ChatLayers["getSnapshot"]>[number];
 
@@ -82,7 +83,7 @@ export function MapLegendPortal({
   container: HTMLElement | null;
   layers: LayerSnapshot[];
 }) {
-  const withLegends = layers.filter((l) => l.legend.length);
+  const withLegends = layers.filter((l) => l.visible && l.legend.length);
   if (!withLegends.length || !container) return null;
   return createPortal(
     <details
@@ -109,6 +110,138 @@ export function MapLegendPortal({
         ))}
       </div>
     </details>,
+    container,
+  );
+}
+
+function formatPropertyValue(value: unknown): string {
+  if (value == null) return "Unknown";
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+
+export function MapInspectorPortal({
+  container,
+  feature,
+  onClose,
+  onPinSpot,
+}: {
+  container: HTMLElement | null;
+  feature: InspectedFeature | null;
+  onClose: () => void;
+  onPinSpot?: (coordinates: [number, number]) => void;
+}) {
+  useEffect(() => {
+    if (!feature) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [feature, onClose]);
+
+  if (!feature || !container) return null;
+
+  const props = (feature.properties ?? {}) as Record<string, unknown>;
+  const title = String(
+    props.name || props.title || props.label || feature.id || "Drawn feature",
+  );
+  const rawTags =
+    props.tags && typeof props.tags === "object" && !Array.isArray(props.tags)
+      ? (props.tags as Record<string, unknown>)
+      : null;
+  const primaryEntries = Object.entries(props).filter(
+    ([key]) => !key.startsWith("_") && key !== "tags",
+  );
+  const tagEntries = rawTags ? Object.entries(rawTags) : [];
+
+  return createPortal(
+    <section
+      className="chat-map-inspector"
+      aria-label="Inspected map feature"
+    >
+      <header className="chat-map-inspector-head">
+        <div className="chat-map-inspector-title">
+          {feature.color && (
+            <i
+              className="chat-map-inspector-swatch"
+              style={{ background: feature.color }}
+              aria-hidden="true"
+            />
+          )}
+          <div>
+            <strong>{title}</strong>
+            <small>
+              {feature.geometryType} · {feature.layer}
+            </small>
+          </div>
+        </div>
+        <button
+          type="button"
+          className="chat-map-inspector-close"
+          aria-label="Close feature inspector"
+          onClick={onClose}
+        >
+          ×
+        </button>
+      </header>
+      <div className="chat-map-inspector-body">
+        {feature.coordinates && onPinSpot && (
+          <div className="chat-map-inspector-actions">
+            <span className="chat-coordinates">
+              {feature.coordinates[1].toFixed(5)},{" "}
+              {feature.coordinates[0].toFixed(5)}
+            </span>
+            <button
+              type="button"
+              onClick={() => onPinSpot(feature.coordinates!)}
+            >
+              Pin to chat
+            </button>
+          </div>
+        )}
+        {primaryEntries.length > 0 && (
+          <dl className="chat-map-inspector-dl">
+            {primaryEntries.map(([key, value]) => (
+              <div key={key}>
+                <dt>{key}</dt>
+                <dd>{formatPropertyValue(value)}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+        {tagEntries.length > 0 && (
+          <details className="chat-map-inspector-section" open>
+            <summary>
+              OSM tags <span>{tagEntries.length}</span>
+            </summary>
+            <dl className="chat-map-inspector-dl">
+              {tagEntries.map(([key, value]) => (
+                <div key={key}>
+                  <dt>{key}</dt>
+                  <dd>{formatPropertyValue(value)}</dd>
+                </div>
+              ))}
+            </dl>
+          </details>
+        )}
+        <details className="chat-map-inspector-section">
+          <summary>Provenance &amp; source evidence</summary>
+          <pre tabIndex={0}>
+            {JSON.stringify(
+              {
+                id: feature.id,
+                layer: feature.layer,
+                result: feature.result,
+                provenance: feature.provenance,
+              },
+              null,
+              2,
+            )}
+          </pre>
+        </details>
+      </div>
+    </section>,
     container,
   );
 }

@@ -1,8 +1,10 @@
+import type { Feature, FeatureCollection, Geometry, Position } from "geojson";
 import {
   collection,
   drawingBounds,
   type ResultMeta,
 } from "../../../../packages/chat/src/geometry";
+import { project } from "../../../../packages/format/src/index";
 import type { AtlasReader } from "../../../../packages/format/src/reader";
 import type { OperationInputs } from "../../../../packages/operations/src/index";
 import type { WorkspaceMap } from "../../../../packages/renderer/src/workspace-map";
@@ -30,6 +32,413 @@ export interface AttachedImageEntry {
   alignment?: Registration;
 }
 
+export type ExportFormat = "geojson" | "csv" | "gpx";
+
+export interface ExportPayload {
+  filename: string;
+  mimeType: string;
+  format: ExportFormat;
+  content: string;
+  bytes: number;
+  featureCount: number;
+}
+
+export interface ExportArtifact {
+  id: string;
+  url: string;
+  filename: string;
+  mimeType: string;
+  format: ExportFormat;
+  bytes: number;
+  featureCount: number;
+  title: string;
+}
+
+export const BASE_DISPLAY_LAYERS = [
+  "land",
+  "water",
+  "roads",
+  "railways",
+  "buildings",
+  "peaks",
+  "boundaries",
+  "labels",
+  "coverageOutlines",
+] as const;
+
+export type BaseDisplayLayerKey = (typeof BASE_DISPLAY_LAYERS)[number];
+
+export interface MapAppearancePatch {
+  layers?: Partial<Record<BaseDisplayLayerKey, boolean>>;
+  theme?: "dark" | "light" | "system";
+  reset?: boolean;
+}
+
+export interface MapAppearanceState {
+  layers: Record<BaseDisplayLayerKey, boolean>;
+  theme: "dark" | "light" | "system";
+  styleName: string;
+}
+
+export interface MapAppearanceController {
+  apply(patch: MapAppearancePatch): MapAppearanceState;
+  getState?(): MapAppearanceState;
+}
+
+export const CHAT_APPEARANCE_EVENT = "atlas-chat-appearance";
+
+export function createDocumentAppearanceController():
+  | MapAppearanceController
+  | undefined {
+  if (typeof document === "undefined" || typeof CustomEvent === "undefined") {
+    return undefined;
+  }
+  return {
+    apply(patch: MapAppearancePatch): MapAppearanceState {
+      const detail: {
+        patch: MapAppearancePatch;
+        result?: MapAppearanceState;
+        error?: string;
+      } = { patch };
+      document.dispatchEvent(
+        new CustomEvent(CHAT_APPEARANCE_EVENT, { detail }),
+      );
+      if (detail.error) throw new Error(detail.error);
+      if (!detail.result) {
+        throw new Error(
+          "Map appearance controls are not connected in this host.",
+        );
+      }
+      return detail.result;
+    },
+  };
+}
+
+function sanitizeExportBase(title?: string): string {
+  const slug = (title || "atlas-export")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+  return slug || "atlas-export";
+}
+
+function representativePosition(g: Geometry | null | undefined): [number, number] | null {
+  if (!g) return null;
+  switch (g.type) {
+    case "Point":
+      return [g.coordinates[0]!, g.coordinates[1]!];
+    case "MultiPoint":
+      return g.coordinates[0]
+        ? [g.coordinates[0][0]!, g.coordinates[0][1]!]
+        : null;
+    case "LineString": {
+      if (!g.coordinates.length) return null;
+      const mid = g.coordinates[Math.floor(g.coordinates.length / 2)]!;
+      return [mid[0]!, mid[1]!];
+    }
+    case "MultiLineString": {
+      const line = g.coordinates.find((l) => l.length > 0);
+      if (!line) return null;
+      const mid = line[Math.floor(line.length / 2)]!;
+      return [mid[0]!, mid[1]!];
+    }
+    case "Polygon": {
+      const ring = g.coordinates[0];
+      if (!ring?.length) return null;
+      let sumLon = 0;
+      let sumLat = 0;
+      const count = ring.length > 1 ? ring.length - 1 : ring.length;
+      for (let idx = 0; idx < count; idx++) {
+        sumLon += ring[idx]![0]!;
+        sumLat += ring[idx]![1]!;
+      }
+      return [sumLon / count, sumLat / count];
+    }
+    case "MultiPolygon": {
+      const ring = g.coordinates[0]?.[0];
+      if (!ring?.length) return null;
+      let sumLon = 0;
+      let sumLat = 0;
+      const count = ring.length > 1 ? ring.length - 1 : ring.length;
+      for (let idx = 0; idx < count; idx++) {
+        sumLon += ring[idx]![0]!;
+        sumLat += ring[idx]![1]!;
+      }
+      return [sumLon / count, sumLat / count];
+    }
+    case "GeometryCollection":
+      for (const child of g.geometries) {
+        const p = representativePosition(child);
+        if (p) return p;
+      }
+      return null;
+  }
+}
+
+function flattenFeatureProperties(
+  props: Feature["properties"],
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!props || typeof props !== "object") return out;
+  for (const [k, v] of Object.entries(props)) {
+    if (k.startsWith("_")) continue;
+    if (
+      k === "tags" &&
+      v &&
+      typeof v === "object" &&
+      !Array.isArray(v)
+    ) {
+      for (const [tk, tv] of Object.entries(v as Record<string, unknown>)) {
+        out[`tags.${tk}`] = tv;
+      }
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function escapeCsvCell(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  const raw =
+    typeof value === "object" ? JSON.stringify(value) : String(value);
+  return /[",\r\n]/.test(raw) ? `"${raw.replaceAll('"', '""')}"` : raw;
+}
+
+function escapeXml(value: unknown): string {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+function featureLabel(f: Feature, fallback: string): string {
+  const p = f.properties as Record<string, unknown> | null | undefined;
+  const candidate = p?.name ?? p?.title ?? p?.label ?? f.id;
+  return candidate != null && String(candidate).trim()
+    ? String(candidate).trim()
+    : fallback;
+}
+
+/**
+ * Serialize a GeoJSON FeatureCollection into GeoJSON, CSV, or GPX.
+ * Matches the packages/chat/src/export-formats.ts contract for clean integration.
+ */
+export function serializeFeaturesForExport(
+  fc: FeatureCollection,
+  format: ExportFormat,
+  title?: string,
+): ExportPayload {
+  const base = sanitizeExportBase(title);
+  const features = fc.features ?? [];
+  let content: string;
+  let mimeType: string;
+  let filename: string;
+
+  if (format === "geojson") {
+    content = JSON.stringify(fc, null, 2) + "\n";
+    mimeType = "application/geo+json";
+    filename = `${base}.geojson`;
+  } else if (format === "csv") {
+    const flattened = features.map((f) => flattenFeatureProperties(f.properties));
+    const keySet = new Set<string>();
+    for (const row of flattened) {
+      for (const k of Object.keys(row)) keySet.add(k);
+    }
+    const extraKeys = [...keySet];
+    const header = ["id", "geometry_type", "longitude", "latitude", ...extraKeys];
+    const lines = [header.map(escapeCsvCell).join(",")];
+    for (let idx = 0; idx < features.length; idx++) {
+      const f = features[idx]!;
+      const pos = representativePosition(f.geometry);
+      const flat = flattened[idx]!;
+      const row = [
+        f.id ?? "",
+        f.geometry?.type ?? "",
+        pos ? pos[0].toFixed(6) : "",
+        pos ? pos[1].toFixed(6) : "",
+        ...extraKeys.map((k) => flat[k]),
+      ];
+      lines.push(row.map(escapeCsvCell).join(","));
+    }
+    content = lines.join("\n") + "\n";
+    mimeType = "text/csv;charset=utf-8";
+    filename = `${base}.csv`;
+  } else {
+    const headerParts: string[] = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<gpx version="1.1" creator="Atlas" xmlns="http://www.topografix.com/GPX/1/1">',
+      `  <metadata><name>${escapeXml(title || "Atlas export")}</name></metadata>`,
+    ];
+    const wptParts: string[] = [];
+    const trkParts: string[] = [];
+    const emitSegment = (coords: Position[]) => {
+      trkParts.push("    <trkseg>");
+      for (const c of coords) {
+        if (!Array.isArray(c) || c.length < 2) continue;
+        trkParts.push(
+          `      <trkpt lat="${c[1]!.toFixed(6)}" lon="${c[0]!.toFixed(6)}"/>`,
+        );
+      }
+      trkParts.push("    </trkseg>");
+    };
+    for (let idx = 0; idx < features.length; idx++) {
+      const f = features[idx]!;
+      const g = f.geometry;
+      if (!g) continue;
+      const label = featureLabel(f, `Feature ${idx + 1}`);
+      const note =
+        typeof f.properties?.note === "string"
+          ? f.properties.note
+          : typeof f.properties?.category === "string"
+            ? f.properties.category
+            : undefined;
+      if (g.type === "Point") {
+        wptParts.push(
+          `  <wpt lat="${g.coordinates[1]!.toFixed(6)}" lon="${g.coordinates[0]!.toFixed(6)}">`,
+        );
+        wptParts.push(`    <name>${escapeXml(label)}</name>`);
+        if (note) wptParts.push(`    <desc>${escapeXml(note)}</desc>`);
+        wptParts.push("  </wpt>");
+      } else if (g.type === "MultiPoint") {
+        for (const pt of g.coordinates) {
+          wptParts.push(
+            `  <wpt lat="${pt[1]!.toFixed(6)}" lon="${pt[0]!.toFixed(6)}">`,
+          );
+          wptParts.push(`    <name>${escapeXml(label)}</name>`);
+          wptParts.push("  </wpt>");
+        }
+      } else if (g.type === "LineString") {
+        trkParts.push("  <trk>");
+        trkParts.push(`    <name>${escapeXml(label)}</name>`);
+        emitSegment(g.coordinates);
+        trkParts.push("  </trk>");
+      } else if (g.type === "MultiLineString") {
+        trkParts.push("  <trk>");
+        trkParts.push(`    <name>${escapeXml(label)}</name>`);
+        for (const line of g.coordinates) emitSegment(line);
+        trkParts.push("  </trk>");
+      } else if (g.type === "Polygon" && g.coordinates[0]) {
+        trkParts.push("  <trk>");
+        trkParts.push(`    <name>${escapeXml(label)}</name>`);
+        emitSegment(g.coordinates[0]);
+        trkParts.push("  </trk>");
+      } else if (g.type === "MultiPolygon") {
+        trkParts.push("  <trk>");
+        trkParts.push(`    <name>${escapeXml(label)}</name>`);
+        for (const poly of g.coordinates) {
+          if (poly[0]) emitSegment(poly[0]);
+        }
+        trkParts.push("  </trk>");
+      }
+    }
+    content = [...headerParts, ...wptParts, ...trkParts, "</gpx>\n"].join("\n");
+    mimeType = "application/gpx+xml";
+    filename = `${base}.gpx`;
+  }
+
+  return {
+    filename,
+    mimeType,
+    format,
+    content,
+    bytes: new TextEncoder().encode(content).byteLength,
+    featureCount: features.length,
+  };
+}
+
+export function triggerBrowserDownload(payload: ExportPayload) {
+  const url = URL.createObjectURL(
+    new Blob([payload.content], { type: payload.mimeType }),
+  );
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = payload.filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+const EARTH_RADIUS_M = 6_371_008.8;
+const COMPASS_16 = [
+  "N",
+  "NNE",
+  "NE",
+  "ENE",
+  "E",
+  "ESE",
+  "SE",
+  "SSE",
+  "S",
+  "SSW",
+  "SW",
+  "WSW",
+  "W",
+  "WNW",
+  "NW",
+  "NNW",
+] as const;
+
+export function geodesicDistanceMeters(
+  a: [number, number],
+  b: [number, number],
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const lat1 = toRad(a[1]);
+  const lat2 = toRad(b[1]);
+  const dLat = lat2 - lat1;
+  const dLon = toRad(b[0] - a[0]);
+  const sinLat = Math.sin(dLat / 2);
+  const sinLon = Math.sin(dLon / 2);
+  const h =
+    sinLat * sinLat + Math.cos(lat1) * Math.cos(lat2) * sinLon * sinLon;
+  return 2 * EARTH_RADIUS_M * Math.atan2(Math.sqrt(h), Math.sqrt(Math.max(0, 1 - h)));
+}
+
+export function initialBearingDegrees(
+  a: [number, number],
+  b: [number, number],
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const lat1 = toRad(a[1]);
+  const lat2 = toRad(b[1]);
+  const dLon = toRad(b[0] - a[0]);
+  const y = Math.sin(dLon) * Math.cos(lat2);
+  const x =
+    Math.cos(lat1) * Math.sin(lat2) -
+    Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon);
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
+export function compassDirection(bearingDegrees: number): string {
+  return COMPASS_16[Math.round(bearingDegrees / 22.5) % 16]!;
+}
+
+function formatDistanceLabel(meters: number): string {
+  if (meters < 1000) return `${Math.round(meters)} m`;
+  if (meters < 10_000) return `${(meters / 1000).toFixed(2)} km`;
+  return `${(meters / 1000).toFixed(1)} km`;
+}
+
+function isValidHexColor(value: unknown): value is string {
+  return typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value);
+}
+
+function isValidCoord(v: unknown): v is [number, number] {
+  return (
+    Array.isArray(v) &&
+    v.length === 2 &&
+    Number.isFinite(v[0]) &&
+    Number.isFinite(v[1]) &&
+    Math.abs(v[0] as number) <= 180 &&
+    Math.abs(v[1] as number) <= 85.1
+  );
+}
+
 export interface ToolHandlerEnv {
   mode: "device" | "server";
   map: WorkspaceMap;
@@ -39,8 +448,10 @@ export interface ToolHandlerEnv {
   code: CodeClient;
   router?: WorkerRouter;
   acquisition?: BrowserAcquisition;
+  appearance?: MapAppearanceController;
   images: Map<string, AttachedImageEntry>;
   screenshots: Map<string, string>;
+  exports?: Map<string, ExportArtifact>;
   setLatestScreenshot(entry: { id: string; url: string }): void;
   setRouterProgress(fn?: (text: string) => void): void;
   sourceBytes(): number;
@@ -344,7 +755,7 @@ export async function executeMapUiTool(
       ? await env.data.call("__resolve", { result: i.result }, signal)
       : { collection: i.geojson };
     signal.throwIfAborted();
-    return env.layers.add(
+    const added = env.layers.add(
       saved.collection,
       i.title,
       i.color,
@@ -353,6 +764,396 @@ export async function executeMapUiTool(
       i.legend ?? saved.meta?.legend,
       saved.meta,
     );
+    if (i.fit && added.bounds) {
+      env.layers.fitBounds(added.bounds);
+    }
+    return { ...added, ...(i.fit && added.bounds ? { fitted: true } : {}) };
+  }
+  if (name === "map_camera") {
+    signal.throwIfAborted();
+    const action = i.action as "fit" | "fly_to" | "overview";
+    if (action === "fly_to") {
+      if (!isValidCoord(i.center))
+        throw new Error("Provide valid center [longitude, latitude] for fly_to.");
+      env.map.center = project(i.center[0], i.center[1]);
+      if (typeof i.zoom === "number" && Number.isFinite(i.zoom)) {
+        env.map.zoom = Math.max(0, Math.min(20, i.zoom));
+      }
+      env.map.invalidate();
+      return {
+        action: "fly_to",
+        center: i.center,
+        zoom: env.map.zoom,
+        bounds: env.map.viewBounds(),
+      };
+    }
+    if (action === "overview") {
+      const scope = (i.scope as "maps" | "drawings" | "all" | undefined) ?? "maps";
+      const boxes: Array<[number, number, number, number]> = [];
+      if (scope === "maps" || scope === "all") {
+        for (const r of env.readers) {
+          const b = r.index?.manifest?.bounds;
+          if (b && b.length === 4) boxes.push(b);
+        }
+      }
+      if (scope === "drawings" || scope === "all" || !boxes.length) {
+        const db = env.layers.boundsOfVisible();
+        if (db) boxes.push(db);
+      }
+      if (boxes.length) {
+        const union: [number, number, number, number] = [
+          Math.min(...boxes.map((b) => b[0])),
+          Math.min(...boxes.map((b) => b[1])),
+          Math.max(...boxes.map((b) => b[2])),
+          Math.max(...boxes.map((b) => b[3])),
+        ];
+        env.layers.fitBounds(union);
+      } else {
+        env.map.fit();
+      }
+      return {
+        action: "overview",
+        scope,
+        zoom: env.map.zoom,
+        bounds: env.map.viewBounds(),
+      };
+    }
+    // action === "fit"
+    const provided = [Boolean(i.bounds), Boolean(i.layer), Boolean(i.result)].filter(
+      Boolean,
+    ).length;
+    if (provided !== 1)
+      throw new Error("Provide exactly one of bounds, layer, or result for map_camera fit.");
+    if (i.bounds) {
+      const b = i.bounds as [number, number, number, number];
+      if (
+        !Array.isArray(b) ||
+        b.length !== 4 ||
+        !b.every(Number.isFinite) ||
+        b[0] > b[2] ||
+        b[1] > b[3]
+      ) {
+        throw new Error("Invalid bounds [west, south, east, north].");
+      }
+      env.layers.fitBounds(b);
+      return {
+        action: "fit",
+        fitted: "bounds",
+        zoom: env.map.zoom,
+        bounds: env.map.viewBounds(),
+      };
+    }
+    if (i.layer) {
+      env.layers.fit(i.layer);
+      return {
+        action: "fit",
+        fitted: i.layer,
+        zoom: env.map.zoom,
+        bounds: env.map.viewBounds(),
+      };
+    }
+    const saved = await env.data.call("__resolve", { result: i.result }, signal);
+    signal.throwIfAborted();
+    env.layers.fitBounds(drawingBounds(saved.collection));
+    return {
+      action: "fit",
+      fitted: i.result,
+      zoom: env.map.zoom,
+      bounds: env.map.viewBounds(),
+    };
+  }
+  if (name === "map_annotate") {
+    signal.throwIfAborted();
+    const kind = i.kind as "pin" | "stops" | "ruler";
+    const defaultColor = isValidHexColor(i.color)
+      ? i.color
+      : kind === "ruler"
+        ? "#0f766e"
+        : kind === "stops"
+          ? "#6d28d9"
+          : "#c2410c";
+    const features: Feature[] = [];
+    let extra: Record<string, unknown> = {};
+    let style: Record<string, unknown> = {};
+    let defaultTitle = "Map annotation";
+
+    if (kind === "pin") {
+      const rawItems = Array.isArray(i.items)
+        ? i.items
+        : isValidCoord(i.coordinates)
+          ? [
+              {
+                coordinates: i.coordinates,
+                label: i.label ?? i.title ?? "Pin",
+                note: i.note,
+                color: i.color,
+              },
+            ]
+          : [];
+      if (!rawItems.length)
+        throw new Error("Provide coordinates or items for map_annotate pin.");
+      defaultTitle = i.title ?? (rawItems.length === 1 ? String(rawItems[0].label ?? "Pin") : `Pins (${rawItems.length})`);
+      for (let idx = 0; idx < rawItems.length; idx++) {
+        const item = rawItems[idx]!;
+        if (!isValidCoord(item.coordinates))
+          throw new Error(`Invalid coordinates for pin #${idx + 1}.`);
+        const label = String(item.label ?? item.title ?? `Pin ${idx + 1}`);
+        features.push({
+          type: "Feature",
+          id: `pin-${idx + 1}`,
+          geometry: { type: "Point", coordinates: item.coordinates },
+          properties: {
+            name: label,
+            label,
+            ...(item.note ? { note: String(item.note) } : {}),
+            ...(isValidHexColor(item.color) ? { color: item.color } : {}),
+            _annotationKind: "pin",
+          },
+        });
+      }
+      style = {
+        labelProperty: "label",
+        colorProperty: "color",
+        pointRadius: 7,
+        labelSize: 12,
+        labelPlacement: "above",
+      };
+    } else if (kind === "stops") {
+      const rawStops = Array.isArray(i.stops)
+        ? i.stops
+        : Array.isArray(i.items)
+          ? i.items
+          : [];
+      if (!rawStops.length)
+        throw new Error("Provide stops array for map_annotate stops.");
+      defaultTitle = i.title ?? `Story stops (${rawStops.length})`;
+      const coords: [number, number][] = [];
+      for (let idx = 0; idx < rawStops.length; idx++) {
+        const s = rawStops[idx]!;
+        if (!isValidCoord(s.coordinates))
+          throw new Error(`Invalid coordinates for stop #${idx + 1}.`);
+        coords.push(s.coordinates);
+      }
+      if (i.connect !== false && coords.length >= 2) {
+        features.push({
+          type: "Feature",
+          id: "stops-path",
+          geometry: { type: "LineString", coordinates: coords },
+          properties: {
+            name: `${defaultTitle} path`,
+            _annotationKind: "stop-connector",
+          },
+        });
+      }
+      for (let idx = 0; idx < rawStops.length; idx++) {
+        const s = rawStops[idx]!;
+        const caption = String(s.label ?? s.title ?? s.name ?? "").trim();
+        features.push({
+          type: "Feature",
+          id: `stop-${idx + 1}`,
+          geometry: { type: "Point", coordinates: s.coordinates },
+          properties: {
+            stop: idx + 1,
+            name: caption || `Stop ${idx + 1}`,
+            label: String(idx + 1),
+            ...(s.note ? { note: String(s.note) } : {}),
+            ...(isValidHexColor(s.color) ? { color: s.color } : {}),
+            _annotationKind: "stop",
+            ...(caption ? { _stopCaption: caption } : {}),
+          },
+        });
+      }
+      style = {
+        labelProperty: "label",
+        colorProperty: "color",
+        pointRadius: 12,
+        strokeWidth: 2.5,
+        labelSize: 12,
+        labelPlacement: "center",
+      };
+    } else if (kind === "ruler") {
+      const pts: [number, number][] = Array.isArray(i.points)
+        ? i.points
+        : isValidCoord(i.from) && isValidCoord(i.to)
+          ? [i.from, i.to]
+          : [];
+      if (pts.length < 2 || !pts.every(isValidCoord))
+        throw new Error("Provide valid from/to or points (>=2) for map_annotate ruler.");
+      let totalMeters = 0;
+      const segments: Array<{
+        from: [number, number];
+        to: [number, number];
+        distanceMeters: number;
+        bearingDegrees: number;
+        compass: string;
+      }> = [];
+      for (let idx = 0; idx < pts.length - 1; idx++) {
+        const a = pts[idx]!;
+        const b = pts[idx + 1]!;
+        const d = geodesicDistanceMeters(a, b);
+        const brg = initialBearingDegrees(a, b);
+        totalMeters += d;
+        segments.push({
+          from: a,
+          to: b,
+          distanceMeters: Math.round(d * 10) / 10,
+          bearingDegrees: Math.round(brg * 10) / 10,
+          compass: compassDirection(brg),
+        });
+      }
+      const overallBearing = initialBearingDegrees(pts[0]!, pts.at(-1)!);
+      const compass = compassDirection(overallBearing);
+      const distText = formatDistanceLabel(totalMeters);
+      const label = i.label
+        ? `${String(i.label)} · ${distText} · ${Math.round(overallBearing)}° ${compass}`
+        : `${distText} · ${Math.round(overallBearing)}° ${compass}`;
+      defaultTitle = i.title ?? `Ruler · ${distText}`;
+      features.push({
+        type: "Feature",
+        id: "ruler-line",
+        geometry: { type: "LineString", coordinates: pts },
+        properties: {
+          name: defaultTitle,
+          label,
+          distanceMeters: Math.round(totalMeters * 10) / 10,
+          distanceKm: Math.round((totalMeters / 1000) * 1000) / 1000,
+          bearingDegrees: Math.round(overallBearing * 10) / 10,
+          compass,
+          _annotationKind: "ruler",
+        },
+      });
+      features.push({
+        type: "Feature",
+        id: "ruler-start",
+        geometry: { type: "Point", coordinates: pts[0]! },
+        properties: {
+          name: "Ruler start",
+          role: "start",
+          _annotationKind: "ruler-end",
+        },
+      });
+      features.push({
+        type: "Feature",
+        id: "ruler-end",
+        geometry: { type: "Point", coordinates: pts.at(-1)! },
+        properties: {
+          name: "Ruler end",
+          role: "end",
+          distanceMeters: Math.round(totalMeters * 10) / 10,
+          bearingDegrees: Math.round(overallBearing * 10) / 10,
+          compass,
+          _annotationKind: "ruler-end",
+        },
+      });
+      style = {
+        labelProperty: "label",
+        pointRadius: 5,
+        strokeWidth: 3,
+        labelSize: 12,
+        labelPlacement: "above",
+      };
+      extra = {
+        distanceMeters: Math.round(totalMeters * 10) / 10,
+        distanceKm: Math.round((totalMeters / 1000) * 1000) / 1000,
+        bearingDegrees: Math.round(overallBearing * 10) / 10,
+        compass,
+        segments,
+      };
+    } else {
+      throw new Error(`Unsupported map_annotate kind: ${String(kind)}`);
+    }
+
+    const fc: FeatureCollection = { type: "FeatureCollection", features };
+    const added = env.layers.add(
+      fc,
+      String(i.title || defaultTitle).slice(0, 80),
+      defaultColor,
+      undefined,
+      style,
+      [],
+      { operation: "map_annotate", kind },
+    );
+    if (i.fit && added.bounds) {
+      env.layers.fitBounds(added.bounds);
+    }
+    return {
+      ...added,
+      kind,
+      ...extra,
+      ...(i.fit && added.bounds ? { fitted: true } : {}),
+    };
+  }
+  if (name === "map_appearance") {
+    signal.throwIfAborted();
+    if (!env.appearance) {
+      throw new Error("Map appearance controls are unavailable in this host.");
+    }
+    return env.appearance.apply({
+      layers: i.layers,
+      theme: i.theme,
+      reset: i.reset,
+    });
+  }
+  if (name === "map_export") {
+    signal.throwIfAborted();
+    const format = i.format as ExportFormat;
+    if (!["geojson", "csv", "gpx"].includes(format)) {
+      throw new Error("Export format must be 'geojson', 'csv', or 'gpx'.");
+    }
+    let fc: FeatureCollection;
+    let resolvedTitle = typeof i.title === "string" ? i.title.trim() : "";
+    if (i.layer) {
+      const layer =
+        env.layers.getLayer(i.layer) ??
+        env.layers
+          .getSnapshot()
+          .find((l) => l.title.toLowerCase() === String(i.layer).toLowerCase());
+      if (!layer) throw new Error("Unknown drawing layer");
+      fc = layer.collection;
+      if (!resolvedTitle) resolvedTitle = layer.title;
+    } else if (i.result) {
+      const saved = await env.data.call("__resolve", { result: i.result }, signal);
+      signal.throwIfAborted();
+      fc = saved.collection;
+      if (!resolvedTitle) resolvedTitle = String(i.result);
+    } else {
+      throw new Error("Provide either layer or result for map_export.");
+    }
+    const payload = serializeFeaturesForExport(fc, format, resolvedTitle || "Atlas export");
+    const exportId = crypto.randomUUID();
+    const url =
+      typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+        ? URL.createObjectURL(new Blob([payload.content], { type: payload.mimeType }))
+        : "";
+    if (env.exports) {
+      env.exports.set(exportId, {
+        id: exportId,
+        url,
+        filename: payload.filename,
+        mimeType: payload.mimeType,
+        format: payload.format,
+        bytes: payload.bytes,
+        featureCount: payload.featureCount,
+        title: resolvedTitle || payload.filename,
+      });
+      if (env.exports.size > 24) {
+        const oldestKey = env.exports.keys().next().value;
+        if (oldestKey) {
+          const old = env.exports.get(oldestKey);
+          if (old?.url) URL.revokeObjectURL(old.url);
+          env.exports.delete(oldestKey);
+        }
+      }
+    }
+    return {
+      exportId,
+      filename: payload.filename,
+      format: payload.format,
+      mimeType: payload.mimeType,
+      bytes: payload.bytes,
+      featureCount: payload.featureCount,
+      title: resolvedTitle || payload.filename,
+    };
   }
   if (name === "map_style") {
     const { layer, ...update } = i;
