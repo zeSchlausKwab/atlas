@@ -58,7 +58,10 @@ export class BorderDisplayWriter {
     // even a continent-sized polygon cannot produce an unbounded display block.
     for (const polygon of polygons)
       for (const ring of polygon) {
-        for (const line of simplifyBorder(ring, borderMinZoom(level) + 5)) {
+        for (const line of simplifyBorder(
+          ring,
+          Math.min(16, borderMinZoom(level) + 5),
+        )) {
           for (let at = 0; at < line.length - 1; at += 4095) {
             const part = line.slice(at, at + 4096);
             if (points + part.length > 4096) flush();

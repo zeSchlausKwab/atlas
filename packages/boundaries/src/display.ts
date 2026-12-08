@@ -23,7 +23,7 @@ export interface BorderCatalog {
   pages: BorderPage[];
 }
 export const borderMinZoom = (level: number) =>
-  level <= 2 ? 0 : level <= 4 ? 3 : level <= 6 ? 5 : level <= 8 ? 8 : 10;
+  level <= 2 ? 0 : level <= 4 ? 5 : level <= 6 ? 9 : level <= 8 ? 11 : 13;
 export const hasBorderDisplay = (r: AtlasReader) =>
   r.index.manifest.capabilities.includes("boundary-rendering");
 const boundsValid = (b: unknown): b is Bounds =>

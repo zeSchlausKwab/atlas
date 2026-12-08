@@ -2,6 +2,7 @@ import type { AtlasReader } from "../../format/src/reader";
 import {
   BORDER_ROOT,
   BORDER_PAGE_BYTES,
+  borderMinZoom,
   hasBorderDisplay,
   validateBorderCatalog,
   validateBorderPage,
@@ -104,10 +105,11 @@ export class BorderOverlay {
     {
       borders: ProjectedBorder[];
       bytes: number;
+      generation: number;
     }
   >();
   private wanted = new Map<string, BorderPage>();
-  private pending = new Set<string>();
+  private pending = new Map<string, number>();
   private failed = new Set<string>();
   private opening = false;
   private dead = false;
@@ -116,6 +118,7 @@ export class BorderOverlay {
   private detailZoom = -1;
   private window?: Bounds;
   private lastView?: Bounds;
+  private lastZoom = 0;
   private generation = 0;
   get loading() {
     return this.pending.size + Number(this.opening);
@@ -156,7 +159,10 @@ export class BorderOverlay {
     }
     if (!this.catalog) return;
     this.lastView = view;
-    const detailZoom = Math.ceil(zoom) - 1;
+    this.lastZoom = zoom;
+    // Bucket simplification by 2 zoom levels (simplifying for the top of the bucket)
+    // so borders stay sub-pixel sharp across integer zoom boundaries without constant reloads.
+    const detailZoom = Math.max(0, Math.floor(zoom / 2) * 2);
     const worldPixels = 256 * 2 ** zoom;
     const pixelArea =
       (view[2] - view[0]) * (view[3] - view[1]) * worldPixels ** 2;
@@ -172,12 +178,12 @@ export class BorderOverlay {
       this.window[3] >= view[3];
     if (detailZoom !== this.detailZoom || !windowContainsView) {
       this.detailZoom = detailZoom;
-      const dx = (view[2] - view[0]) / 4,
-        dy = (view[3] - view[1]) / 4;
+      const dx = (view[2] - view[0]) / 2,
+        dy = (view[3] - view[1]) / 2;
       this.window = [view[0] - dx, view[1] - dy, view[2] + dx, view[3] + dy];
+      // Stale-while-revalidate: bump generation so visible pages refresh smoothly in the
+      // background without wiping currently painted borders off the map.
       this.generation++;
-      this.cache.clear();
-      this.bytes = 0;
       for (const key of this.failed)
         if (key !== BORDER_ROOT) this.failed.delete(key);
     }
@@ -196,13 +202,19 @@ export class BorderOverlay {
   private pump() {
     if (this.dead) return;
     for (const [key, page] of this.wanted) {
-      if (this.pending.size >= 2) break;
-      if (this.cache.has(key) || this.pending.has(key) || this.failed.has(key))
+      if (this.pending.size >= 6) break;
+      const cached = this.cache.get(key);
+      if (cached && cached.generation === this.generation) continue;
+      if (
+        this.pending.get(key) === this.generation ||
+        this.pending.has(key) ||
+        this.failed.has(key)
+      )
         continue;
-      this.pending.add(key);
       const detailZoom = this.detailZoom;
       const generation = this.generation,
         window = this.window!;
+      this.pending.set(key, generation);
       void this.reader
         .block(key)
         .then((bytes) => {
@@ -221,12 +233,15 @@ export class BorderOverlay {
           const nw = unproject(window[0], window[1]),
             se = unproject(window[2], window[3]);
           const bounds: Bounds = [nw[0], se[1], se[0], nw[1]];
+          // Simplify at detailZoom + 2 (top of the 2-zoom bucket) so lines remain crisp
+          // throughout [detailZoom, detailZoom + 2).
+          const simplifyZoom = detailZoom + 2;
           const borders: ProjectedBorder[] = stored
             .filter((border) => overlaps(border.bbox, bounds))
             .map((border) => {
               const lines: ProjectedLine[] = clipBorderLines(
                 border.lines.flatMap((line) =>
-                  simplifyBorder(line, detailZoom),
+                  simplifyBorder(line, simplifyZoom),
                 ),
                 window,
               ).map((line) => {
@@ -261,19 +276,29 @@ export class BorderOverlay {
               ),
             0,
           );
+          const previous = this.cache.get(key);
+          const delta = size - (previous?.bytes ?? 0);
+          // Evict non-wanted entries first, then stale older-generation entries if still over budget.
           for (const [old, entry] of this.cache) {
-            if (this.bytes + size <= this.budget) break;
-            if (!this.wanted.has(old)) {
+            if (this.bytes + delta <= this.budget) break;
+            if (old !== key && !this.wanted.has(old)) {
               this.cache.delete(old);
               this.bytes -= entry.bytes;
             }
           }
-          if (this.bytes + size > this.budget)
+          for (const [old, entry] of this.cache) {
+            if (this.bytes + delta <= this.budget) break;
+            if (old !== key && entry.generation !== generation) {
+              this.cache.delete(old);
+              this.bytes -= entry.bytes;
+            }
+          }
+          if (this.bytes + delta > this.budget)
             throw new Error(
               "Administrative borders exceed the display memory budget. Zoom in to a smaller area.",
             );
-          this.cache.set(key, { borders, bytes: size });
-          this.bytes += size;
+          this.cache.set(key, { borders, bytes: size, generation });
+          this.bytes += delta;
         })
         .catch((e) => {
           if (!this.dead) {
@@ -282,7 +307,7 @@ export class BorderOverlay {
           }
         })
         .finally(() => {
-          this.pending.delete(key);
+          if (this.pending.get(key) === generation) this.pending.delete(key);
           if (!this.dead) {
             this.changed();
             this.pump();
@@ -296,10 +321,15 @@ export class BorderOverlay {
     ctx.lineCap = "round";
     const toScreen = worldProjector(camera);
     const cullView = this.lastView ?? cameraBounds(camera, 8);
+    const activeZoom = Number.isFinite(camera.zoom) ? camera.zoom : this.lastZoom;
     // Fine areas first, country outlines above them. Rings are stroked, never filled.
     const borders = [...this.wanted.keys()]
       .flatMap((k) => this.cache.get(k)?.borders ?? [])
-      .filter((b) => boxesOverlap(b.bounds, cullView))
+      .filter(
+        (b) =>
+          borderMinZoom(b.level) <= activeZoom &&
+          boxesOverlap(b.bounds, cullView),
+      )
       .sort((a, b) => b.level - a.level);
     for (const b of borders) {
       ctx.beginPath();
@@ -315,13 +345,17 @@ export class BorderOverlay {
       }
       if (!drewAny) continue;
       const country = b.level <= 2;
-      ctx.setLineDash(country ? [] : b.level <= 4 ? [6, 4] : [2, 3]);
-      ctx.globalAlpha = country ? 0.9 : 0.65;
+      const state = b.level <= 4;
+      const district = b.level <= 6;
+      ctx.setLineDash(
+        country ? [] : state ? [6, 4] : district ? [4, 4] : [2, 3],
+      );
+      ctx.globalAlpha = country ? 0.9 : state ? 0.6 : district ? 0.42 : 0.32;
       ctx.strokeStyle = style.labels.halo;
-      ctx.lineWidth = country ? 3.5 : 2.5;
+      ctx.lineWidth = country ? 3.5 : state ? 2.4 : district ? 1.8 : 1.4;
       ctx.stroke();
       ctx.strokeStyle = style.labels.color;
-      ctx.lineWidth = country ? 1.5 : 1;
+      ctx.lineWidth = country ? 1.5 : state ? 1.05 : district ? 0.85 : 0.7;
       ctx.stroke();
     }
     ctx.restore();

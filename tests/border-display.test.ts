@@ -110,8 +110,10 @@ test("borders are selective map reads; national, regional and local areas have s
     se = project(2, -2),
     view: [number, number, number, number] = [nw[0], nw[1], se[0], se[1]];
   expect(visibleBorderPages(c, view, 0).map((p) => p.level)).toEqual([2]);
-  expect(visibleBorderPages(c, view, 4).map((p) => p.level)).toEqual([2, 4]);
-  expect(visibleBorderPages(c, view, 8).map((p) => p.level)).toEqual([2, 4, 8]);
+  expect(visibleBorderPages(c, view, 4).map((p) => p.level)).toEqual([2]);
+  expect(visibleBorderPages(c, view, 5).map((p) => p.level)).toEqual([2, 4]);
+  expect(visibleBorderPages(c, view, 8.3).map((p) => p.level)).toEqual([2, 4]);
+  expect(visibleBorderPages(c, view, 11).map((p) => p.level)).toEqual([2, 4, 8]);
   for (const page of visibleBorderPages(c, view, 0)) {
     const borders = validateBorderPage(
       JSON.parse(new TextDecoder().decode(await r.block(page.key))),
@@ -280,7 +282,7 @@ test("disabled or disposed overlays do not fetch; late reads cannot restart them
 test("regional views retain screen-scale border detail and refine after zooming", async () => {
   const pages = Array.from({ length: 90 }, (_, i) => ({
     key: `boundary-display/16/0/${i}`,
-    level: 6,
+    level: 4,
     bbox: [i * 2, 0, i * 2 + 1, 1],
     count: 1,
   }));
@@ -309,7 +311,7 @@ test("regional views retain screen-scale border detail and refine after zooming"
       ];
       const bytes = encode({
         schema: "boundary-lines-v1",
-        borders: [{ id: key, level: 6, bbox: page.bbox, lines }],
+        borders: [{ id: key, level: 4, bbox: page.bbox, lines }],
       });
       rawBytes += bytes.length;
       return bytes;
@@ -355,16 +357,26 @@ test("regional views retain screen-scale border detail and refine after zooming"
   expect(reads).toBe(91);
   expect(rawBytes * 3).toBeGreaterThan(24 * 1024 ** 2);
   expect(errors).toEqual([]);
-  expect(vertices()).toBeLessThan(1000);
+  const regionalVerts = vertices();
+  expect(regionalVerts).toBeGreaterThan(0);
+  expect(regionalVerts).toBeLessThan(1000);
   const nw = project(-0.1, 1.1),
     se = project(1.1, -0.1);
   view = [nw[0], nw[1], se[0], se[1]];
   zoom = 14;
   overlay.update(view, zoom, true);
+  // Stale-while-revalidate: previous borders stay rendered immediately on zoom change (zero flicker)
+  expect(vertices()).toBeGreaterThan(0);
   await settle();
   expect(reads).toBe(92);
   expect(vertices()).toBeGreaterThan(1000);
   expect(errors).toEqual([]);
+  // Zooming across an integer boundary inside the same 2-zoom bucket (14.2 -> 15.4) triggers ZERO reloads!
+  zoom = 15.4;
+  overlay.update(view, zoom, true);
+  expect(overlay.loading).toBe(0);
+  expect(reads).toBe(92);
+  expect(vertices()).toBeGreaterThan(1000);
   const west = project(1.9, 1.1),
     east = project(3.1, -0.1);
   view = [west[0], west[1], east[0], east[1]];
