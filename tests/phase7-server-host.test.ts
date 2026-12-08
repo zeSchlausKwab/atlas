@@ -823,9 +823,9 @@ test("server cold-starts cleanly without a base .atlas, enforces admin auth, str
     expect(hostHtml).toContain("hc-auth-gate");
     expect(hostHtml).toContain("hc-signout-btn");
     expect((await fetch(`${baseUrl}/discovery`)).status).toBe(200);
-    // HTTP map delivery is disabled by default -> 403; once enabled, missing base map returns 404
-    expect((await fetch(`${baseUrl}/maps/demo.atlas`)).status).toBe(403);
-    const enableHttp = await fetch(`${baseUrl}/admin/fips`, {
+    // Classic HTTP/HTTPS web delivery is enabled by default -> missing base map returns 404.
+    expect((await fetch(`${baseUrl}/maps/demo.atlas`)).status).toBe(404);
+    const disableHttp = await fetch(`${baseUrl}/admin/https/config`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
@@ -833,9 +833,18 @@ test("server cold-starts cleanly without a base .atlas, enforces admin auth, str
       },
       body: JSON.stringify({
         enabled: false,
-        httpEnabled: true,
-        seedUrls: [],
-        relayUrls: [],
+      }),
+    });
+    expect(disableHttp.status).toBe(200);
+    expect((await fetch(`${baseUrl}/maps/demo.atlas`)).status).toBe(403);
+    const enableHttp = await fetch(`${baseUrl}/admin/https/config`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        enabled: true,
       }),
     });
     expect(enableHttp.status).toBe(200);

@@ -126,8 +126,10 @@ export function createMapsController(options: {
   configureDrawer: DrawerHandle;
   refreshPreparations: () => Promise<void>;
   getClientLinks: ClientLinksProvider;
+  getFipsNpub?: () => string;
 }) {
   const clientLinks = options.getClientLinks;
+  const getFipsNpub = options.getFipsNpub ?? (() => "");
   const selectedIds = new Set<string>();
   const policies = new Map<string, MapPolicyRecord>();
   let readyJobs: PreparationJob[] = [];
@@ -139,9 +141,12 @@ export function createMapsController(options: {
   const openHttpsEl = document.getElementById(
     "maps-open-https",
   ) as HTMLAnchorElement | null;
-  const openFipsEl = document.getElementById(
-    "maps-open-fips",
-  ) as HTMLAnchorElement | null;
+  const enableHttpsBtn = document.getElementById(
+    "maps-enable-https",
+  ) as HTMLButtonElement | null;
+  const copyFipsNpubBtn = document.getElementById(
+    "maps-copy-fips-npub",
+  ) as HTMLButtonElement | null;
   const jumpAnnouncementsBtn = document.getElementById(
     "maps-jump-announcements",
   );
@@ -164,17 +169,43 @@ export function createMapsController(options: {
     switchTab("server", "srv-announcements-card");
   });
 
+  enableHttpsBtn?.addEventListener("click", () => {
+    switchTab("server", "srv-https-card");
+  });
+
+  copyFipsNpubBtn?.addEventListener("click", async () => {
+    const npub = getFipsNpub().trim();
+    if (!npub) {
+      switchTab("server", "srv-fips-card");
+      return;
+    }
+    const ok = await copyToClipboard(npub);
+    if (ok) {
+      reportHostNotice(
+        `Copied ${npub.slice(0, 18)}… — paste into Earthly Mobile or native FIPS clients. Web browsers inspect maps over HTTPS.`,
+        "FIPS npub",
+      );
+    } else {
+      reportHostError("Could not copy FIPS npub to clipboard.", "FIPS npub");
+    }
+  });
+
   function updateTopLinks() {
     const links = clientLinks();
     const httpLink = links.find((l) => l.transport === "http");
-    const fipsLink = links.find((l) => l.transport === "fips");
     if (openHttpsEl) {
       openHttpsEl.hidden = !httpLink;
       if (httpLink) openHttpsEl.href = httpLink.url;
     }
-    if (openFipsEl) {
-      openFipsEl.hidden = !fipsLink;
-      if (fipsLink) openFipsEl.href = fipsLink.url;
+    if (enableHttpsBtn) {
+      enableHttpsBtn.hidden = Boolean(httpLink);
+    }
+    if (copyFipsNpubBtn) {
+      const npub = getFipsNpub().trim();
+      copyFipsNpubBtn.hidden = !npub;
+      if (npub) {
+        copyFipsNpubBtn.title = `Copy native FIPS npub (${npub}) for Earthly Mobile or native clients`;
+      }
     }
   }
 
@@ -587,20 +618,20 @@ export function createMapsController(options: {
     const inspectHttps = createEl(
       "a",
       "Inspect (HTTPS)",
-      "hc-btn hc-btn-secondary hc-btn-sm",
+      "hc-btn hc-btn-primary hc-btn-sm",
     );
     inspectHttps.dataset.action = "https";
     inspectHttps.target = "_blank";
     inspectHttps.rel = "noopener";
 
-    const openFips = createEl(
-      "a",
-      "Open (FIPS)",
+    const enableHttps = createEl(
+      "button",
+      "Enable HTTPS…",
       "hc-btn hc-btn-secondary hc-btn-sm",
     );
-    openFips.dataset.action = "fips";
-    openFips.target = "_blank";
-    openFips.rel = "noopener";
+    enableHttps.type = "button";
+    enableHttps.dataset.action = "enable-https";
+    enableHttps.hidden = true;
 
     const download = createEl(
       "a",
@@ -612,12 +643,12 @@ export function createMapsController(options: {
     const configure = createEl(
       "button",
       "Configure…",
-      "hc-btn hc-btn-primary hc-btn-sm",
+      "hc-btn hc-btn-secondary hc-btn-sm",
     );
     configure.type = "button";
     configure.dataset.action = "configure";
 
-    actions.append(inspectHttps, openFips, download, configure);
+    actions.append(inspectHttps, enableHttps, download, configure);
     card.append(top, metaStrip, actions);
     return card;
   }
@@ -679,19 +710,29 @@ export function createMapsController(options: {
 
     const links = clientLinks({ map: job.id });
     const httpLink = links.find((l) => l.transport === "http");
-    const fipsLink = links.find((l) => l.transport === "fips");
+    const canInspectHttps = Boolean(httpLink) && exposure === "fips+https";
 
     const inspectHttps = card.querySelector<HTMLAnchorElement>(
       '[data-action="https"]',
     )!;
-    inspectHttps.hidden = !httpLink;
-    if (httpLink) inspectHttps.href = httpLink.url;
+    inspectHttps.hidden = !canInspectHttps;
+    if (canInspectHttps && httpLink) inspectHttps.href = httpLink.url;
 
-    const openFips = card.querySelector<HTMLAnchorElement>(
-      '[data-action="fips"]',
+    const enableHttps = card.querySelector<HTMLButtonElement>(
+      '[data-action="enable-https"]',
     )!;
-    openFips.hidden = !fipsLink;
-    if (fipsLink) openFips.href = fipsLink.url;
+    enableHttps.hidden = canInspectHttps;
+    enableHttps.title = !httpLink
+      ? "Enable HTTPS delivery in Server & Delivery to inspect maps in a web browser"
+      : "Switch this map's exposure to FIPS + HTTPS to inspect in a web browser";
+    enableHttps.onclick = () => {
+      if (!httpLink) {
+        switchTab("server", "srv-https-card");
+      } else {
+        renderConfigureDrawer(job);
+        void options.configureDrawer.open();
+      }
+    };
 
     const download = card.querySelector<HTMLAnchorElement>(
       '[data-action="download"]',

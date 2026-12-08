@@ -35,6 +35,7 @@ import { installPostInteractionValidation } from "./host-validation";
 
 let booted = false;
 let latestConfig: HostConfigPayload | null = null;
+let latestFipsNpub = "";
 
 function setWorkspaceDisabled(disabled: boolean) {
   const workspace = document.getElementById("hc-workspace");
@@ -82,6 +83,11 @@ async function startHostConsole() {
     configureDrawer: shell.configureDrawer,
     refreshPreparations,
     getClientLinks: clientLinks,
+    getFipsNpub: () =>
+      latestFipsNpub ||
+      latestConfig?.discovery?.npub ||
+      latestConfig?.serverProfile?.npub ||
+      "",
   });
 
   const builder = createBuilderController({
@@ -99,8 +105,16 @@ async function startHostConsole() {
 
   const syncClientDelivery = async () => {
     try {
-      const cfg = await apiJson<HostConfigPayload>("/host-config.json");
+      const [cfg, fips] = await Promise.all([
+        apiJson<HostConfigPayload>("/host-config.json"),
+        apiJson<{ identity?: { fipsNpub?: string | null; npub?: string } }>(
+          "/admin/fips",
+        ).catch(() => null),
+      ]);
       latestConfig = cfg;
+      if (fips?.identity?.fipsNpub || fips?.identity?.npub) {
+        latestFipsNpub = fips.identity.fipsNpub || fips.identity.npub || "";
+      }
       if (cfg.discovery?.pubkey || cfg.discovery?.relays) {
         updateClientDiscovery(
           {
@@ -208,6 +222,7 @@ async function startHostConsole() {
     }
 
     await Promise.allSettled([
+      syncClientDelivery(),
       refreshPreparations(),
       maps.loadPolicies(),
       server.refreshIdentity(),

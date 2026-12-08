@@ -2,6 +2,7 @@ import initCompositionRenderer from "../../../packages/renderer/pkg/atlas_render
 import { ensureSpatialWasm } from "../../../packages/spatial/src/wasm";
 import {
   closeMapTransport,
+  formatTransportError,
   getPrivateAuthHeaders,
   WEB_DEFAULT,
 } from "./transport";
@@ -48,15 +49,33 @@ setupTabs();
 function el<T extends HTMLElement = HTMLElement>(id: string): T {
   return document.getElementById(id) as T;
 }
+let activeTransportMode: "fips" | "http" = "http";
 function error(message: string) {
+  const formatted = formatTransportError(message, activeTransportMode);
   const textNode = document.getElementById("error-text");
-  if (textNode) textNode.textContent = message;
-  else el("error").textContent = message;
+  if (textNode) textNode.textContent = formatted.text;
+  else el("error").textContent = formatted.text;
+  const switchBtn = document.getElementById(
+    "error-switch-https",
+  ) as HTMLButtonElement | null;
+  if (switchBtn) switchBtn.hidden = !formatted.suggestHttps;
   el("error").hidden = false;
 }
 document.getElementById("error-dismiss")?.addEventListener("click", () => {
   el("error").hidden = true;
 });
+document
+  .getElementById("error-switch-https")
+  ?.addEventListener("click", () => {
+    const next = new URL(location.href);
+    next.searchParams.set("transport", "http");
+    next.searchParams.delete("httpFallback");
+    if (!next.searchParams.has("server") && location.protocol.startsWith("http")) {
+      next.searchParams.delete("publisher");
+      next.searchParams.delete("relay");
+    }
+    location.assign(next.href);
+  });
 document.getElementById("pick-dismiss")?.addEventListener("click", () => {
   map?.cancelPicking?.();
 });
@@ -145,6 +164,7 @@ const connection = await clientConnection().catch((err) => {
   startupConfigFailed = true;
   return fallbackConnection(err);
 });
+activeTransportMode = connection.delivery.transport;
 let operations: OperationSession | undefined;
 let extractor: ExtractControls | undefined;
 import {

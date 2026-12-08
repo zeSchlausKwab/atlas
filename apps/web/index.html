@@ -309,10 +309,12 @@
                   <div class="composition-rule">
                     <label for="composition-transport">Map delivery</label>
                     <select id="composition-transport">
-                      <option value="fips">
-                        FIPS · verified peer delivery
+                      <option value="http">
+                        HTTPS · direct web delivery (recommended)
                       </option>
-                      <option value="http">HTTP · explicit alternative</option>
+                      <option value="fips">
+                        FIPS · peer mesh (native/bridge clients)
+                      </option>
                     </select>
                     <label
                       ><input
@@ -1613,14 +1615,24 @@
         <div class="map-banner-stack" aria-live="polite">
           <div id="error" class="error" role="alert" hidden>
             <span id="error-text"></span>
-            <button
-              id="error-dismiss"
-              type="button"
-              class="banner-dismiss"
-              aria-label="Dismiss error message"
-            >
-              ×
-            </button>
+            <div class="banner-actions">
+              <button
+                id="error-switch-https"
+                type="button"
+                class="banner-action"
+                hidden
+              >
+                Switch to HTTPS
+              </button>
+              <button
+                id="error-dismiss"
+                type="button"
+                class="banner-dismiss"
+                aria-label="Dismiss error message"
+              >
+                ×
+              </button>
+            </div>
           </div>
           <div id="pick-banner" class="pick-banner" hidden>
             <span id="pick-banner-text"

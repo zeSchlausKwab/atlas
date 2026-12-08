@@ -185,23 +185,29 @@
               <div class="hc-toolbar-actions">
                 <a
                   id="maps-open-https"
-                  class="hc-btn hc-btn-secondary"
+                  class="hc-btn hc-btn-primary"
                   href="/"
                   target="_blank"
                   rel="noopener"
                 >
                   Open Map · HTTPS ↗
                 </a>
-                <a
-                  id="maps-open-fips"
-                  class="hc-btn hc-btn-secondary"
-                  href="/"
-                  target="_blank"
-                  rel="noopener"
+                <button
+                  id="maps-enable-https"
+                  class="hc-btn hc-btn-primary"
+                  type="button"
                   hidden
                 >
-                  Open Map · FIPS ↗
-                </a>
+                  Enable HTTPS…
+                </button>
+                <button
+                  id="maps-copy-fips-npub"
+                  class="hc-btn hc-btn-secondary"
+                  type="button"
+                  title="Copy this server's native FIPS npub for Earthly Mobile or native clients"
+                >
+                  Copy FIPS npub
+                </button>
                 <button
                   id="maps-jump-announcements"
                   class="hc-btn hc-btn-ghost"
@@ -211,7 +217,7 @@
                 </button>
                 <button
                   id="maps-combine-btn"
-                  class="hc-btn hc-btn-primary"
+                  class="hc-btn hc-btn-secondary"
                   type="button"
                   disabled
                 >

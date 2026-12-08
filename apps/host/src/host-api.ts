@@ -347,7 +347,7 @@ export interface PreparationsPayload {
 export interface HostConfigPayload {
   clientUrl?: string;
   serverProfile?: ServerProfile;
-  discovery?: { pubkey?: string; relays?: string[] };
+  discovery?: { pubkey?: string; npub?: string; relays?: string[] };
   delivery?: { fips?: boolean; http?: boolean };
   administration?: {
     allowed?: boolean;

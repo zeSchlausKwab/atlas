@@ -244,9 +244,9 @@ export class HttpsDeliveryManager {
     await mkdir(options.dataDir, { recursive: true });
     const configPath = join(options.dataDir, "https-config.json");
     const envPublicUrl = process.env.ATLAS_PUBLIC_URL?.trim() || "";
-    const envEnabled =
-      process.env.ATLAS_HTTP_DELIVERY === "1" ||
-      (process.env.ATLAS_HTTP_DELIVERY !== "0" && Boolean(envPublicUrl));
+    // Web consumers stream .atlas maps over classic HTTPS/HTTP by default
+    // unless explicitly disabled via ATLAS_HTTP_DELIVERY=0.
+    const envEnabled = process.env.ATLAS_HTTP_DELIVERY !== "0";
     let normalizedEnvUrl = "";
     if (envPublicUrl) {
       try {

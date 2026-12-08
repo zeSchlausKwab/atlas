@@ -699,4 +699,30 @@ describe("Decluttered Client Markup, Connection & Diagnostics Disclosure & Dark 
     expect(serverProfileSrc).not.toContain("innerHTML");
     expect(workbenchSrc).not.toContain("innerHTML");
   });
+
+  test("HTTPS is the primary web transport option and browser FIPS fetch errors translate with a Switch to HTTPS action", async () => {
+    const { formatTransportError } = await import("../apps/web/src/transport");
+    const html = readFileSync(resolve(ROOT, "apps/web/index.html"), "utf8");
+    const selectMatch = html.match(
+      /<select id="composition-transport">([\s\S]*?)<\/select>/,
+    );
+    expect(selectMatch).not.toBeNull();
+    const httpPos = selectMatch![1]!.indexOf('value="http"');
+    const fipsPos = selectMatch![1]!.indexOf('value="fips"');
+    expect(httpPos).toBeGreaterThan(-1);
+    expect(fipsPos).toBeGreaterThan(httpPos);
+    expect(html).toContain('id="error-switch-https"');
+
+    const translated = formatTransportError(
+      "TypeError: Hashtree network fetch failed (AggregateError: TCP/FIPS blob availability is uncertain)",
+      "fips",
+    );
+    expect(translated.suggestHttps).toBe(true);
+    expect(translated.text).toContain("Native FIPS mesh streaming");
+    expect(translated.text).toContain("HTTPS");
+
+    const passthrough = formatTransportError("Map not found (HTTP 404)", "http");
+    expect(passthrough.suggestHttps).toBe(false);
+    expect(passthrough.text).toBe("Map not found (HTTP 404)");
+  });
 });

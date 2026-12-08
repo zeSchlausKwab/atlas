@@ -210,6 +210,23 @@ const sourcePolicies = new WeakMap<RemoteSource, DeliveryChoice>();
 export const sourceDelivery = (source: RemoteSource) =>
   sourcePolicies.get(source) ?? FIPS_DEFAULT;
 
+export function formatTransportError(
+  message: string,
+  transport: "fips" | "http",
+): { text: string; suggestHttps: boolean } {
+  const isFipsFetchFailure =
+    /Hashtree network fetch failed|TCP\/FIPS blob availability is uncertain|No provider for the selected Hashtree transport|FIPS peer .* unavailable/i.test(
+      message,
+    );
+  if (transport === "fips" && isFipsFetchFailure) {
+    return {
+      text: "Native FIPS mesh streaming (atlas-peer) is for native apps like Earthly Mobile via npub. Web browsers inspect and stream .atlas maps over classic HTTPS.",
+      suggestHttps: true,
+    };
+  }
+  return { text: message, suggestHttps: false };
+}
+
 export function deliveryChoice(
   query: URLSearchParams,
   configured?: string,
