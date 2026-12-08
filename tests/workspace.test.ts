@@ -557,3 +557,141 @@ test("interactive policy enforces safe memory caps (256 MiB) instead of Infinity
     reader.dispose();
   }
 });
+
+test("multi-revision compositions ignore unrelated maps, resolve overlapping revisions by priority, and still reject split cross-revision seams", async () => {
+  const { encodePackage } = await import("../packages/format/src/writer");
+  const { AtlasReader, FileSource } = await import(
+    "../packages/format/src/reader"
+  );
+  const { ChatDataRuntime } = await import("../packages/chat/src/data");
+
+  // 1. Primary rev A map covering taskBounds ([16, 48, 16.02, 48.02]) with height=18
+  const revA = await workspaceFixture(taskBounds, "18");
+  // 2. Geometry-only rev B map (no featureKinds/locations) covering the same area
+  const geomOnlyBytes = await encodePackage(
+    {
+      format: "atlas",
+      version: 1,
+      name: "Geometry shard (rev B)",
+      source: {
+        url: "planet-geom",
+        sha256: "b".repeat(64),
+        attribution: "Synthetic test data",
+      },
+      bounds: taskBounds,
+      minZoom: 0,
+      maxZoom: 16,
+      features: 0,
+      places: [],
+      peaks: 0,
+      featureKinds: [],
+      tileLayers: ["buildings"],
+      capabilities: ["vector-rendering"],
+      limitations: [],
+    },
+    [
+      {
+        key: "tile/buildings/0/0/0",
+        z: 0,
+        x: 0,
+        y: 0,
+        bytes: new Uint8Array([0, 0, 0, 0]),
+      },
+    ],
+    { paged: true },
+  );
+  const geomOnly = await new AtlasReader(
+    new FileSource(new Blob([geomOnlyBytes])),
+  ).open();
+  // 3. Distant rev C map (non-overlapping bounds [11, 48, 12, 49])
+  const distantRevC = await workspaceFixture([11, 48, 12, 49], "25");
+  distantRevC.reader.index.manifest.source.sha256 = "c".repeat(64);
+  // 4. Overlapping rev D map covering taskBounds with height=23
+  const overlapRevD = await workspaceFixture(taskBounds, "23");
+  overlapRevD.reader.index.manifest.source.sha256 = "d".repeat(64);
+  // 5. Partial rev E map covering only west half [16, 48, 16.012, 48.02]
+  const partialWestRevE = await workspaceFixture([16, 48, 16.012, 48.02], "30");
+  partialWestRevE.reader.index.manifest.source.sha256 = "e".repeat(64);
+  // 6. Partial rev F map covering only east half [16.008, 48, 16.02, 48.02]
+  const partialEastRevF = await workspaceFixture([16.008, 48, 16.02, 48.02], "31");
+  partialEastRevF.reader.index.manifest.source.sha256 = "f".repeat(64);
+
+  try {
+    // A. Unrelated geometry-only + distant different-revision maps do NOT block prepare
+    const chat = new ChatDataRuntime(
+      [revA.reader, geomOnly, distantRevC.reader],
+      "interactive",
+    );
+    try {
+      const prepared = await chat.invoke(
+        "workspace_prepare",
+        { bounds: taskBounds, families: ["buildings"] },
+        new AbortController().signal,
+      );
+      expect(prepared.coverage.status).toBe("complete");
+      expect(prepared.snapshots).toEqual([revA.reader.index.manifest.snapshot]);
+      expect(prepared.coverage.omittedSources).toHaveLength(2);
+      expect(prepared.records).toBe(1);
+    } finally {
+      chat.clear();
+    }
+
+    // B. Overlapping different-revision maps resolve deterministically by caller priority ("top source wins")
+    const wAD = new AtlasWorkspace([revA.reader, overlapRevD.reader]);
+    try {
+      const p = await wAD.prepare({ bounds: taskBounds, families: ["buildings"] });
+      expect(p.snapshots).toEqual([revA.reader.index.manifest.snapshot]);
+      expect(p.coverage.omittedSources).toEqual([
+        overlapRevD.reader.index.manifest.snapshot,
+      ]);
+      const q = wAD.query({ workspace: p.workspace });
+      expect(wAD.result(q.result, 0, 5, ["heightMeters"]).rows[0]!.heightMeters).toBe(
+        18,
+      );
+    } finally {
+      wAD.clear();
+    }
+
+    const wDA = new AtlasWorkspace([overlapRevD.reader, revA.reader]);
+    try {
+      const p = await wDA.prepare({ bounds: taskBounds, families: ["buildings"] });
+      expect(p.snapshots).toEqual([overlapRevD.reader.index.manifest.snapshot]);
+      const q = wDA.query({ workspace: p.workspace });
+      expect(wDA.result(q.result, 0, 5, ["heightMeters"]).rows[0]!.heightMeters).toBe(
+        23,
+      );
+    } finally {
+      wDA.clear();
+    }
+
+    // C. Higher-priority partial revision does NOT beat lower-priority complete revision for wider bounds
+    const wEA = new AtlasWorkspace([partialWestRevE.reader, revA.reader]);
+    try {
+      const p = await wEA.prepare({ bounds: taskBounds, families: ["buildings"] });
+      expect(p.coverage.status).toBe("complete");
+      expect(p.snapshots).toEqual([revA.reader.index.manifest.snapshot]);
+    } finally {
+      wEA.clear();
+    }
+
+    // D. Irreconcilable cross-revision seam (west rev E + east rev F) STILL throws conflicting_data
+    const wEF = new AtlasWorkspace([
+      partialWestRevE.reader,
+      partialEastRevF.reader,
+    ]);
+    try {
+      await expect(
+        wEF.prepare({ bounds: taskBounds, families: ["buildings"] }),
+      ).rejects.toMatchObject({ code: "conflicting_data" });
+    } finally {
+      wEF.clear();
+    }
+  } finally {
+    revA.reader.dispose();
+    geomOnly.dispose();
+    distantRevC.reader.dispose();
+    overlapRevD.reader.dispose();
+    partialWestRevE.reader.dispose();
+    partialEastRevF.reader.dispose();
+  }
+});

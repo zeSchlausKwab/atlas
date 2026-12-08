@@ -244,6 +244,11 @@ export class DecodedCache {
     if (mapped) return this.groups[mapped.domain].get(mapped.storeKey);
     return this.groups[d].get(key);
   }
+  hasKey(key: string): boolean {
+    const mapped = this.keyToStore.get(key);
+    if (mapped) return this.groups[mapped.domain].has(mapped.storeKey);
+    return this.groups[cacheDomainForKey(key)].has(key);
+  }
   has(key: string, hash?: string): boolean {
     const d = cacheDomainForKey(key);
     if (hash !== undefined) return this.groups[d].has(hash);

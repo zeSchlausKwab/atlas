@@ -21,6 +21,8 @@ import {
 } from "./paging";
 import { AtlasReader } from "../../format/src/reader";
 import {
+  boundaryLocation,
+  boundaryRecords,
   containingBoundaries,
   hasBoundaries,
 } from "../../boundaries/src/index";
@@ -47,6 +49,7 @@ export interface SearchResult {
   total: number;
   nextCursor?: string | null;
   fuzzy?: boolean;
+  broad?: boolean;
   snapshot: string;
   cached: boolean;
   scope: string;
@@ -114,6 +117,8 @@ export interface IndexedStreet {
 const SCOPE = "Retained OSM data in this source extract";
 const decoder = new TextDecoder();
 const IO_CONCURRENCY = 8;
+/** Cap on distinct record pages loaded during exact paged search before falling back to broad-place resolution. */
+const MAX_EXACT_RECORD_PAGES = 800;
 
 const decodedLocationCache = new WeakMap<Uint8Array, Location[]>();
 const normalizedLocationCache = new WeakMap<Uint8Array, NormalizedLocation[]>();
@@ -655,16 +660,33 @@ async function mapConcurrent<T, R>(
   if (!items.length) return [];
   const results = new Array<R>(items.length);
   let next = 0;
+  let failed = false;
+  let firstError: unknown;
   const workerCount = Math.min(concurrency, items.length);
   const workers = Array.from({ length: workerCount }, async () => {
-    while (true) {
-      signal?.throwIfAborted();
+    while (!failed) {
+      if (signal?.aborted) {
+        if (!failed) {
+          failed = true;
+          firstError = signal.reason ?? new Error("Aborted");
+        }
+        return;
+      }
       const idx = next++;
       if (idx >= items.length) return;
-      results[idx] = await fn(items[idx]!);
+      try {
+        results[idx] = await fn(items[idx]!);
+      } catch (err) {
+        if (!failed) {
+          failed = true;
+          firstError = err;
+        }
+        return;
+      }
     }
   });
   await Promise.all(workers);
+  if (failed) throw firstError;
   return results;
 }
 
@@ -776,6 +798,57 @@ export class AtlasGeocoder {
       ...(usedFuzzy ? { fuzzy: true } : {}),
       snapshot,
       cached,
+      scope: SCOPE,
+    };
+  }
+
+  private async searchBoundariesFallback(
+    q: string,
+    limit: number,
+    offset: number,
+    filter: SearchFilter | undefined,
+    beforeRequests: number,
+  ): Promise<SearchResult | null> {
+    if (!hasBoundaries(this.reader)) return null;
+    if (
+      this.reader.options.purposes &&
+      !this.reader.options.purposes.includes("features")
+    )
+      return null;
+    const entries: NormalizedLocation[] = [];
+    try {
+      for await (const row of boundaryRecords(
+        this.reader,
+        filter?.bounds,
+        filter?.signal,
+      )) {
+        const record = boundaryLocation(row);
+        entries.push({
+          record,
+          names: [record.name, ...record.aliases].map(normalize),
+          context: normalize(record.context ?? ""),
+        });
+      }
+    } catch (error) {
+      if (
+        this.reader.offline &&
+        error instanceof Error &&
+        error.message.startsWith("Not cached:")
+      )
+        return null;
+      throw error;
+    }
+    const ranked = rankLocations(entries, q, filter);
+    if (!ranked.length) return null;
+    const page = ranked.slice(offset, offset + limit).map((r) => r.record);
+    return {
+      matches: page,
+      total: ranked.length,
+      nextCursor:
+        offset + limit < ranked.length ? encodeCursor(offset + limit) : null,
+      broad: true,
+      snapshot: this.reader.index.manifest.snapshot,
+      cached: beforeRequests === this.reader.requests,
       scope: SCOPE,
     };
   }
@@ -982,6 +1055,7 @@ export class AtlasGeocoder {
           return {
             value: -1,
             async seek(target: number): Promise<number> {
+              if (this.value === target) return target;
               if (ids !== null && pos < ids.length) {
                 if (ids[ids.length - 1]! >= target) {
                   pos = lowerBound(ids, target, pos);
@@ -1009,39 +1083,92 @@ export class AtlasGeocoder {
 
         const candidates = new Map<number, number[]>();
         let count = 0;
+        let broadOverflow: "candidates" | "pages" | "budget" | null = null;
         const add = (id: number) => {
-          if (++count > MAX_CANDIDATES)
-            throw new Error(
-              "This search is too broad. Add a more specific name or place.",
-            );
+          if (++count > MAX_CANDIDATES) return false;
           exactEvaluatedIds.add(id);
           const page = Math.floor(id / RECORDS_PER_PAGE);
           let slots = candidates.get(page);
           if (!slots) candidates.set(page, (slots = []));
           slots.push(id % RECORDS_PER_PAGE);
+          return true;
         };
 
         const streams = selected.map(cursor);
         let target = 0;
-        outer: while (true) {
-          let matched = true;
-          for (const stream of streams) {
-            const value = await stream.seek(target);
-            if (!Number.isFinite(value)) break outer;
-            if (value > target) {
-              target = value;
-              matched = false;
+        try {
+          outer: while (true) {
+            let matched = true;
+            for (const stream of streams) {
+              const value = await stream.seek(target);
+              if (!Number.isFinite(value)) break outer;
+              if (value > target) {
+                target = value;
+                matched = false;
+                break;
+              }
+            }
+            if (matched) {
+              if (!add(target)) {
+                broadOverflow = "candidates";
+                break outer;
+              }
+              target++;
             }
           }
-          if (matched) {
-            add(target);
-            target++;
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            error.message.startsWith("Search read budget reached.")
+          ) {
+            broadOverflow = "budget";
+          } else {
+            throw error;
           }
         }
 
+        if (!broadOverflow && candidates.size > MAX_EXACT_RECORD_PAGES) {
+          broadOverflow = "pages";
+        }
+
+        if (broadOverflow) {
+          const fallback = await this.searchBoundariesFallback(
+            q,
+            limit,
+            offset,
+            filter,
+            before,
+          );
+          if (fallback) return fallback;
+          if (broadOverflow === "candidates")
+            throw new Error(
+              "This search is too broad. Add a more specific name or place.",
+            );
+          throw new Error(
+            "Search read budget reached. Add a more specific name or place.",
+          );
+        }
+
         if (candidates.size > 0) {
-          const matchedEntries = await loadRecordPages(candidates);
-          exactRanked = rankLocations(matchedEntries, q, filter);
+          try {
+            const matchedEntries = await loadRecordPages(candidates);
+            exactRanked = rankLocations(matchedEntries, q, filter);
+          } catch (error) {
+            if (
+              error instanceof Error &&
+              error.message.startsWith("Search read budget reached.")
+            ) {
+              const fallback = await this.searchBoundariesFallback(
+                q,
+                limit,
+                offset,
+                filter,
+                before,
+              );
+              if (fallback) return fallback;
+            }
+            throw error;
+          }
         }
       }
     }

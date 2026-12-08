@@ -115,14 +115,35 @@ export async function objectOperation(
       "Selected archives do not retain generic source objects. Upgrade the data before this analysis.",
     );
   const found = new Map<string, { row: ObjectRecord; reader: AtlasReader }>();
+  const queryBounds =
+    name === "object_search" && Array.isArray(input.bounds) && input.bounds.length === 4
+      ? (input.bounds as [number, number, number, number])
+      : undefined;
   for (const reader of available) {
+    if (queryBounds) {
+      const mb = reader.index.manifest.bounds;
+      if (
+        mb[0] > queryBounds[2] ||
+        mb[2] < queryBounds[0] ||
+        mb[1] > queryBounds[3] ||
+        mb[3] < queryBounds[1]
+      )
+        continue;
+    }
+    const revision = reader.index.manifest.source.sha256;
     const add = (row: ObjectRecord) => {
       const old = found.get(row.id);
-      if (old && canonical(summary(old.row)) !== canonical(summary(row)))
-        throw new Error(
-          "Conflicting source object attributes across selected maps",
-        );
-      if (!old) found.set(row.id, { row, reader });
+      if (old) {
+        if (
+          old.reader.index.manifest.source.sha256 === revision &&
+          canonical(summary(old.row)) !== canonical(summary(row))
+        )
+          throw new Error(
+            "Conflicting source object attributes across selected maps",
+          );
+        return;
+      }
+      found.set(row.id, { row, reader });
     };
     if (name === "object_search") {
       for await (const row of objectRecords(reader, input, signal, progress))
@@ -161,8 +182,13 @@ export async function objectOperation(
         })),
       offset = input.offset ?? 0,
       limit = input.limit ?? 100;
+    const hitRevision = hit.reader.index.manifest.source.sha256;
     for (const reader of available) {
-      if (reader === hit.reader) continue;
+      if (
+        reader === hit.reader ||
+        reader.index.manifest.source.sha256 !== hitRevision
+      )
+        continue;
       const other = await findObject(reader, hit.row.id, signal);
       if (
         other &&
@@ -203,9 +229,14 @@ export async function objectOperation(
   }
   if (name !== "object_get") throw new Error("Unknown source object operation");
   const geometry = await objectGeometry(hit.reader, hit.row, signal);
-  // Same identities across a shared snapshot must agree geometrically as well.
+  // Same identities across a shared source revision must agree geometrically as well.
+  const hitGeomRevision = hit.reader.index.manifest.source.sha256;
   for (const r of available) {
-    if (r === hit.reader) continue;
+    if (
+      r === hit.reader ||
+      r.index.manifest.source.sha256 !== hitGeomRevision
+    )
+      continue;
     const other = await findObject(r, hit.row.id, signal);
     if (
       other &&

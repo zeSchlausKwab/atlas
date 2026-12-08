@@ -63,21 +63,33 @@ const sortItemSchema = objectSchema(
   },
   ["field"],
 );
-const coverage = objectSchema({
-  status: { enum: ["complete", "partial"] },
-  selection: whereSchema,
-  scope: { const: "retained-source-data" },
-  realWorldCompleteness: { const: "unknown" },
-  requirements: { type: "array", items: { enum: ["addresses", "poi-tags"] } },
-  requested: { type: "array", items: number, minItems: 4, maxItems: 4 },
-  families: {
-    type: "array",
-    items: objectSchema({
-      family: { enum: [...FAMILIES] },
-      status: { enum: ["complete", "outside_coverage", "unsupported_data"] },
-    }),
+const coverage = objectSchema(
+  {
+    status: { enum: ["complete", "partial"] },
+    selection: whereSchema,
+    scope: { const: "retained-source-data" },
+    realWorldCompleteness: { const: "unknown" },
+    requirements: { type: "array", items: { enum: ["addresses", "poi-tags"] } },
+    requested: { type: "array", items: number, minItems: 4, maxItems: 4 },
+    families: {
+      type: "array",
+      items: objectSchema({
+        family: { enum: [...FAMILIES] },
+        status: { enum: ["complete", "outside_coverage", "unsupported_data"] },
+      }),
+    },
+    omittedSources: { type: "array", items: { type: "string" } },
   },
-});
+  [
+    "status",
+    "selection",
+    "scope",
+    "realWorldCompleteness",
+    "requirements",
+    "requested",
+    "families",
+  ],
+);
 const provenance = {
   coverage,
   snapshots: { type: "array", items: { type: "string" } },

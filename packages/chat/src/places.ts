@@ -24,9 +24,11 @@ export async function placeGeometry(
   const snapshots: string[] = [],
     omittedSources: string[] = [];
   let feature: Feature | undefined;
+  let featureRevision: string | undefined;
   for (const reader of readers) {
     signal.throwIfAborted();
     const m = reader.index.manifest;
+    const revision = m.source.sha256;
     if (!m.featureKinds?.includes(family) || m.featureZoom === undefined) {
       omittedSources.push(m.snapshot);
       continue;
@@ -41,14 +43,19 @@ export async function placeGeometry(
       }
       const found = await findBoundary(reader, String(chosen.id), signal);
       if (found) {
-        if (
-          feature &&
-          canonical(feature.geometry) !== canonical(found.geometry)
-        )
-          throw new Error(
-            "Selected sources disagree on the administrative boundary",
-          );
+        if (feature) {
+          if (
+            featureRevision === revision &&
+            canonical(feature.geometry) !== canonical(found.geometry)
+          )
+            throw new Error(
+              "Selected sources disagree on the administrative boundary",
+            );
+          if (featureRevision === revision) snapshots.push(m.snapshot);
+          continue;
+        }
         feature = found;
+        featureRevision = revision;
         snapshots.push(m.snapshot);
       }
       continue;
@@ -81,10 +88,17 @@ export async function placeGeometry(
           row.geometry.type !== "MultiPolygon"
         )
           continue;
-        if (feature && canonical(feature.geometry) !== canonical(row.geometry))
-          throw new Error(
-            "Selected sources disagree on the named place boundary",
-          );
+        if (feature) {
+          if (
+            featureRevision === revision &&
+            canonical(feature.geometry) !== canonical(row.geometry)
+          )
+            throw new Error(
+              "Selected sources disagree on the named place boundary",
+            );
+          if (featureRevision === revision) snapshots.push(m.snapshot);
+          continue;
+        }
         feature = {
           type: "Feature",
           id: row.id,
@@ -92,6 +106,7 @@ export async function placeGeometry(
           geometry: row.geometry,
           bbox: geometryBounds(row.geometry),
         };
+        featureRevision = revision;
         snapshots.push(m.snapshot);
       }
     }

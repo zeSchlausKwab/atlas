@@ -54,8 +54,9 @@ export async function boundaryOperation(
     throw new Error(
       "Selected maps have no retained administrative boundaries. Upgrade their data; do not infer boundaries from place points.",
     );
-  const found = new Map<string, any>();
+  const found = new Map<string, { value: any; revision: string }>();
   for (const r of available) {
+    const revision = r.index.manifest.source.sha256;
     progress(`Reading administrative areas in ${r.index.manifest.name}`);
     if (name === "boundary_search") {
       const q = normalize(input.query);
@@ -72,21 +73,33 @@ export async function boundaryOperation(
           continue;
         if (!q.split(" ").every((t) => text.includes(t))) continue;
         const previous = found.get(row.id);
-        if (previous && canonical(previous) !== canonical(location))
-          throw new Error(
-            "Selected sources disagree on an administrative area",
-          );
-        found.set(row.id, location);
+        if (previous) {
+          if (
+            previous.revision === revision &&
+            canonical(previous.value) !== canonical(location)
+          )
+            throw new Error(
+              "Selected sources disagree on an administrative area",
+            );
+          continue;
+        }
+        found.set(row.id, { value: location, revision });
       }
     } else if (name === "boundary_lookup") {
       for (const f of (await containingBoundaries(r, input.point, signal))
         .features) {
         const previous = found.get(f.id);
-        if (previous && canonical(previous) !== canonical(f))
-          throw new Error(
-            "Selected sources disagree on an administrative boundary",
-          );
-        found.set(f.id, f);
+        if (previous) {
+          if (
+            previous.revision === revision &&
+            canonical(previous.value) !== canonical(f)
+          )
+            throw new Error(
+              "Selected sources disagree on an administrative boundary",
+            );
+          continue;
+        }
+        found.set(f.id, { value: f, revision });
       }
     } else throw new Error("Unknown boundary operation");
   }
@@ -99,9 +112,30 @@ export async function boundaryOperation(
     administrativeHierarchy: false,
   };
   if (name === "boundary_search") {
-    const rows = [...found.values()].sort(
-      (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
-    );
+    const q = normalize(input.query);
+    const rank = (row: any): number => {
+      const primary = normalize(row.name ?? "");
+      if (primary === q) return 0;
+      const aliases: string[] = (row.aliases ?? []).map((a: string) =>
+        normalize(a),
+      );
+      if (aliases.some((a) => a === q)) return 1;
+      if (primary.startsWith(q)) return 2;
+      if (aliases.some((a) => a.startsWith(q))) return 3;
+      const words = primary.split(" ");
+      if (q.split(" ").every((t) => words.some((w) => w.startsWith(t))))
+        return 4;
+      if (primary.includes(q)) return 5;
+      return 6;
+    };
+    const rows = [...found.values()]
+      .map((entry) => entry.value)
+      .sort(
+        (a, b) =>
+          rank(a) - rank(b) ||
+          a.name.localeCompare(b.name) ||
+          a.id.localeCompare(b.id),
+      );
     return {
       ...meta,
       matches: rows.slice(0, input.limit ?? 10),
@@ -112,7 +146,7 @@ export async function boundaryOperation(
   return {
     ...meta,
     type: "FeatureCollection" as const,
-    features: [...found.values()],
+    features: [...found.values()].map((entry) => entry.value),
   };
 }
 export function boundaryTools(readers: readonly AtlasReader[]): Plugin[] {

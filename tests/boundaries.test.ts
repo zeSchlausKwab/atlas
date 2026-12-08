@@ -482,3 +482,67 @@ test("readBoundaries fetches multiple boundary geometry blocks concurrently with
     base.dispose();
   }
 });
+
+test("boundary_search ranks exact matches first and resolves different-revision overlaps by priority", async () => {
+  const mkBoundary = (
+    id: string,
+    name: string,
+    adminLevel: string,
+    extraTags: Record<string, string> = {},
+  ): Feature<MultiPolygon> => ({
+    type: "Feature",
+    id,
+    properties: {
+      id,
+      name,
+      tags: {
+        type: "boundary",
+        boundary: "administrative",
+        admin_level: adminLevel,
+        name,
+        ...extraTags,
+      },
+    },
+    geometry: {
+      type: "MultiPolygon",
+      coordinates: [[ring(16.2, 48.1, 16.5, 48.3)]],
+    },
+  });
+  const a = await fixture([
+    mkBoundary("relation/1", "Bezirk Wiener Neustadt", "6"),
+    mkBoundary("relation/2", "Breitenfurt bei Wien", "8"),
+    mkBoundary("relation/109166", "Wien", "4", { population: "1980000" }),
+  ]);
+  const b = await fixture([
+    mkBoundary("relation/109166", "Wien", "4", { population: "2000000" }),
+  ]);
+  b.index.manifest.source.sha256 = "f".repeat(64);
+  const sameRevConflict = await fixture([
+    mkBoundary("relation/109166", "Wien", "4", { population: "999" }),
+  ]);
+  try {
+    // Different-revision overlap: top source wins without throwing, and exact "Wien" ranks #1!
+    const res = await boundaryOperation(
+      [a, b],
+      "boundary_search",
+      { query: "Wien", limit: 2 },
+      signal(),
+    );
+    expect("matches" in res && res.matches[0]?.name).toBe("Wien");
+    expect("matches" in res && res.matches[0]?.tags?.population).toBe("1980000");
+
+    // Same-revision disagreement still fails explicitly
+    await expect(
+      boundaryOperation(
+        [a, sameRevConflict],
+        "boundary_search",
+        { query: "Wien", limit: 5 },
+        signal(),
+      ),
+    ).rejects.toThrow("disagree");
+  } finally {
+    a.dispose();
+    b.dispose();
+    sameRevConflict.dispose();
+  }
+});

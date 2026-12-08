@@ -1,5 +1,6 @@
 import type { AtlasReader } from "../../../../packages/format/src/reader";
 import type { WorkspaceMap } from "../../../../packages/renderer/src/workspace-map";
+import { routingCompatibility } from "../../../../packages/routing/src/composition";
 import { hasAutoScene } from "../../../../packages/scene/src/automatic";
 import { hasRegion } from "../../../../packages/scene/src/regional";
 import type { ChatInsights } from "./insights";
@@ -38,6 +39,16 @@ export function buildChatContext(input: ChatContextInput) {
     layers,
   } = input;
   const activeReaders = mode === "server" ? [readers[serverIndex]!] : readers;
+  const routingAvailable =
+    mode === "server"
+      ? !!readers[serverIndex]?.index.manifest.transport
+      : hasRouter;
+  const routingNote =
+    mode === "device" &&
+    !routingAvailable &&
+    activeReaders.some((r) => !!r.index.manifest.transport)
+      ? routingCompatibility(activeReaders.map((r) => r.index.manifest)).message
+      : undefined;
   return {
     execution: mode,
     serverMap:
@@ -79,10 +90,8 @@ export function buildChatContext(input: ChatContextInput) {
       semantics: r.index.manifest.semantics,
       featureSchema: r.index.manifest.featureSchema ?? 1,
     })),
-    routingAvailable:
-      mode === "server"
-        ? !!readers[serverIndex]?.index.manifest.transport
-        : hasRouter,
+    routingAvailable,
+    ...(routingNote ? { routingNote } : {}),
     recipes: recipes.getSnapshot().map((r) => ({
       recipe: r.recipe,
       title: r.definition.title,

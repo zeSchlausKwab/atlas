@@ -149,6 +149,7 @@ export async function searchCandidates(
     snapshot: string;
     found: Awaited<ReturnType<AtlasGeocoder["search"]>>;
   }> = [];
+  const omittedReasons: Array<{ snapshot: string; reason: string }> = [];
   let firstError: unknown;
   for (let idx = 0; idx < outcomes.length; idx++) {
     const outcome = outcomes[idx]!;
@@ -157,7 +158,15 @@ export async function searchCandidates(
       perSource.push(outcome.value);
     } else {
       if (isFatalSearchError(outcome.reason, signal)) throw outcome.reason;
-      omitted.push(readers[readerIndex]!.index.manifest.snapshot);
+      const snapshot = readers[readerIndex]!.index.manifest.snapshot;
+      omitted.push(snapshot);
+      omittedReasons.push({
+        snapshot,
+        reason:
+          outcome.reason instanceof Error
+            ? outcome.reason.message
+            : String(outcome.reason),
+      });
       if (firstError === undefined) firstError = outcome.reason;
     }
   }
@@ -273,10 +282,12 @@ export async function searchCandidates(
     rows,
     searched,
     omitted,
+    omittedReasons,
     sourceMatchCounts,
     truncated:
       rankedRecords.length > rows.length ||
-      sourceMatchCounts.some((s) => s.total > s.returned),
+      sourceMatchCounts.some((s) => s.total > s.returned) ||
+      perSource.some((s) => s.found.broad === true),
   };
 }
 
@@ -287,8 +298,14 @@ export async function runSearchTool(
   input: SearchInput,
   signal: AbortSignal,
 ) {
-  const { rows, searched, omitted, sourceMatchCounts, truncated } =
-    await searchCandidates(readers, geocoders, input, signal);
+  const {
+    rows,
+    searched,
+    omitted,
+    omittedReasons,
+    sourceMatchCounts,
+    truncated,
+  } = await searchCandidates(readers, geocoders, input, signal);
   const fc: FeatureCollection = {
     type: "FeatureCollection",
     features: rows.map((r) => ({
@@ -306,6 +323,7 @@ export async function runSearchTool(
       snapshots: searched,
       scope: "retained-source-data",
       omittedSources: omitted,
+      ...(omittedReasons.length ? { omittedReasons } : {}),
     }),
     matches: rows,
     sourceMatchCounts,

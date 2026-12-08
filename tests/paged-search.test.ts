@@ -451,3 +451,116 @@ test("selectedSearch handles dense paged search cells via readSearchCell", async
     await rm(dir, { recursive: true, force: true });
   }
 }, 20000);
+
+test("broad city search exceeding MAX_CANDIDATES falls back to retained administrative boundaries instead of failing", async () => {
+  const {
+    encodePostingPage,
+    termKey,
+    termBucket,
+    ordinalKey,
+    POSTINGS_PER_PAGE,
+  } = await import("../packages/geocoding/src/paging");
+  const { BoundaryWriter } = await import("../packages/boundaries/src/build");
+  const blocks: { key: string; bytes: Uint8Array }[] = [];
+  const groups = new Map<number, any[]>();
+  let page = 0;
+  // Simulate a city name ("wien") whose name trigrams match >50,000 addresses
+  const count = 50005;
+  const begin = page;
+  const maxIds: number[] = [];
+  for (let i = 0; i < count; i += POSTINGS_PER_PAGE) {
+    const ids = Array.from(
+      { length: Math.min(POSTINGS_PER_PAGE, count - i) },
+      (_, j) => i + j,
+    );
+    blocks.push({
+      key: ordinalKey("postings", page++),
+      bytes: encodePostingPage(ids),
+    });
+    maxIds.push(ids[ids.length - 1]!);
+  }
+  for (const term of ["n:wie", "n:ien"]) {
+    const bucket = termBucket(term);
+    const values = groups.get(bucket) ?? [];
+    values.push({ term, count, start: begin, pages: page - begin, maxIds });
+    groups.set(bucket, values);
+  }
+  for (const [bucket, terms] of groups)
+    blocks.push({
+      key: termKey(bucket),
+      bytes: encode({ schema: "terms-v3", terms }),
+    });
+  blocks.push({
+    key: "search/locations",
+    bytes: encode({
+      schema: "locations-paged-v1",
+      format: "v3",
+      names: true,
+      records: count,
+      pages: Math.ceil(count / 256),
+    }),
+  });
+  const bw = new BoundaryWriter({
+    add: async (b) => {
+      blocks.push(b);
+    },
+  });
+  await bw.add({
+    type: "Feature",
+    id: "relation/109166",
+    properties: {
+      id: "relation/109166",
+      name: "Wien",
+      tags: {
+        type: "boundary",
+        boundary: "administrative",
+        admin_level: "4",
+        name: "Wien",
+        "name:en": "Vienna",
+      },
+    },
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [16.2, 48.1],
+          [16.5, 48.1],
+          [16.5, 48.3],
+          [16.2, 48.3],
+          [16.2, 48.1],
+        ],
+      ],
+    },
+  });
+  await bw.finish();
+
+  const reader = await new AtlasReader(
+    new FileSource(
+      new Blob([
+        await encodePackage(
+          {
+            ...m,
+            featureZoom: 12,
+            featureKinds: ["boundaries"],
+            capabilities: [
+              "location-search",
+              "feature-extraction",
+              "administrative-boundaries",
+            ],
+          },
+          blocks,
+        ),
+      ]),
+    ),
+  ).open();
+  try {
+    const geocoder = new AtlasGeocoder(reader);
+    const res = await geocoder.search("Wien");
+    expect(res.broad).toBe(true);
+    expect(res.matches[0]?.id).toBe("relation/109166");
+    expect(res.matches[0]?.name).toBe("Wien");
+    expect(res.matches[0]?.kind).toBe("place");
+  } finally {
+    reader.dispose();
+  }
+});

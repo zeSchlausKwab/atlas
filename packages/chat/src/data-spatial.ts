@@ -57,7 +57,8 @@ export async function runStreetPattern(
   const selected = ctx.results.get(input.result);
   const candidate = selected.collection.features.find((f) => f.id === input.id);
   if (
-    selected.meta.operation !== "search" ||
+    (selected.meta.operation !== "search" &&
+      selected.meta.operation !== "boundary_search") ||
     candidate?.geometry.type !== "Point"
   )
     throw Error("Choose an exact candidate ID from an indexed place search.");

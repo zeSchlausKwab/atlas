@@ -793,8 +793,15 @@ export class AtlasReader {
     this.options.beforeBlock?.(block);
     const key = block.key;
     const start = HEADER_SIZE + block.offset;
+    const keyLinked = this.cache.hasKey(key);
     const cached = this.cache.get(key, block.hash);
-    if (cached) {
+    if (
+      cached &&
+      (keyLinked ||
+        this.offline ||
+        !this.options.store ||
+        !!this.options.store.getByHash)
+    ) {
       this.cacheHits++;
       this.onRead?.({
         key,

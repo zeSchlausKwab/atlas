@@ -133,6 +133,7 @@ interface Coverage {
     family: Family;
     status: "complete" | "outside_coverage" | "unsupported_data";
   }[];
+  omittedSources?: string[];
 }
 
 interface Workspace {
@@ -229,17 +230,81 @@ function rectGeometry(b: Bounds): Polygon {
   };
 }
 
+function readerPolygon(r: AtlasReader): Polygon {
+  const m = r.index.manifest,
+    poly = m.selection?.polygon;
+  return poly
+    ? {
+        type: "Polygon",
+        coordinates: [[...poly, poly[0]!]],
+      }
+    : rectGeometry(m.bounds);
+}
+
+function readerIntersects(
+  wasm: SpatialWasm,
+  reader: AtlasReader,
+  bounds: Bounds,
+): boolean {
+  const m = reader.index.manifest;
+  if (!boxesOverlap(m.bounds, bounds)) return false;
+  if (!m.selection?.polygon) return true;
+  const idx = new wasm.WasmSpatialIndex(
+    JSON.stringify([readerPolygon(reader)]),
+    JSON.stringify(["0"]),
+  );
+  try {
+    return (
+      idx.query_intersecting(JSON.stringify(rectGeometry(bounds))).length > 0
+    );
+  } finally {
+    idx.free();
+  }
+}
+
+/** Partition readers into compatible revision/parent groups, preserving caller priority order. */
+function compatibleRevisionGroups(readers: AtlasReader[]): AtlasReader[][] {
+  const groups: Array<{
+    readers: AtlasReader[];
+    revisions: Set<string>;
+    parents: Set<string>;
+  }> = [];
+  for (const r of readers) {
+    const rev = r.index.manifest.source.sha256;
+    const parent =
+      r.index.manifest.selection?.parentSnapshot ?? r.index.manifest.snapshot;
+    const matching: number[] = [];
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i]!;
+      if (g.revisions.has(rev) || g.parents.has(parent)) matching.push(i);
+    }
+    if (!matching.length) {
+      groups.push({
+        readers: [r],
+        revisions: new Set([rev]),
+        parents: new Set([parent]),
+      });
+    } else {
+      const primary = groups[matching[0]!]!;
+      primary.readers.push(r);
+      primary.revisions.add(rev);
+      primary.parents.add(parent);
+      for (let k = matching.length - 1; k >= 1; k--) {
+        const merged = groups.splice(matching[k]!, 1)[0]!;
+        for (const mr of merged.readers) primary.readers.push(mr);
+        for (const x of merged.revisions) primary.revisions.add(x);
+        for (const x of merged.parents) primary.parents.add(x);
+      }
+    }
+  }
+  const order = new Map(readers.map((r, i) => [r, i]));
+  return groups.map((g) =>
+    g.readers.sort((a, b) => order.get(a)! - order.get(b)!),
+  );
+}
+
 function covers(wasm: SpatialWasm, readers: AtlasReader[], bounds: Bounds) {
-  const regions: Polygon[] = readers.map((r) => {
-    const m = r.index.manifest,
-      poly = m.selection?.polygon;
-    return poly
-      ? {
-          type: "Polygon",
-          coordinates: [[...poly, poly[0]!]],
-        }
-      : rectGeometry(m.bounds);
-  });
+  const regions: Polygon[] = readers.map(readerPolygon);
   return wasm.covers_bounds_json(
     JSON.stringify(regions),
     bounds[0],
@@ -848,6 +913,106 @@ export class AtlasWorkspace {
             ? r.index.manifest.semantics?.addresses === "osm-explicit"
             : r.index.manifest.semantics?.poiTags === true,
         ));
+    const evaluateFamilies = (pool: readonly AtlasReader[]) =>
+      families.map((family) => {
+        const providers = pool.filter((r) => eligible(r, family));
+        const anyInWorkspace = this.readers.some((r) => eligible(r, family));
+        return {
+          family,
+          status: (!anyInWorkspace
+            ? "unsupported_data"
+            : !providers.length
+              ? "outside_coverage"
+              : covers(wasm, providers, p.bounds)
+                ? "complete"
+                : "outside_coverage") as
+            | "complete"
+            | "outside_coverage"
+            | "unsupported_data",
+        };
+      });
+
+    // Only readers that both provide at least one requested family AND intersect the requested bounds
+    // participate in this workspace. Unrelated maps (e.g. geometry-only layers or distant regions)
+    // must not block or poison revision compatibility.
+    const relevant = this.readers.filter(
+      (r) =>
+        families.some((f) => eligible(r, f)) &&
+        readerIntersects(wasm, r, p.bounds),
+    );
+    const groups = compatibleRevisionGroups(relevant);
+
+    let selectedReaders: AtlasReader[] = [];
+    let familyStatuses = evaluateFamilies(selectedReaders);
+
+    if (groups.length === 1) {
+      selectedReaders = groups[0]!;
+      familyStatuses = evaluateFamilies(selectedReaders);
+    } else if (groups.length > 1) {
+      // Multiple incompatible source revisions intersect the requested bounds.
+      // Respect caller source priority ("top source wins") when a single compatible group
+      // completely covers the requested area and families; refuse to merge incompatible
+      // partial chunks across a seam when no single revision group can serve the request.
+      const evaluated = groups.map((group) => {
+        const statuses = evaluateFamilies(group);
+        const completeCount = statuses.filter(
+          (s) => s.status === "complete",
+        ).length;
+        const supportedCount = families.filter((f) =>
+          group.some((r) => eligible(r, f)),
+        ).length;
+        return {
+          group,
+          statuses,
+          complete: completeCount === families.length,
+          completeCount,
+          supportedCount,
+        };
+      });
+      const completeGroup = evaluated.find((e) => e.complete);
+      if (completeGroup) {
+        selectedReaders = completeGroup.group;
+        familyStatuses = completeGroup.statuses;
+      } else {
+        const unionStatuses = evaluateFamilies(relevant);
+        const unionGap = unionStatuses.find((f) => f.status !== "complete");
+        if (!p.allowPartial) {
+          if (!unionGap) {
+            throw new WorkspaceError(
+              "conflicting_data",
+              "Composition requires a shared source revision or parent snapshot.",
+              {
+                coverage: {
+                  status: "partial",
+                  scope: "retained-source-data",
+                  realWorldCompleteness: "unknown",
+                  requested: p.bounds,
+                  requirements: p.required ?? [],
+                  selection: p.where ?? [],
+                  families: unionStatuses,
+                },
+              },
+            );
+          }
+          // Fall through with unionStatuses so missing families / outside coverage report accurately.
+          familyStatuses = unionStatuses;
+        } else {
+          // Best single compatible revision group (highest complete/supported count, then priority order).
+          evaluated.sort(
+            (a, b) =>
+              b.completeCount - a.completeCount ||
+              b.supportedCount - a.supportedCount,
+          );
+          selectedReaders = evaluated[0]!.group;
+          familyStatuses = evaluated[0]!.statuses;
+        }
+      }
+    }
+
+    const selectedSet = new Set(selectedReaders);
+    const omittedSources = this.readers
+      .filter((r) => !selectedSet.has(r))
+      .map((r) => r.index.manifest.snapshot);
     const coverage: Coverage = {
       status: "complete",
       scope: "retained-source-data",
@@ -855,17 +1020,8 @@ export class AtlasWorkspace {
       requested: p.bounds,
       requirements: p.required ?? [],
       selection: p.where ?? [],
-      families: families.map((family) => {
-        const providers = this.readers.filter((r) => eligible(r, family));
-        return {
-          family,
-          status: !providers.length
-            ? "unsupported_data"
-            : covers(wasm, providers, p.bounds)
-              ? "complete"
-              : "outside_coverage",
-        };
-      }),
+      families: familyStatuses,
+      ...(omittedSources.length ? { omittedSources } : {}),
     };
     const gap = coverage.families.find((f) => f.status !== "complete");
     if (gap) {
@@ -877,26 +1033,11 @@ export class AtlasWorkspace {
           { coverage },
         );
     }
-    const revisions = new Set(
-      this.readers.map((r) => r.index.manifest.source.sha256),
-    );
-    const parents = new Set(
-      this.readers.map(
-        (r) =>
-          r.index.manifest.selection?.parentSnapshot ??
-          r.index.manifest.snapshot,
-      ),
-    );
-    if (revisions.size > 1 && parents.size > 1)
-      throw new WorkspaceError(
-        "conflicting_data",
-        "Composition requires a shared source revision or parent snapshot.",
-      );
 
     // Hoist filter compilation once for the entire prepare pass
     const fullFilter = compileFilters(p.where ?? []);
     const attrPreFilter = compileFilters(attributePreFilters(p.where ?? []));
-    const multiReader = this.readers.length > 1;
+    const multiReader = selectedReaders.length > 1;
 
     this.preparing = true;
     let readBytes = 0,
@@ -923,7 +1064,7 @@ export class AtlasWorkspace {
     const heartbeat = setInterval(report, 750);
     try {
       report();
-      for (const base of this.readers) {
+      for (const base of selectedReaders) {
         signal.throwIfAborted();
         const m = base.index.manifest;
         const reader = base.fork(
@@ -1283,7 +1424,7 @@ export class AtlasWorkspace {
         familyIndex,
         fieldIndexCache: new Map(),
         coverage,
-        snapshots: this.readers.map((r) => r.index.manifest.snapshot),
+        snapshots: selectedReaders.map((r) => r.index.manifest.snapshot),
         memoryEstimateBytes: retainedBytes,
         readBytes,
       };
