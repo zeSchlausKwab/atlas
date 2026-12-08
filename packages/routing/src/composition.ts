@@ -8,7 +8,7 @@ import {
   type Manifest,
   type TransportMode,
 } from "../../format/src/index";
-import { selectedCell } from "../../offline/src/geometry";
+import { inside, selectedCell } from "../../offline/src/geometry";
 import { profilePrefix, validateTransport } from "./index";
 import {
   checkRoutingCodec,
@@ -338,4 +338,174 @@ function transportFailure(reader: AtlasReader, error: unknown) {
       error.message.startsWith("Not cached:")) ||
     (error instanceof TypeError && /fetch|network|load/i.test(error.message))
   );
+}
+
+export interface CompatibleRoutingSelection {
+  composition?: RoutingComposition;
+  selectedSources: { id: string; reader: AtlasReader }[];
+  omittedSources: { id: string; snapshot: string; name: string }[];
+  note?: string;
+}
+
+function pointInBounds(
+  point: [number, number],
+  bounds: [number, number, number, number],
+): boolean {
+  const [lon, lat] = point;
+  if (!Number.isFinite(lon) || !Number.isFinite(lat)) return false;
+  const [w, s, e, n] = bounds;
+  return lon >= w && lon <= e && lat >= s && lat <= n;
+}
+
+function sourceCoversPoint(
+  manifest: Manifest,
+  point: [number, number],
+): boolean {
+  if (!pointInBounds(point, manifest.bounds)) return false;
+  if (
+    manifest.transport?.federation &&
+    !pointInBounds(point, manifest.transport.federation.completeBounds)
+  ) {
+    return false;
+  }
+  if (
+    manifest.selection?.polygon &&
+    manifest.selection.polygon.length >= 3 &&
+    !inside(point, manifest.selection.polygon)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function countCoveredPoints(
+  group: { id: string; reader: AtlasReader }[],
+  queryPoints: [number, number][],
+): number {
+  let covered = 0;
+  for (const point of queryPoints) {
+    if (group.some((s) => sourceCoversPoint(s.reader.index.manifest, point))) {
+      covered++;
+    }
+  }
+  return covered;
+}
+
+function formatOmittedNote(
+  selectedCount: number,
+  omittedSources: { id: string; snapshot: string; name: string }[],
+): string {
+  const mapWord = selectedCount === 1 ? "map" : "maps";
+  const revWord = omittedSources.length === 1 ? "revision" : "revisions";
+  const maxNames = 3;
+  const labels = omittedSources
+    .slice(0, maxNames)
+    .map((s) => s.name.trim() || s.id);
+  const remainder = omittedSources.length - labels.length;
+  const omittedSummary =
+    remainder > 0
+      ? `${labels.join(", ")}, +${remainder} more`
+      : labels.join(", ");
+  return `Routing via ${selectedCount} compatible ${mapWord} (omitted ${omittedSources.length} incompatible ${revWord}: ${omittedSummary})`;
+}
+
+/**
+ * Partition transport-capable sources by `graphIdentity(manifest)` and choose the best
+ * strictly single-revision compatible group without silently mixing incompatible graphs.
+ */
+export function selectCompatibleRoutingGroup(
+  sources: { id: string; reader: AtlasReader }[],
+  queryPoints?: [number, number][],
+): CompatibleRoutingSelection {
+  const transportSources = sources.filter(
+    (s) => !!s.reader.index.manifest.transport,
+  );
+  if (!transportSources.length) {
+    return {
+      selectedSources: [],
+      omittedSources: [],
+      note: "No selected map supplies routing.",
+    };
+  }
+
+  const groupMap = new Map<string, { id: string; reader: AtlasReader }[]>();
+  const unidentifiable: { id: string; reader: AtlasReader }[] = [];
+  for (const source of transportSources) {
+    const identity = graphIdentity(source.reader.index.manifest);
+    if (!identity) {
+      unidentifiable.push(source);
+      continue;
+    }
+    const existing = groupMap.get(identity);
+    if (existing) existing.push(source);
+    else groupMap.set(identity, [source]);
+  }
+
+  const groups = [...groupMap.values()];
+  if (!groups.length) {
+    return {
+      selectedSources: [],
+      omittedSources: unidentifiable.map((s) => ({
+        id: s.id,
+        snapshot: s.reader.index.manifest.snapshot,
+        name: s.reader.index.manifest.name,
+      })),
+      note: "No selected map supplies a compatible routing graph.",
+    };
+  }
+
+  let chosen: { id: string; reader: AtlasReader }[];
+  if (groups.length === 1) {
+    chosen = groups[0]!;
+  } else if (queryPoints?.length) {
+    const scored = groups.map((group, priority) => ({
+      group,
+      priority,
+      covered: countCoveredPoints(group, queryPoints),
+    }));
+    const fullCoverage = scored.find((g) => g.covered === queryPoints.length);
+    if (fullCoverage) {
+      // `scored` preserves caller priority order, so the first full-coverage group has highest priority.
+      chosen = fullCoverage.group;
+    } else {
+      scored.sort(
+        (a, b) =>
+          b.covered - a.covered ||
+          b.group.length - a.group.length ||
+          a.priority - b.priority,
+      );
+      chosen = scored[0]!.group;
+    }
+  } else {
+    const ranked = groups.map((group, priority) => ({ group, priority }));
+    ranked.sort(
+      (a, b) => b.group.length - a.group.length || a.priority - b.priority,
+    );
+    chosen = ranked[0]!.group;
+  }
+
+  const chosenSet = new Set(chosen);
+  const omittedSources = transportSources
+    .filter((s) => !chosenSet.has(s))
+    .map((s) => ({
+      id: s.id,
+      snapshot: s.reader.index.manifest.snapshot,
+      name: s.reader.index.manifest.name,
+    }));
+
+  const composition = new RoutingComposition(chosen);
+  if (!omittedSources.length) {
+    return {
+      composition,
+      selectedSources: chosen,
+      omittedSources: [],
+    };
+  }
+
+  return {
+    composition,
+    selectedSources: chosen,
+    omittedSources,
+    note: formatOmittedNote(chosen.length, omittedSources),
+  };
 }
