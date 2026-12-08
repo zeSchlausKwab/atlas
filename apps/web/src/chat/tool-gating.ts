@@ -236,20 +236,23 @@ const boundsSchema = {
 
 const annotationItemSchema = objectSchema(
   {
+    point: positionSchema,
     coordinates: positionSchema,
     label: { type: "string", minLength: 1, maxLength: 120 },
     title: { type: "string", minLength: 1, maxLength: 120 },
     name: { type: "string", minLength: 1, maxLength: 120 },
+    subtitle: { type: "string", maxLength: 300 },
     note: { type: "string", maxLength: 300 },
+    number: { type: "integer", minimum: 1, maximum: 999 },
     color: colorSchema,
   },
-  ["coordinates"],
+  [],
 );
 
 export const browserMapInteractionSpecs: ToolSpecEntry[] = [
   [
     "map_camera",
-    "Control the map camera directly without creating a dummy layer. Use action:'fit' with bounds, layer, or result; action:'fly_to' with center [lon,lat] and optional zoom; or action:'overview' to frame loaded maps or drawings.",
+    "Control the map camera directly without creating a dummy layer. Use action:'fit' with bounds, layer, or result; action:'fly_to' with center [lon,lat] and optional zoom (0–22); or action:'overview' to frame loaded maps or drawings.",
     objectSchema(
       {
         action: { enum: ["fit", "fly_to", "overview"] },
@@ -257,7 +260,8 @@ export const browserMapInteractionSpecs: ToolSpecEntry[] = [
         layer: refSchema,
         bounds: boundsSchema,
         center: positionSchema,
-        zoom: { type: "number", minimum: 0, maximum: 20 },
+        zoom: { type: "number", minimum: 0, maximum: 22 },
+        paddingPx: { type: "integer", minimum: 0, maximum: 200 },
         scope: { enum: ["maps", "drawings", "all"] },
       },
       ["action"],
@@ -272,8 +276,10 @@ export const browserMapInteractionSpecs: ToolSpecEntry[] = [
         title: { type: "string", minLength: 1, maxLength: 80 },
         color: colorSchema,
         fit: { type: "boolean" },
+        point: positionSchema,
         coordinates: positionSchema,
-        label: { type: "string", minLength: 1, maxLength: 120 },
+        label: { type: "string", minLength: 1, maxLength: 160 },
+        subtitle: { type: "string", maxLength: 300 },
         note: { type: "string", maxLength: 300 },
         items: { type: "array", items: annotationItemSchema, minItems: 1, maxItems: 50 },
         stops: { type: "array", items: annotationItemSchema, minItems: 1, maxItems: 50 },

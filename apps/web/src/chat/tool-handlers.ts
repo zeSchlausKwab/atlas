@@ -777,7 +777,7 @@ export async function executeMapUiTool(
         throw new Error("Provide valid center [longitude, latitude] for fly_to.");
       env.map.center = project(i.center[0], i.center[1]);
       if (typeof i.zoom === "number" && Number.isFinite(i.zoom)) {
-        env.map.zoom = Math.max(0, Math.min(20, i.zoom));
+        env.map.zoom = Math.max(0, Math.min(22, i.zoom));
       }
       env.map.invalidate();
       return {
@@ -824,6 +824,10 @@ export async function executeMapUiTool(
     ).length;
     if (provided !== 1)
       throw new Error("Provide exactly one of bounds, layer, or result for map_camera fit.");
+    const paddingPx =
+      typeof i.paddingPx === "number" && Number.isFinite(i.paddingPx)
+        ? Math.max(0, Math.min(200, Math.round(i.paddingPx)))
+        : undefined;
     if (i.bounds) {
       const b = i.bounds as [number, number, number, number];
       if (
@@ -839,6 +843,7 @@ export async function executeMapUiTool(
       return {
         action: "fit",
         fitted: "bounds",
+        ...(paddingPx !== undefined ? { paddingPx } : {}),
         zoom: env.map.zoom,
         bounds: env.map.viewBounds(),
       };
@@ -848,6 +853,7 @@ export async function executeMapUiTool(
       return {
         action: "fit",
         fitted: i.layer,
+        ...(paddingPx !== undefined ? { paddingPx } : {}),
         zoom: env.map.zoom,
         bounds: env.map.viewBounds(),
       };
@@ -858,6 +864,7 @@ export async function executeMapUiTool(
     return {
       action: "fit",
       fitted: i.result,
+      ...(paddingPx !== undefined ? { paddingPx } : {}),
       zoom: env.map.zoom,
       bounds: env.map.viewBounds(),
     };
@@ -878,34 +885,44 @@ export async function executeMapUiTool(
     let defaultTitle = "Map annotation";
 
     if (kind === "pin") {
+      const singleCoord = i.point ?? i.coordinates;
       const rawItems = Array.isArray(i.items)
         ? i.items
-        : isValidCoord(i.coordinates)
+        : isValidCoord(singleCoord)
           ? [
               {
-                coordinates: i.coordinates,
+                point: singleCoord,
                 label: i.label ?? i.title ?? "Pin",
+                subtitle: i.subtitle,
                 note: i.note,
                 color: i.color,
               },
             ]
           : [];
       if (!rawItems.length)
-        throw new Error("Provide coordinates or items for map_annotate pin.");
-      defaultTitle = i.title ?? (rawItems.length === 1 ? String(rawItems[0].label ?? "Pin") : `Pins (${rawItems.length})`);
+        throw new Error("Provide point, coordinates, or items for map_annotate pin.");
+      defaultTitle =
+        i.title ??
+        (rawItems.length === 1
+          ? String(rawItems[0].label ?? "Pin")
+          : `Pins (${rawItems.length})`);
       for (let idx = 0; idx < rawItems.length; idx++) {
         const item = rawItems[idx]!;
-        if (!isValidCoord(item.coordinates))
+        const coord = item.point ?? item.coordinates;
+        if (!isValidCoord(coord))
           throw new Error(`Invalid coordinates for pin #${idx + 1}.`);
         const label = String(item.label ?? item.title ?? `Pin ${idx + 1}`);
+        const detailText = item.subtitle ?? item.note;
         features.push({
           type: "Feature",
           id: `pin-${idx + 1}`,
-          geometry: { type: "Point", coordinates: item.coordinates },
+          geometry: { type: "Point", coordinates: coord },
           properties: {
             name: label,
             label,
-            ...(item.note ? { note: String(item.note) } : {}),
+            ...(item.subtitle ? { subtitle: String(item.subtitle) } : {}),
+            ...(detailText && !item.subtitle ? { note: String(detailText) } : {}),
+            ...(item.note && item.subtitle ? { note: String(item.note) } : {}),
             ...(isValidHexColor(item.color) ? { color: item.color } : {}),
             _annotationKind: "pin",
           },
@@ -930,9 +947,10 @@ export async function executeMapUiTool(
       const coords: [number, number][] = [];
       for (let idx = 0; idx < rawStops.length; idx++) {
         const s = rawStops[idx]!;
-        if (!isValidCoord(s.coordinates))
+        const coord = s.point ?? s.coordinates;
+        if (!isValidCoord(coord))
           throw new Error(`Invalid coordinates for stop #${idx + 1}.`);
-        coords.push(s.coordinates);
+        coords.push(coord);
       }
       if (i.connect !== false && coords.length >= 2) {
         features.push({
@@ -947,16 +965,25 @@ export async function executeMapUiTool(
       }
       for (let idx = 0; idx < rawStops.length; idx++) {
         const s = rawStops[idx]!;
+        const coord = s.point ?? s.coordinates;
+        const stopNumber =
+          typeof s.number === "number" && Number.isInteger(s.number) && s.number >= 1
+            ? s.number
+            : idx + 1;
         const caption = String(s.label ?? s.title ?? s.name ?? "").trim();
+        const detailText = s.subtitle ?? s.note;
         features.push({
           type: "Feature",
-          id: `stop-${idx + 1}`,
-          geometry: { type: "Point", coordinates: s.coordinates },
+          id: `stop-${stopNumber}`,
+          geometry: { type: "Point", coordinates: coord },
           properties: {
-            stop: idx + 1,
-            name: caption || `Stop ${idx + 1}`,
-            label: String(idx + 1),
-            ...(s.note ? { note: String(s.note) } : {}),
+            stop: stopNumber,
+            stopNumber,
+            name: caption || `Stop ${stopNumber}`,
+            label: String(stopNumber),
+            ...(s.subtitle ? { subtitle: String(s.subtitle) } : {}),
+            ...(detailText && !s.subtitle ? { note: String(detailText) } : {}),
+            ...(s.note && s.subtitle ? { note: String(s.note) } : {}),
             ...(isValidHexColor(s.color) ? { color: s.color } : {}),
             _annotationKind: "stop",
             ...(caption ? { _stopCaption: caption } : {}),
@@ -1055,7 +1082,9 @@ export async function executeMapUiTool(
       extra = {
         distanceMeters: Math.round(totalMeters * 10) / 10,
         distanceKm: Math.round((totalMeters / 1000) * 1000) / 1000,
+        distanceText: distText,
         bearingDegrees: Math.round(overallBearing * 10) / 10,
+        bearingDeg: Math.round(overallBearing * 10) / 10,
         compass,
         segments,
       };

@@ -261,6 +261,7 @@ export class ChatActivity {
       for (const entry of list) {
         if (extraPoints.length >= 10) break;
         if (point(entry)) extraPoints.push(entry);
+        else if (point(entry?.point)) extraPoints.push(entry.point);
         else if (point(entry?.coordinates)) extraPoints.push(entry.coordinates);
       }
     }

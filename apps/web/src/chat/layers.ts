@@ -230,10 +230,18 @@ export class ChatLayers {
                 continue;
               }
               const visual = featureStyle(f, layer.color, layer.style);
-              const annotationKind =
+              const rawAnnotationKind =
                 typeof f.properties?._annotationKind === "string"
                   ? f.properties._annotationKind
-                  : undefined;
+                  : typeof f.properties?.annotationKind === "string"
+                    ? f.properties.annotationKind
+                    : undefined;
+              const annotationKind =
+                rawAnnotationKind === "stops_path"
+                  ? "stop-connector"
+                  : rawAnnotationKind === "ruler_endpoint"
+                    ? "ruler-end"
+                    : rawAnnotationKind;
               const path = new Path2D();
               const anchors: Array<[number, number]> = [];
               const pointCenters: Array<[number, number]> = [];
@@ -315,7 +323,9 @@ export class ChatLayers {
                   proj.point && layer.style.labelPlacement === "center";
                 const pill =
                   !badge &&
-                  (annotationKind === "pin" || annotationKind === "ruler");
+                  (annotationKind === "pin" ||
+                    annotationKind === "ruler" ||
+                    annotationKind === "ruler_label");
                 const textWidth = ctx.measureText(visual.label).width;
                 const badgeRadius = Math.max(
                   radius,
@@ -370,13 +380,16 @@ export class ChatLayers {
                   });
                 }
               }
-              if (
-                annotationKind === "stop" &&
-                typeof f.properties?._stopCaption === "string" &&
-                f.properties._stopCaption.trim() &&
-                anchors.length
-              ) {
-                const caption = f.properties._stopCaption.trim();
+              const stopCaption =
+                typeof f.properties?._stopCaption === "string"
+                  ? f.properties._stopCaption.trim()
+                  : annotationKind === "stop" &&
+                      layer.style.labelProperty === "badge" &&
+                      typeof f.properties?.label === "string"
+                    ? f.properties.label.trim()
+                    : "";
+              if (annotationKind === "stop" && stopCaption && anchors.length) {
+                const caption = stopCaption;
                 const capSize = Math.max(10, (layer.style.labelSize ?? 12) - 1);
                 ctx.font = `600 ${capSize}px "Avenir Next", sans-serif`;
                 const capHalfW = ctx.measureText(caption).width / 2 + 7;
@@ -465,6 +478,9 @@ export class ChatLayers {
               ctx.stroke();
             }
             ctx.restore();
+            continue;
+          }
+          if (annotationKind === "ruler_label") {
             continue;
           }
           if (annotationKind === "stop-connector") {
