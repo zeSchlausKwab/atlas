@@ -6,14 +6,18 @@ import {
 } from "../../format/src/index";
 import { FEATURE_KINDS, type FeatureKind } from "../../features/src/index";
 import { NO_SIZE_LIMIT } from "./capacity";
+import { bounds as polygonBounds, validatePolygon } from "../../offline/src/geometry";
 import type { PackageSelection } from "./selection";
 import {
   buildCanonicalShardRecipe,
   parseZ5ShardId,
+  shardBounds,
+  type Bounds,
   type CanonicalShardProfile,
 } from "./shards";
 import { worldOverviewSelection } from "./world-overview";
 import {
+  CONTINENTS,
   DRIVING_ROUTING_RATIO,
   FULL_ROUTING_RATIO,
   FULL_STACK_RATIO,
@@ -27,6 +31,7 @@ import {
 
 export type BatchTemplateId =
   | "world-overview"
+  | "world-ocean"
   | "world-geometry"
   | "world-geometry-driving"
   | "world-nav-driving"
@@ -35,12 +40,22 @@ export type BatchTemplateId =
 
 export const BATCH_TEMPLATE_IDS: readonly BatchTemplateId[] = [
   "world-overview",
+  "world-ocean",
   "world-geometry",
   "world-geometry-driving",
   "world-nav-driving",
   "regional-nav",
   "regional-full",
 ] as const;
+
+export type OceanScopeId = "world" | "all" | "emea" | ContinentId | "custom";
+
+export interface OceanBasemapPlan {
+  bounds: Bounds;
+  minZoom: number;
+  maxZoom: number;
+  oceanSha256: string;
+}
 
 export interface BatchOverrides {
   minZoom?: number;
@@ -61,14 +76,14 @@ export interface BatchOverrides {
 
 export interface BatchShardRequest {
   template: BatchTemplateId;
-  scope?: "world" | "all" | ContinentId | "custom";
-  continent?: ContinentId | "all" | "world";
+  scope?: "world" | "all" | "emea" | ContinentId | "continent" | "custom";
+  continent?: ContinentId | "all" | "world" | "emea";
   shards?: readonly string[];
   polygon?: [number, number][];
   name?: string;
-  /** Verified source snapshot hash (64 lowercase hex) for PBF-compiled builds. */
-  snapshot: string;
-  /** Optional ocean source fingerprint — ONLY attached when `includeOcean === true` (default false). */
+  /** Verified source snapshot hash (64 lowercase hex) for PBF-compiled builds; omitted for `world-ocean` / Natural Earth `world-overview`. */
+  snapshot?: string;
+  /** Optional ocean source fingerprint — attached when `includeOcean === true` or `template === "world-ocean"`. */
   ocean?: { sha256: string };
   includeOcean?: boolean;
   /** Automatically prune `.osm-preparation` scratch after each completed shard (default true). */
@@ -89,6 +104,7 @@ export interface BatchShardPlanItem {
   shard?: string;
   name: string;
   naturalEarth?: boolean;
+  oceanBasemap?: OceanBasemapPlan;
   selection: PackageSelection;
   estimatedBytes: number;
 }
@@ -106,6 +122,9 @@ export interface BatchShardPlan {
 }
 
 const MIB = 1024 * 1024;
+const GIB = 1024 * MIB;
+const SHA256_RE = /^[a-f0-9]{64}$/;
+const WORLD_BOUNDS: Bounds = [-180, -85, 180, 85];
 const WORLD_RECT: [number, number][] = [
   [-180, -85],
   [180, -85],
@@ -113,6 +132,111 @@ const WORLD_RECT: [number, number][] = [
   [-180, 85],
   [-180, -85],
 ];
+
+const OCEAN_CONTINENT_ESTIMATE_MIB: Record<ContinentId | "emea", number> = {
+  europe: 250,
+  emea: 420,
+  "north-america": 380,
+  asia: 420,
+  "south-america": 180,
+  africa: 140,
+  oceania: 240,
+};
+
+function clampBoundsToWorld(bbox: Bounds): Bounds {
+  const west = Math.max(-180, Math.min(180, bbox[0]));
+  const south = Math.max(-85, Math.min(85, bbox[1]));
+  const east = Math.max(-180, Math.min(180, bbox[2]));
+  const north = Math.max(-85, Math.min(85, bbox[3]));
+  if (west >= east || south >= north) {
+    throw new Error("Ocean basemap bounds must have positive width and height");
+  }
+  return [west, south, east, north];
+}
+
+function unionBounds(list: readonly Bounds[]): Bounds {
+  let west = Infinity;
+  let south = Infinity;
+  let east = -Infinity;
+  let north = -Infinity;
+  for (const [w, s, e, n] of list) {
+    if (w < west) west = w;
+    if (s < south) south = s;
+    if (e > east) east = e;
+    if (n > north) north = n;
+  }
+  return clampBoundsToWorld([west, south, east, north]);
+}
+
+function boundsToSelectionPolygon([w, s, e, n]: Bounds): [number, number][] {
+  return [
+    [w, s],
+    [e, s],
+    [e, n],
+    [w, n],
+  ];
+}
+
+/** Geographic `[west, south, east, north]` bounds covering a continent (or `"world"` / `"emea"`), clamped to `±85°`. */
+export function oceanBoundsForScope(
+  scope: "world" | "all" | "emea" | ContinentId,
+): Bounds {
+  if (scope === "world" || scope === "all") return [...WORLD_BOUNDS];
+  if (scope === "emea") {
+    const cells = [
+      ...z5CellsByContinent("europe"),
+      ...z5CellsByContinent("africa"),
+    ];
+    const [w, s, e, n] = unionBounds(cells.map((c) => c.bounds));
+    // Extend east to 67.5° (x=21) to include Arabian Peninsula / Persian Gulf / Levant.
+    return clampBoundsToWorld([w, s, Math.max(e, 67.5), n]);
+  }
+  const cells = z5CellsByContinent(scope);
+  if (!cells.length) {
+    throw new Error(`No canonical z5 land cells found for continent "${scope}"`);
+  }
+  return unionBounds(cells.map((c) => c.bounds));
+}
+
+function estimateOceanBasemapBytes(
+  scope: "world" | "emea" | ContinentId | "custom",
+  bbox: Bounds,
+): number {
+  if (scope === "world") return Math.round(1.2 * GIB);
+  if (scope !== "custom") return OCEAN_CONTINENT_ESTIMATE_MIB[scope] * MIB;
+  const lonSpan = Math.max(0.01, bbox[2] - bbox[0]);
+  const latSpan = Math.max(0.01, bbox[3] - bbox[1]);
+  const areaFraction = (lonSpan * latSpan) / (360 * 170);
+  return Math.round(
+    Math.max(16 * MIB, Math.min(1.2 * GIB, 1.2 * GIB * Math.pow(areaFraction, 0.6))),
+  );
+}
+
+function defaultOceanName(
+  scope: "world" | "emea" | ContinentId | "custom",
+  minZoom: number,
+  maxZoom: number,
+): string {
+  const zoomTag = `(z${minZoom}–${maxZoom})`;
+  if (scope === "world") return `Global Ocean & Coastlines ${zoomTag}`;
+  if (scope === "emea") return `EMEA Ocean & Coastlines ${zoomTag}`;
+  if (scope === "custom") return `Regional Ocean & Coastlines ${zoomTag}`;
+  const label = CONTINENTS.find((c) => c.id === scope)?.label ?? scope;
+  return `${label} Ocean & Coastlines ${zoomTag}`;
+}
+
+function normalizeCustomPolygon(raw: readonly [number, number][]): [number, number][] {
+  const pts: [number, number][] = raw.map(([x, y]) => [x, y]);
+  if (pts.length >= 4) {
+    const first = pts[0]!;
+    const last = pts[pts.length - 1]!;
+    if (Math.hypot(first[0] - last[0], first[1] - last[1]) < 1e-8) {
+      pts.pop();
+    }
+  }
+  validatePolygon(pts);
+  return pts;
+}
 
 function validateTemplate(value: unknown): BatchTemplateId {
   if (
@@ -128,8 +252,13 @@ function validateTemplate(value: unknown): BatchTemplateId {
 
 function defaultCollectionFor(
   template: BatchTemplateId,
-  continent: ContinentId | "world" | "custom",
+  continent: ContinentId | "world" | "emea" | "custom",
 ): string {
+  if (template === "world-ocean") {
+    if (continent === "world") return "world-ocean";
+    if (continent === "custom") return "regional-ocean";
+    return `${continent}-ocean`;
+  }
   if (template === "world-geometry") {
     return continent === "world" || continent === "custom"
       ? "world-geometry"
@@ -201,9 +330,9 @@ function normalizeShardList(rawShards: readonly string[]): string[] {
 }
 
 /**
- * Expand a Host Console v4 template (`world-overview`, `world-geometry`,
+ * Expand a Host Console v4 template (`world-overview`, `world-ocean`, `world-geometry`,
  * `world-geometry-driving`, `world-nav-driving`, `regional-nav`, `regional-full`)
- * into an ordered sequential build plan with `ocean: false` by default,
+ * into an ordered sequential build plan with `ocean: false` by default for PBF builds,
  * canonical `z5` shard determinism (`paddingCells: 1`), and scratch auto-prune defaults.
  */
 export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
@@ -222,6 +351,129 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
     typeof req.manifestRevision === "string" && req.manifestRevision.trim()
       ? req.manifestRevision.trim()
       : new Date().toISOString().slice(0, 10);
+  const requireSnapshot = (): string => {
+    if (typeof req.snapshot !== "string" || !req.snapshot.trim()) {
+      throw new Error(`Template "${template}" requires a PBF source snapshot`);
+    }
+    return req.snapshot;
+  };
+
+  if (template === "world-ocean") {
+    if (
+      req.ocean !== undefined &&
+      (!req.ocean || typeof req.ocean.sha256 !== "string" || !SHA256_RE.test(req.ocean.sha256))
+    ) {
+      throw new Error("Invalid ocean source fingerprint");
+    }
+    const oceanSha256 =
+      req.ocean?.sha256 ??
+      (typeof req.snapshot === "string" && SHA256_RE.test(req.snapshot)
+        ? req.snapshot
+        : "0".repeat(64));
+    const minZoom = overrides.minZoom ?? 0;
+    const maxZoom = overrides.maxZoom ?? 14;
+    if (
+      !Number.isInteger(minZoom) ||
+      !Number.isInteger(maxZoom) ||
+      minZoom < 0 ||
+      maxZoom > 16 ||
+      minZoom > maxZoom
+    ) {
+      throw new Error("Ocean basemap zoom range must satisfy 0 <= minZoom <= maxZoom <= 16");
+    }
+
+    let resolvedScope: "world" | "emea" | ContinentId | "custom" = "world";
+    let resolvedBounds: Bounds;
+    if (Array.isArray(req.shards) && req.shards.length > 0) {
+      const targetShards = normalizeShardList(req.shards);
+      resolvedBounds = unionBounds(
+        targetShards.map((s) => {
+          const { z, x, y } = parseZ5ShardId(s);
+          return shardBounds(z, x, y);
+        }),
+      );
+      resolvedScope = "custom";
+    } else if (Array.isArray(req.polygon) && req.polygon.length > 0) {
+      const normalized = normalizeCustomPolygon(req.polygon);
+      resolvedBounds = clampBoundsToWorld(polygonBounds(normalized));
+      resolvedScope = "custom";
+    } else {
+      const scopeRaw =
+        req.continent ??
+        (req.scope === "continent" ? undefined : req.scope) ??
+        "world";
+      if (scopeRaw === "world" || scopeRaw === "all") {
+        resolvedScope = "world";
+        resolvedBounds = oceanBoundsForScope("world");
+      } else if (scopeRaw === "emea") {
+        resolvedScope = "emea";
+        resolvedBounds = oceanBoundsForScope("emea");
+      } else if (isValidContinentId(scopeRaw)) {
+        resolvedScope = scopeRaw;
+        resolvedBounds = oceanBoundsForScope(scopeRaw);
+      } else if (scopeRaw === "custom") {
+        throw new Error(
+          'Template "world-ocean" with custom scope requires a polygon with at least 3 vertices or canonical z5 shards',
+        );
+      } else {
+        throw new Error(`Invalid scope for world-ocean: ${String(scopeRaw)}`);
+      }
+    }
+
+    const name =
+      typeof req.name === "string" && req.name.trim()
+        ? req.name.trim().slice(0, 80)
+        : defaultOceanName(resolvedScope, minZoom, maxZoom);
+    const collection =
+      typeof req.manifestCollection === "string" && req.manifestCollection.trim()
+        ? req.manifestCollection.trim()
+        : defaultCollectionFor(template, resolvedScope);
+    const estimatedBytes = estimateOceanBasemapBytes(resolvedScope, resolvedBounds);
+    const oceanBasemap: OceanBasemapPlan = {
+      bounds: resolvedBounds,
+      minZoom,
+      maxZoom,
+      oceanSha256,
+    };
+    const selection: PackageSelection = {
+      name,
+      snapshot: oceanSha256,
+      polygon: boundsToSelectionPolygon(resolvedBounds),
+      minZoom,
+      maxZoom,
+      layers: ["water"],
+      placeNames: false,
+      streetNames: false,
+      pois: false,
+      profiles: [],
+      search: false,
+      reverse: false,
+      peaks: false,
+      featureKinds: [],
+      paddingCells: 0,
+      maxBytes: overrides.maxBytes ?? NO_SIZE_LIMIT,
+      ocean: { sha256: oceanSha256 },
+    };
+
+    return {
+      template,
+      scope: resolvedScope,
+      autoPruneScratch,
+      autoUpdateManifest: false,
+      manifestCollection: collection,
+      manifestRevision: revision,
+      skippedShards: [],
+      estimatedTotalBytes: estimatedBytes,
+      items: [
+        {
+          name,
+          oceanBasemap,
+          selection,
+          estimatedBytes,
+        },
+      ],
+    };
+  }
 
   if (template === "world-overview") {
     const name =
@@ -254,7 +506,7 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
     }
     const selection: PackageSelection = {
       name,
-      snapshot: req.snapshot,
+      snapshot: requireSnapshot(),
       polygon: WORLD_RECT,
       minZoom: 0,
       maxZoom: overrides.maxZoom ?? 6,
@@ -337,7 +589,7 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
       );
       const recipe = buildCanonicalShardRecipe({
         shard,
-        snapshot: req.snapshot,
+        snapshot: requireSnapshot(),
         profile,
         name,
         minZoom: overrides.minZoom ?? 5,
@@ -416,7 +668,7 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
             );
       const recipe = buildCanonicalShardRecipe({
         shard,
-        snapshot: req.snapshot,
+        snapshot: requireSnapshot(),
         profile: shardProfile,
         name,
         minZoom: overrides.minZoom ?? 5,
@@ -484,7 +736,7 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
 
   const selection: PackageSelection = {
     name,
-    snapshot: req.snapshot,
+    snapshot: requireSnapshot(),
     polygon: req.polygon,
     minZoom: overrides.minZoom ?? 0,
     maxZoom: overrides.maxZoom ?? 16,

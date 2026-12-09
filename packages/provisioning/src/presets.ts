@@ -34,6 +34,16 @@ export const PREPARATION_PRESETS: readonly PreparationPreset[] = [
       "Compact OSM country map: national borders and polygons, cities/towns, large lakes, named rivers and sea fill at z0–6. Selects country-level data early and generalizes geometry before storage. Suitable for visual comparisons, not precise boundary measurements.",
   },
   {
+    id: "world-ocean",
+    label: "World · ocean & coastlines (z0–14)",
+    group: "World",
+    world: true,
+    maxZoom: 14,
+    fields: ["layer-water", "ocean"],
+    description:
+      "Standalone adaptive Ocean & Coastlines ATLAS v4 basemap (z0–14) compiled directly from water-polygons-split-4326.zip (~1.2 GiB global, ~250 MiB Europe) with zero OSM PBF compilation required. Composes additively underneath ocean-less z5 geometry shards.",
+  },
+  {
     id: "world-admin",
     compactWorld: true,
     label: "World · information visualization",

@@ -102,8 +102,51 @@ import {
   buildBatchPlan,
   type BatchOverrides,
   type BatchTemplateId,
+  type OceanBasemapPlan,
 } from "../../packages/provisioning/src/batch-shards";
 import { PbfSources } from "./pbf-sources";
+
+export interface OceanBasemapOptions {
+  oceanZipPath: string;
+  oceanSource: { url: string; sha256: string; bytes: number };
+  outputPath: string;
+  workDir: string;
+  name: string;
+  bounds?: [number, number, number, number];
+  minZoom?: number;
+  maxZoom?: number;
+  signal?: AbortSignal;
+  progress?: (message: string) => void;
+}
+
+export interface OceanBasemapResult {
+  outputPath: string;
+  bytes: number;
+  coastalTiles: number;
+  solidLeaves: number;
+  packedBlocks: number;
+}
+
+export interface OceanBasemapModule {
+  buildOceanBasemap: (options: OceanBasemapOptions) => Promise<OceanBasemapResult>;
+}
+
+const OCEAN_BASEMAP_MODULE_PATH = "../../packages/cli/src/ocean-basemap";
+
+/** Typed dynamic loader for `packages/cli/src/ocean-basemap.ts`. */
+export const loadOceanBasemap = (): Promise<OceanBasemapModule> =>
+  import(OCEAN_BASEMAP_MODULE_PATH as string) as Promise<OceanBasemapModule>;
+
+function oceanBasemapWorkspaceAllowance(spec: OceanBasemapPlan): number {
+  const lonSpan = Math.max(0.01, spec.bounds[2] - spec.bounds[0]);
+  const latSpan = Math.max(0.01, spec.bounds[3] - spec.bounds[1]);
+  const areaFraction = (lonSpan * latSpan) / (360 * 170);
+  const estimatedOutput = Math.max(
+    64 * 1024 ** 2,
+    Math.min(1.5 * 1024 ** 3, 1.2 * 1024 ** 3 * Math.pow(areaFraction, 0.6)),
+  );
+  return DISK_RESERVE + Math.round(estimatedOutput * 2 + 1024 ** 3);
+}
 
 export interface BatchJobMetadata {
   batchId: string;
@@ -331,6 +374,7 @@ export interface PreparationJob {
   archiveImport?: ArchiveImport;
   compositionExport?: CompositionExport;
   naturalEarth?: boolean;
+  oceanBasemap?: OceanBasemapPlan;
   rasterAmendment?: RasterAmendment;
   sourceAtlasId?: string;
   amendment?: HostedAmendment;
@@ -440,12 +484,13 @@ async function drainToRing(
 export function laneForJob(
   job: Pick<
     PreparationJob,
-    "cachedSource" | "sourcePlan" | "capabilityChange"
+    "cachedSource" | "sourcePlan" | "capabilityChange" | "oceanBasemap"
   >,
 ): PreparationLane {
   if (
     job.cachedSource ||
     job.sourcePlan ||
+    job.oceanBasemap ||
     (job.capabilityChange && job.capabilityChange.sourceKind !== "atlas")
   )
     return "heavy";
@@ -571,9 +616,11 @@ export class Preparations {
           ? "Server stopped. Requeue to copy the imagery revision again; original files are retained."
           : job.archiveImport
             ? "Server stopped. Resume to verify or import the saved upload again."
-            : job.cachedSource || job.imageImport
-              ? "Server stopped. Resume to reuse completed compiler stages."
-              : "Server stopped during preparation. Create the excerpt again.";
+            : job.oceanBasemap
+              ? "Server stopped during ocean basemap preparation. Resume or queue again."
+              : job.cachedSource || job.imageImport
+                ? "Server stopped. Resume to reuse completed compiler stages."
+                : "Server stopped during preparation. Create the excerpt again.";
         await manager.cleanup(
           job.id,
           !!job.cachedSource ||
@@ -1314,6 +1361,7 @@ export class Preparations {
       rasterAmendment?: RasterAmendment;
       compositionExport?: CompositionExport;
       naturalEarth?: boolean;
+      oceanBasemap?: OceanBasemapPlan;
       allowStorageRisk?: boolean;
       batchMeta?: BatchJobMetadata;
       autoPruneScratch?: boolean;
@@ -1343,8 +1391,10 @@ export class Preparations {
     const naturalEarth = previous?.naturalEarth ?? extra?.naturalEarth ?? false;
     if (typeof naturalEarth !== "boolean")
       throw Error("Invalid world overview recipe");
+    const oceanBasemap = previous?.oceanBasemap ?? extra?.oceanBasemap;
     if (naturalEarth) {
       if (
+        oceanBasemap ||
         extra?.sourcePlanId ||
         extra?.cachedSourceId ||
         extra?.sourceAtlasId ||
@@ -1359,6 +1409,57 @@ export class Preparations {
       value = worldOverviewSelection(
         previous?.name ?? (value as { name?: unknown })?.name,
       );
+    }
+    let oceanBasemapSource: Awaited<ReturnType<typeof configuredOcean>> | undefined;
+    if (oceanBasemap) {
+      if (
+        naturalEarth ||
+        extra?.sourcePlanId ||
+        extra?.cachedSourceId ||
+        extra?.sourceAtlasId ||
+        extra?.amendment ||
+        extra?.capabilityChange ||
+        extra?.rasterAmendment ||
+        extra?.compositionExport ||
+        previous?.imageImport ||
+        previous?.archiveImport
+      ) {
+        throw new Error("Choose one preparation type");
+      }
+      if (
+        typeof oceanBasemap !== "object" ||
+        !Array.isArray(oceanBasemap.bounds) ||
+        oceanBasemap.bounds.length !== 4 ||
+        !oceanBasemap.bounds.every(
+          (n) => typeof n === "number" && Number.isFinite(n),
+        ) ||
+        oceanBasemap.bounds[0] < -180 ||
+        oceanBasemap.bounds[2] > 180 ||
+        oceanBasemap.bounds[0] >= oceanBasemap.bounds[2] ||
+        oceanBasemap.bounds[1] < -85 ||
+        oceanBasemap.bounds[3] > 85 ||
+        oceanBasemap.bounds[1] >= oceanBasemap.bounds[3] ||
+        !Number.isInteger(oceanBasemap.minZoom) ||
+        !Number.isInteger(oceanBasemap.maxZoom) ||
+        oceanBasemap.minZoom < 0 ||
+        oceanBasemap.maxZoom > 16 ||
+        oceanBasemap.minZoom > oceanBasemap.maxZoom ||
+        typeof oceanBasemap.oceanSha256 !== "string" ||
+        !/^[a-f0-9]{64}$/.test(oceanBasemap.oceanSha256)
+      ) {
+        throw new Error("Invalid ocean basemap recipe");
+      }
+      oceanBasemapSource = await configuredOcean();
+      if (!oceanBasemapSource) {
+        throw new Error(
+          "Ocean & Coastlines basemap requires ATLAS_OCEAN_SOURCE to be configured on this server.",
+        );
+      }
+      if (oceanBasemapSource.sha256 !== oceanBasemap.oceanSha256) {
+        throw new Error(
+          "Configured ocean source changed since this job was planned. Reload and queue again.",
+        );
+      }
     }
     const imageImport = previous?.imageImport;
     const archiveImport = previous?.archiveImport;
@@ -1473,6 +1574,7 @@ export class Preparations {
       !archiveImport &&
       !imageImport &&
       !compositionExport &&
+      !oceanBasemap &&
       (cached || plan) &&
       cached?.kind !== "planet"
     )
@@ -1480,7 +1582,7 @@ export class Preparations {
         "A world preparation requires a verified planet PBF; regional sources cannot supply worldwide coverage.",
       );
     const selectedOcean = (value as PackageSelection)?.ocean;
-    if (selectedOcean) {
+    if (selectedOcean && !oceanBasemap) {
       const ocean = await configuredOcean();
       if (
         !cached ||
@@ -1494,6 +1596,11 @@ export class Preparations {
     }
     if (naturalEarth) {
       // Fixed pinned world recipe; no parent archive or PBF needed.
+    } else if (oceanBasemap) {
+      validateSelectionScope(value, {
+        ...WORLD_SOURCE,
+        snapshot: oceanBasemap.oceanSha256,
+      });
     } else if (compositionExport) {
       // Each independent member is pinned above; the parent is only a container.
     } else if (rasterPlan) {
@@ -1577,6 +1684,7 @@ export class Preparations {
       !archiveImport &&
       !compositionExport &&
       !naturalEarth &&
+      !oceanBasemap &&
       selection.paddingCells !== CANONICAL_ROUTING_PADDING_CELLS
     ) {
       throw new Error(
@@ -1599,7 +1707,9 @@ export class Preparations {
     const atlasManifest = atlas?.manifest ?? this.source;
     const needed = naturalEarth
       ? DISK_RESERVE + WORLD_WORKSPACE_ALLOWANCE
-      : compositionInputs
+      : oceanBasemap
+        ? oceanBasemapWorkspaceAllowance(oceanBasemap)
+        : compositionInputs
         ? DISK_RESERVE +
           compositionInputs.reduce((n, i) => n + i.bytes, 0) * 2.1
         : rasterPlan
@@ -1649,6 +1759,7 @@ export class Preparations {
       cachedSource: cached,
       sourcePlan: plan,
       capabilityChange: capabilityPlan?.change,
+      oceanBasemap,
     });
     // Existing jobs keep their exact paths. New cached-PBF builds can use the configured disk.
     const workspace =
@@ -1682,6 +1793,7 @@ export class Preparations {
         archiveImport,
         compositionExport,
         naturalEarth,
+        ...(oceanBasemap ? { oceanBasemap } : {}),
         rasterAmendment,
         sourceAtlasId: atlas?.id,
         amendment,
@@ -1741,6 +1853,7 @@ export class Preparations {
         archiveImport,
         compositionExport,
         naturalEarth,
+        ...(oceanBasemap ? { oceanBasemap } : {}),
         rasterAmendment,
         sourceAtlasId: atlas?.id,
         amendment,
@@ -1751,11 +1864,13 @@ export class Preparations {
             ? "Opening uploaded archive…"
             : imageImport
               ? "Opening uploaded image and saved tiles…"
-              : cached
-                ? "Opening verified cached PBF and saved compiler stages…"
-                : plan
-                  ? `Preparing ${plan.region.name} from OSM PBF…`
-                  : "Opening the source snapshot…",
+              : oceanBasemap
+                ? "Preparing Ocean & Coastlines basemap…"
+                : cached
+                  ? "Opening verified cached PBF and saved compiler stages…"
+                  : plan
+                    ? `Preparing ${plan.region.name} from OSM PBF…`
+                    : "Opening the source snapshot…",
           completed: 0,
           total: 0,
           readBytes: 0,
@@ -1948,6 +2063,19 @@ export class Preparations {
         output: this.path(id),
         selection: job.selection,
         naturalEarth,
+        oceanBasemap:
+          oceanBasemap && oceanBasemapSource
+            ? {
+                ...oceanBasemap,
+                oceanZipPath: oceanBasemapSource.path,
+                oceanSource: {
+                  url: oceanBasemapSource.url,
+                  sha256: oceanBasemapSource.sha256,
+                  bytes: oceanBasemapSource.bytes,
+                },
+              }
+            : undefined,
+        autoPruneScratch,
         sourcePlan: plan,
         cachedSource: cached,
         imageImport,
@@ -2369,7 +2497,7 @@ export class Preparations {
       storage: await this.inspectScratchStorage(),
     };
   }
-  /** Queue a Host Console v4 multi-shard or template batch (`world-overview`, `world-geometry`, `world-geometry-driving`, `world-nav-driving`, `regional-nav`, `regional-full`). */
+  /** Queue a Host Console v4 multi-shard or template batch (`world-overview`, `world-ocean`, `world-geometry`, `world-geometry-driving`, `world-nav-driving`, `regional-nav`, `regional-full`). */
   async createBatch(raw: Record<string, unknown>): Promise<{
     batchId: string;
     template: BatchTemplateId;
@@ -2387,39 +2515,65 @@ export class Preparations {
       throw new Error("Server is stopping; try again after restart.");
     }
     const template = raw.template as BatchTemplateId;
-    const cachedList = await verifiedSources(this.sourceDirectory);
-    let cachedSource =
-      typeof raw.cachedSourceId === "string" && raw.cachedSourceId.trim()
-        ? cachedList.find((s) => s.id === raw.cachedSourceId)
-        : undefined;
-    if (
-      typeof raw.cachedSourceId === "string" &&
-      raw.cachedSourceId.trim() &&
-      !cachedSource
-    ) {
-      throw new Error(`Verified cached PBF source not found: ${raw.cachedSourceId}`);
-    }
-    if (!cachedSource && template !== "world-overview") {
+    const isWorldOcean = template === "world-ocean";
+    let cachedSource:
+      | Awaited<ReturnType<typeof verifiedSources>>[number]
+      | undefined;
+    if (!isWorldOcean) {
+      const cachedList = await verifiedSources(this.sourceDirectory);
       cachedSource =
-        cachedList.find((s) => s.kind === "planet") ?? cachedList[0];
-    } else if (!cachedSource && template === "world-overview" && raw.useNaturalEarth !== true) {
-      cachedSource = cachedList.find((s) => s.kind === "planet");
+        typeof raw.cachedSourceId === "string" && raw.cachedSourceId.trim()
+          ? cachedList.find((s) => s.id === raw.cachedSourceId)
+          : undefined;
+      if (
+        typeof raw.cachedSourceId === "string" &&
+        raw.cachedSourceId.trim() &&
+        !cachedSource
+      ) {
+        throw new Error(
+          `Verified cached PBF source not found: ${raw.cachedSourceId}`,
+        );
+      }
+      if (!cachedSource && template !== "world-overview") {
+        cachedSource =
+          cachedList.find((s) => s.kind === "planet") ?? cachedList[0];
+      } else if (
+        !cachedSource &&
+        template === "world-overview" &&
+        raw.useNaturalEarth !== true
+      ) {
+        cachedSource = cachedList.find((s) => s.kind === "planet");
+      }
     }
 
     const useNaturalEarth =
       template === "world-overview" &&
       (raw.useNaturalEarth === true || !cachedSource);
 
-    if (!useNaturalEarth && !cachedSource && !this.source) {
+    if (!useNaturalEarth && !isWorldOcean && !cachedSource && !this.source) {
       throw new Error(
         "No verified local OSM PBF source found. Download or register a Planet/Regional PBF in Source files first.",
       );
     }
 
-    const includeOcean = raw.includeOcean === true;
+    const includeOcean = isWorldOcean || raw.includeOcean === true;
     const ocean = includeOcean
-      ? await configuredOcean().catch(() => undefined)
+      ? await configuredOcean().catch((err) => {
+          if (isWorldOcean) {
+            throw new Error(
+              err instanceof Error
+                ? err.message
+                : "Configured ocean source is invalid.",
+            );
+          }
+          return undefined;
+        })
       : undefined;
+    if (isWorldOcean && !ocean) {
+      throw new Error(
+        "Ocean & Coastlines basemap requires ATLAS_OCEAN_SOURCE to be configured on this server.",
+      );
+    }
     if (includeOcean && !ocean) {
       throw new Error(
         "Ocean sea-fill was requested, but no ocean source is configured on this server.",
@@ -2437,7 +2591,9 @@ export class Preparations {
       }
     }
 
-    const snapshot = cachedSource?.sha256 ?? this.source?.snapshot ?? "0".repeat(64);
+    const snapshot = isWorldOcean
+      ? ocean!.sha256
+      : (cachedSource?.sha256 ?? this.source?.snapshot ?? "0".repeat(64));
     const plan = buildBatchPlan({
       template,
       scope: raw.scope as any,
@@ -2495,7 +2651,8 @@ export class Preparations {
         ...item.selection,
         ...(item.shard ? { shard: item.shard } : {}),
         ...(item.naturalEarth ? { naturalEarth: true } : {}),
-        ...(!item.naturalEarth && cachedSource
+        ...(item.oceanBasemap ? { oceanBasemap: item.oceanBasemap } : {}),
+        ...(!item.naturalEarth && !item.oceanBasemap && cachedSource
           ? { cachedSourceId: cachedSource.id }
           : {}),
         allowStorageRisk,
@@ -2593,7 +2750,9 @@ export class Preparations {
         },
         oceanSource: await configuredOcean()
           .then((v) =>
-            v && Bun.which("ogr2ogr") ? { url: v.url, sha256: v.sha256 } : null,
+            v && Bun.which("ogr2ogr")
+              ? { url: v.url, sha256: v.sha256, bytes: v.bytes }
+              : null,
           )
           .catch(() => null),
         routingCompiler: {

@@ -42,12 +42,69 @@ import type { ValidationController } from "./host-validation";
 
 export type CreateTemplateId =
   | "world-overview"
+  | "world-ocean"
   | "world-geometry"
   | "world-geometry-driving"
   | "world-nav-driving"
   | "regional-nav"
   | "regional-full"
   | "optional-upload";
+
+export type OceanScopeOptionId =
+  | "world"
+  | "europe"
+  | "emea"
+  | "north-america"
+  | "asia"
+  | "south-america"
+  | "africa"
+  | "oceania";
+
+const OCEAN_SCOPE_META: Record<
+  OceanScopeOptionId,
+  { label: string; defaultName: string; estimate: string }
+> = {
+  world: {
+    label: "All World",
+    defaultName: "Global Ocean & Coastlines (z0–14)",
+    estimate: "~1.2 GiB",
+  },
+  europe: {
+    label: "Europe",
+    defaultName: "Europe Ocean & Coastlines (z0–14)",
+    estimate: "~250 MiB",
+  },
+  emea: {
+    label: "EMEA",
+    defaultName: "EMEA Ocean & Coastlines (z0–14)",
+    estimate: "~420 MiB",
+  },
+  "north-america": {
+    label: "North America",
+    defaultName: "North America Ocean & Coastlines (z0–14)",
+    estimate: "~380 MiB",
+  },
+  asia: {
+    label: "Asia",
+    defaultName: "Asia Ocean & Coastlines (z0–14)",
+    estimate: "~420 MiB",
+  },
+  "south-america": {
+    label: "South America",
+    defaultName: "South America Ocean & Coastlines (z0–14)",
+    estimate: "~180 MiB",
+  },
+  africa: {
+    label: "Africa",
+    defaultName: "Africa Ocean & Coastlines (z0–14)",
+    estimate: "~140 MiB",
+  },
+  oceania: {
+    label: "Oceania",
+    defaultName: "Oceania Ocean & Coastlines (z0–14)",
+    estimate: "~240 MiB",
+  },
+};
 
 export type SourceMode = "compile" | "mirror";
 type AreaPickMode = "shard" | "rect" | "polygon";
@@ -140,6 +197,31 @@ const TEMPLATE_DEFAULTS: Record<
       "profile-driving": false,
       "ai-scene": false,
       "feature-boundaries": true,
+      "feature-objects": false,
+    },
+  },
+  "world-ocean": {
+    minZoom: 0,
+    maxZoom: 14,
+    ocean: true,
+    props: {
+      "layer-land": false,
+      "layer-water": true,
+      "layer-roads": false,
+      "layer-railways": false,
+      "layer-buildings": false,
+      "layer-peaks": false,
+      places: false,
+      streets: false,
+      pois: false,
+      search: false,
+      reverse: false,
+      "query-peaks": false,
+      "profile-walking": false,
+      "profile-cycling": false,
+      "profile-driving": false,
+      "ai-scene": false,
+      "feature-boundaries": false,
       "feature-objects": false,
     },
   },
@@ -278,6 +360,10 @@ export function createBuilderController(options: {
   let activeTemplate: CreateTemplateId = "regional-nav";
   let sourceMode: SourceMode = "compile";
   let selectedContinent = "europe";
+  let selectedOceanScope: OceanScopeOptionId = "world";
+  let oceanNameTouched = false;
+  let oceanSourceInfo: PreparationsPayload["oceanSource"] = null;
+  let oceanSourceLoaded = false;
   let pickMode: AreaPickMode = "shard";
   let selectedShard: string | null = "z5/17/11";
   let points: Polygon = shardPolygon(5, 17, 11);
@@ -299,12 +385,16 @@ export function createBuilderController(options: {
   const continentButtons = Array.from(
     document.querySelectorAll<HTMLButtonElement>("[data-continent]"),
   );
+  const oceanScopeButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>("[data-ocean-scope]"),
+  );
 
   const buildForm = document.getElementById(
     "create-build-form",
   ) as HTMLFormElement | null;
   const optionalPanel = document.getElementById("create-optional-panel");
   const worldOverviewBox = document.getElementById("create-world-overview-box");
+  const oceanBasemapBox = document.getElementById("create-ocean-basemap-box");
   const continentBox = document.getElementById("create-continent-box");
   const mirrorBox = document.getElementById("create-mirror-box");
   const areaBox = document.getElementById("create-area-box");
@@ -319,6 +409,10 @@ export function createBuilderController(options: {
   const continentEstimateEl = document.getElementById(
     "create-continent-estimate",
   );
+  const oceanEstimateEl = document.getElementById("create-ocean-estimate");
+  const oceanSourceStatusEl = document.getElementById(
+    "create-ocean-source-status",
+  );
   const mirrorCountEl = document.getElementById("create-mirror-count");
   const mirrorPeersEl = document.getElementById("create-mirror-peers");
 
@@ -327,6 +421,12 @@ export function createBuilderController(options: {
   ) as HTMLInputElement | null;
   const worldNameInput = document.getElementById(
     "create-world-name",
+  ) as HTMLInputElement | null;
+  const oceanNameInput = document.getElementById(
+    "create-ocean-name",
+  ) as HTMLInputElement | null;
+  const oceanAutoPruneToggle = document.getElementById(
+    "create-ocean-auto-prune",
   ) as HTMLInputElement | null;
   const shardInput = document.getElementById(
     "create-shard-input",
@@ -427,9 +527,39 @@ export function createBuilderController(options: {
     }
   }
 
+  function updateOceanSourceStatus() {
+    if (!oceanSourceStatusEl) return;
+    if (!oceanSourceLoaded) {
+      oceanSourceStatusEl.className = "hc-inline-alert";
+      setText(
+        oceanSourceStatusEl,
+        "Checking server ATLAS_OCEAN_SOURCE availability…",
+      );
+      return;
+    }
+    if (oceanSourceInfo) {
+      oceanSourceStatusEl.className = "hc-inline-alert";
+      const sizeText =
+        typeof oceanSourceInfo.bytes === "number" && oceanSourceInfo.bytes > 0
+          ? ` · ${storageSize(oceanSourceInfo.bytes)}`
+          : "";
+      setText(
+        oceanSourceStatusEl,
+        `ATLAS_OCEAN_SOURCE configured (SHA-256 ${oceanSourceInfo.sha256.slice(0, 12)}…${sizeText}). Ready to compile with zero OSM PBF.`,
+      );
+    } else {
+      oceanSourceStatusEl.className = "hc-inline-alert hc-inline-alert-warn";
+      setText(
+        oceanSourceStatusEl,
+        "ATLAS_OCEAN_SOURCE (water-polygons-split-4326.zip) or GDAL (ogr2ogr) is not configured on this server. Configure ATLAS_OCEAN_SOURCE to build Ocean & Coastlines archives.",
+      );
+    }
+  }
+
   function syncViewState() {
     const isOptional = activeTemplate === "optional-upload";
     const isWorldOverview = activeTemplate === "world-overview";
+    const isWorldOcean = activeTemplate === "world-ocean";
     const isContinent = isContinentTemplate(activeTemplate);
     const isRegional =
       activeTemplate === "regional-nav" || activeTemplate === "regional-full";
@@ -448,14 +578,26 @@ export function createBuilderController(options: {
         setText(btn, `${stats.label} (~${storageSize(stats.bytes)})`);
       }
     }
+    for (const btn of oceanScopeButtons) {
+      const scope = btn.dataset.oceanScope as OceanScopeOptionId | undefined;
+      btn.setAttribute("aria-pressed", String(scope === selectedOceanScope));
+    }
 
     if (buildForm) buildForm.hidden = isOptional;
     if (optionalPanel) optionalPanel.hidden = !isOptional;
     if (worldOverviewBox) worldOverviewBox.hidden = !isWorldOverview;
+    if (oceanBasemapBox) oceanBasemapBox.hidden = !isWorldOcean;
     if (continentBox) continentBox.hidden = !isContinent;
     if (areaBox) areaBox.hidden = !isRegional;
-    if (mirrorBox) mirrorBox.hidden = isOptional || sourceMode !== "mirror";
-    if (customizeDetails) customizeDetails.hidden = isOptional || isWorldOverview;
+    if (mirrorBox) mirrorBox.hidden = isOptional || isWorldOcean || sourceMode !== "mirror";
+    if (customizeDetails)
+      customizeDetails.hidden = isOptional || isWorldOverview || isWorldOcean;
+
+    if (oceanEstimateEl && isWorldOcean) {
+      const meta = OCEAN_SCOPE_META[selectedOceanScope];
+      setText(oceanEstimateEl, `${meta.label} · z0–14 · ${meta.estimate}`);
+    }
+    if (isWorldOcean) updateOceanSourceStatus();
 
     if (continentEstimateEl && isContinent) {
       const stats = continentStatsFor(activeTemplate, selectedContinent);
@@ -472,7 +614,9 @@ export function createBuilderController(options: {
     }
 
     if (submitBtn) {
-      if (sourceMode === "mirror") {
+      if (isWorldOcean) {
+        submitBtn.textContent = "Queue Ocean Basemap";
+      } else if (sourceMode === "mirror") {
         submitBtn.textContent = isContinent
           ? "Mirror Continent Shards"
           : "Mirror Selected Shard";
@@ -679,6 +823,22 @@ export function createBuilderController(options: {
     });
   }
 
+  for (const btn of oceanScopeButtons) {
+    btn.addEventListener("click", () => {
+      const scope = btn.dataset.oceanScope as OceanScopeOptionId | undefined;
+      if (!scope || !(scope in OCEAN_SCOPE_META)) return;
+      selectedOceanScope = scope;
+      if (oceanNameInput && !oceanNameTouched) {
+        oceanNameInput.value = OCEAN_SCOPE_META[scope].defaultName;
+      }
+      syncViewState();
+    });
+  }
+
+  oceanNameInput?.addEventListener("input", () => {
+    oceanNameTouched = oceanNameInput.value.trim().length > 0;
+  });
+
   for (const btn of document.querySelectorAll<HTMLButtonElement>(
     "[data-quick-shard]",
   )) {
@@ -735,6 +895,25 @@ export function createBuilderController(options: {
     setText(buildMessage, "Submitting to server queue…");
 
     try {
+      if (activeTemplate === "world-ocean") {
+        const meta = OCEAN_SCOPE_META[selectedOceanScope];
+        const name = oceanNameInput?.value.trim() || meta.defaultName;
+        const pruneScratch = oceanAutoPruneToggle
+          ? oceanAutoPruneToggle.checked
+          : autoPruneScratch;
+        await storageRequest("/admin/preparations/batch", {
+          template: "world-ocean",
+          scope: selectedOceanScope,
+          name,
+          autoPruneScratch: pruneScratch,
+        });
+        setText(buildMessage, `Queued "${name}" (${meta.label}).`);
+        reportHostNotice(`Queued "${name}".`, "Create");
+        await options.refreshPreparations();
+        openActivityDrawer();
+        return;
+      }
+
       if (sourceMode === "mirror") {
         const mirrorable = mirrorableCells();
         const targetItems =
@@ -1310,6 +1489,9 @@ export function createBuilderController(options: {
 
   function updateFromPreparations(data: PreparationsPayload) {
     cachedSources = data.cachedSources ?? [];
+    oceanSourceInfo = data.oceanSource ?? null;
+    oceanSourceLoaded = true;
+    updateOceanSourceStatus();
     if (sourceSelect) {
       const prev = sourceSelect.value;
       sourceSelect.replaceChildren();

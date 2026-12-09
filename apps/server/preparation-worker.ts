@@ -7,7 +7,8 @@ import {
 } from "../../packages/provisioning/src/work-storage";
 import { publishPrepared } from "../../packages/provisioning/src/publish-prepared";
 import { packComposition } from "../../packages/provisioning/src/composition";
-import type { CompositionExport } from "./preparations";
+import type { OceanBasemapPlan } from "../../packages/provisioning/src/batch-shards";
+import { loadOceanBasemap, type CompositionExport } from "./preparations";
 import { importArchive, type ArchiveImport } from "./archive-import";
 import {
   amendRasters,
@@ -61,6 +62,11 @@ process.on(
     output: string;
     selection: PackageSelection;
     naturalEarth?: boolean;
+    oceanBasemap?: OceanBasemapPlan & {
+      oceanZipPath: string;
+      oceanSource: { url: string; sha256: string; bytes: number };
+    };
+    autoPruneScratch?: boolean;
     sourcePlan?: PbfPlan;
     cachedSource?: VerifiedBuildSource;
     imageImport?: ImageImport;
@@ -192,6 +198,77 @@ process.on(
           abort.signal,
           report,
         );
+      } else if (data.oceanBasemap) {
+        const ob = data.oceanBasemap;
+        const startedMs = performance.now();
+        let stepCount = 0;
+        report({
+          phase: "extracting",
+          stage: "ocean-clip",
+          message: `Starting Ocean & Coastlines build (z${ob.minZoom}–${ob.maxZoom})…`,
+          completed: 0,
+          total: 0,
+          unit: "stages",
+          readBytes: ob.oceanSource.bytes,
+          writtenBytes: 0,
+        });
+        const { buildOceanBasemap } = await loadOceanBasemap();
+        const built = await buildOceanBasemap({
+          oceanZipPath: ob.oceanZipPath,
+          oceanSource: ob.oceanSource,
+          outputPath: output,
+          workDir: work,
+          name: data.selection.name,
+          bounds: ob.bounds,
+          minZoom: ob.minZoom,
+          maxZoom: ob.maxZoom,
+          signal: abort.signal,
+          progress: (message: string) => {
+            stepCount++;
+            const lower = message.toLowerCase();
+            const phase: PreparationProgress["phase"] =
+              /pack|tpk1|writing|final|assembl/.test(lower)
+                ? "packing"
+                : /verif/.test(lower)
+                  ? "verifying"
+                  : /clip|extract|chunk/.test(lower)
+                    ? "extracting"
+                    : "compiling";
+            const stage =
+              phase === "packing"
+                ? "ocean-pack"
+                : phase === "verifying"
+                  ? "verify-archive"
+                  : phase === "extracting"
+                    ? "ocean-clip"
+                    : "ocean-tiles";
+            const frac = message.match(/\b(\d+)\s*\/\s*(\d+)\b/);
+            const completed = frac ? Number(frac[1]) : stepCount;
+            const total = frac ? Number(frac[2]) : 0;
+            report({
+              phase,
+              stage,
+              message,
+              completed,
+              total,
+              unit: frac ? "cells" : "stages",
+              readBytes: ob.oceanSource.bytes,
+              writtenBytes: Bun.file(output).size || 0,
+              elapsedSeconds: (performance.now() - startedMs) / 1000,
+            });
+          },
+        });
+        report({
+          phase: "packing",
+          stage: "ocean-pack",
+          message: `Built ${built.coastalTiles.toLocaleString()} coastal tiles, ${built.solidLeaves.toLocaleString()} solid ocean leaves (${built.packedBlocks.toLocaleString()} packed blocks)`,
+          completed: 1,
+          total: 1,
+          unit: "stages",
+          readBytes: ob.oceanSource.bytes,
+          writtenBytes: built.bytes,
+          elapsedSeconds: (performance.now() - startedMs) / 1000,
+        });
       } else if (data.compositionExport) {
         const files: PackageSource[] = [],
           readers: AtlasReader[] = [];
@@ -527,7 +604,12 @@ process.on(
         manifest: verified.index.manifest,
       };
     } catch (error) {
-      for (const path of [output, output + ".part", output + ".payload.part"])
+      for (const path of [
+        output,
+        output + ".part",
+        output + ".payload.part",
+        output + ".directory.part",
+      ])
         await rm(path, { force: true }).catch(() => {});
       final = {
         type: abort.signal.aborted && !diskError ? "cancelled" : "failed",
@@ -542,12 +624,17 @@ process.on(
       await result?.close();
       await file?.close();
       await targetFile?.close();
+      const keepOceanScratch =
+        Boolean(data.oceanBasemap) &&
+        data.autoPruneScratch === false &&
+        final!.type === "ready";
       if (
-        (!data.cachedSource &&
+        !keepOceanScratch &&
+        ((!data.cachedSource &&
           !data.capabilityChange &&
           !data.imageImport &&
           !data.archiveImport) ||
-        (final!.type === "ready" && !data.archiveImport)
+          (final!.type === "ready" && !data.archiveImport))
       ) {
         if (data.workspace) {
           try {
