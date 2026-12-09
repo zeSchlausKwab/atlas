@@ -7,6 +7,7 @@ import { ArchiveUploads } from "./archive-uploads";
 import { IMAGE_MAX_BYTES } from "../../packages/raster/src/image-plan";
 import { limitedBody } from "./request-body";
 import { MapDiscovery, type DiscoveryPeerData } from "./discovery";
+import { CanonicalSnapshotManager } from "./canonical-snapshot";
 import type { MapOffer } from "../../packages/format/src/catalog";
 import { SourceCache } from "./source-cache";
 import { verifiedSources } from "./verified-sources";
@@ -228,6 +229,23 @@ discovery.onChange = (reason, immediate) => {
   eventBus.emit("discovery", { reason, immediate });
 };
 
+const canonicalSnapshot = await CanonicalSnapshotManager.open({
+  dataDir,
+  access,
+  identity,
+  discovery,
+  sourceDirectory: sourceCache.directory,
+  maps: allServedMaps,
+  onChange: (reason, immediate) => {
+    eventBus.emit("discovery", {
+      reason: `canonical-snapshot:${reason}`,
+      immediate,
+    });
+  },
+});
+discovery.getActiveCanonicalSnapshot = () => canonicalSnapshot.getActive();
+preparations.getActiveCanonicalPin = () => canonicalSnapshot.getActive();
+
 const federation = await Federation.open(
   resolve(dataDir, "federation"),
   access,
@@ -435,7 +453,8 @@ const server = Bun.serve<DiscoveryPeerData>({
                   pathname.startsWith("/admin/fips/") ||
                   pathname.startsWith("/admin/network/") ||
                   pathname.startsWith("/admin/identity/") ||
-                  pathname.startsWith("/admin/https/")
+                  pathname.startsWith("/admin/https/") ||
+                  pathname.startsWith("/admin/canonical-snapshot")
                 ? 64 * 1024
                 : /(?:^|\/)api\/(?:members\/m[0-9]{1,3}\/)?chat_tools$/.test(
                       pathname,
@@ -502,6 +521,11 @@ const server = Bun.serve<DiscoveryPeerData>({
       if (fipsResponse) return fipsResponse;
       const discovered = await discovery.handle(request, remoteAddress);
       if (discovered) return discovered;
+      const canonicalSnapshotResponse = await canonicalSnapshot.handle(
+        request,
+        remoteAddress,
+      );
+      if (canonicalSnapshotResponse) return canonicalSnapshotResponse;
       if (
         path.startsWith("/admin/federation") ||
         path.startsWith("/admin/network")
@@ -847,6 +871,7 @@ function gracefulShutdown(signal: "SIGINT" | "SIGTERM") {
     await httpsDelivery.close();
     await identity.close();
     await federation.close();
+    await canonicalSnapshot.close();
     await discovery.close();
     await mapAccess.close();
     await sourceCache.close();

@@ -15,6 +15,7 @@ import {
   finalizeEvent,
   type Event,
 } from "nostr-tools/pure";
+import { Relay } from "nostr-tools/relay";
 import { toHex, fromHex } from "@hashtree/core";
 import {
   buildTreeIndex,
@@ -25,6 +26,7 @@ import {
   mapAnnouncement,
   parseAnnouncement,
   publishAnnouncement,
+  relayUrl,
   MAP_KIND,
 } from "../../packages/hashtree/src/discovery";
 import { parseCatalog, type MapOffer } from "../../packages/format/src/catalog";
@@ -75,6 +77,13 @@ import {
   type AnnouncementServerMeta,
   type ServerIdentity,
 } from "./identity";
+import {
+  SNAPSHOT_ANNOUNCEMENT_KIND,
+  SNAPSHOT_ANNOUNCEMENT_TAG_T,
+  signSnapshotAnnouncement,
+  verifySnapshotAnnouncement,
+  type VerifiedSnapshotAnnouncement,
+} from "./canonical-snapshot";
 
 export interface AnnouncementRelayStatus {
   relay: string;
@@ -102,8 +111,15 @@ export interface AnnouncementsInspectorView {
   kind0: AnnouncementRecord | null;
   maps: AnnouncementRecord[];
   rootManifests: AnnouncementRecord[];
+  canonicalSnapshots: AnnouncementRecord[];
   lastPublishedAt: string | null;
 }
+
+export type SnapshotRelaySubscriber = (
+  url: string,
+  onEvent: (event: Event) => void,
+  signal: AbortSignal,
+) => Promise<void>;
 
 export interface DiscoveryDelivery {
   origin: string;
@@ -389,11 +405,18 @@ export class MapDiscovery {
   readonly jobs = new Map<string, Publication>();
   readonly views = new Map<string, Event>();
   readonly rootManifests = new Map<string, Event>();
+  readonly snapshotAnnouncements = new Map<string, Event>();
   onChange?: (reason: string, immediate?: boolean) => void;
+  getActiveCanonicalSnapshot?: () => VerifiedSnapshotAnnouncement | null;
   private viewRevisions = new Map<string, Event>();
   private defaultView?: string;
   private viewWrites: Promise<unknown> = Promise.resolve();
   private rootManifestWrites: Promise<unknown> = Promise.resolve();
+  private snapshotWrites: Promise<unknown> = Promise.resolve();
+  private discoveredSnapshots = new Map<string, VerifiedSnapshotAnnouncement>();
+  private snapshotSubAborts = new Map<string, AbortController>();
+  private pendingSnapshots = new Set<string>();
+  private snapshotRelayErrors = new Map<string, string[]>();
   private indexes = new Map<string, IndexedTree>();
   private v4Indexes = new Map<string, V4ArchiveBlobIndex>();
   private peers = new Set<DiscoveryPeer>();
@@ -574,6 +597,7 @@ export class MapDiscovery {
     await this.updateAnnouncements(async () => {
       this.delivery = value;
       this.lastOrigin = value.origin;
+      this.syncSnapshotSubscriptions();
       await this.refreshAnnouncementsNow(true);
     });
   }
@@ -746,6 +770,331 @@ export class MapDiscovery {
       this.onChange?.("root-manifest-relay", true);
     });
   }
+  private announceSnapshot(dTag: string, event: Event) {
+    this.pendingSnapshots.add(dTag);
+    this.snapshotRelayErrors.set(dTag, []);
+    this.queueRelay(`snapshot:${dTag}`, event, async (errors) => {
+      if (this.snapshotAnnouncements.get(dTag)?.id !== event.id) return;
+      this.snapshotRelayErrors.set(dTag, errors);
+      this.pendingSnapshots.delete(dTag);
+      this.onChange?.("canonical-snapshot-relay", true);
+    });
+  }
+  /** Ingest and strictly verify a `kind:30066` snapshot announcement event (NIP-33 latest-per-address). */
+  ingestDiscoveredSnapshotEvent(
+    event: unknown,
+  ): VerifiedSnapshotAnnouncement | null {
+    let verified: VerifiedSnapshotAnnouncement;
+    try {
+      verified = verifySnapshotAnnouncement(event);
+    } catch {
+      return null;
+    }
+    const key = `${verified.pubkey}:${verified.dTag}`;
+    const existing = this.discoveredSnapshots.get(key);
+    if (
+      existing &&
+      (existing.createdAt > verified.createdAt ||
+        (existing.createdAt === verified.createdAt &&
+          existing.eventId <= verified.eventId))
+    ) {
+      return structuredClone(existing);
+    }
+    if (!existing && this.discoveredSnapshots.size >= 200) {
+      let oldestKey: string | undefined;
+      let oldestAt = Infinity;
+      for (const [k, v] of this.discoveredSnapshots) {
+        if (v.createdAt < oldestAt) {
+          oldestAt = v.createdAt;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey) this.discoveredSnapshots.delete(oldestKey);
+    }
+    this.discoveredSnapshots.set(key, verified);
+    this.onChange?.("canonical-snapshot-discovered", true);
+    return structuredClone(verified);
+  }
+  /** Return all verified `kind:30066` monthly snapshot announcements discovered or published locally. */
+  discoveredSnapshotAnnouncements(): VerifiedSnapshotAnnouncement[] {
+    return [...this.discoveredSnapshots.values()]
+      .sort(
+        (a, b) =>
+          b.createdAt - a.createdAt || a.eventId.localeCompare(b.eventId),
+      )
+      .map((item) => structuredClone(item));
+  }
+  /** Lookup a verified `kind:30066` snapshot announcement by its 64-hex Nostr event ID. */
+  getSnapshotAnnouncementById(
+    eventId: string,
+  ): VerifiedSnapshotAnnouncement | undefined {
+    const target = eventId.trim().toLowerCase();
+    for (const item of this.discoveredSnapshots.values()) {
+      if (item.eventId === target) return structuredClone(item);
+    }
+    for (const ev of this.snapshotAnnouncements.values()) {
+      if (ev.id === target) {
+        try {
+          return verifySnapshotAnnouncement(ev, {
+            now: Math.max(Math.floor(Date.now() / 1000), ev.created_at),
+          });
+        } catch {
+          return undefined;
+        }
+      }
+    }
+    return undefined;
+  }
+  /** Persist, broadcast locally, and publish a signed `kind:30066` event to configured Nostr relays. */
+  async publishSnapshotEvent(
+    event: Event,
+    options: { relays?: string[]; timeoutMs?: number } = {},
+  ): Promise<{
+    announcement: VerifiedSnapshotAnnouncement;
+    relays: { published: string[]; failed: string[] };
+  }> {
+    const run = async () => {
+      if (this.abort.signal.aborted) {
+        throw new Error("Discovery host is closed");
+      }
+      const verified = verifySnapshotAnnouncement(event, {
+        now: Math.max(Math.floor(Date.now() / 1000), event.created_at),
+      });
+      const dTag = verified.dTag;
+      const nextMap = new Map(this.snapshotAnnouncements).set(
+        dTag,
+        verified.rawEvent,
+      );
+      const path = join(this.directory, "snapshot-announcements.json");
+      await writeFile(
+        path + ".tmp",
+        JSON.stringify({ announcements: [...nextMap.values()] }),
+      );
+      await rename(path + ".tmp", path);
+      this.snapshotAnnouncements.set(dTag, verified.rawEvent);
+      this.discoveredSnapshots.set(`${verified.pubkey}:${dTag}`, verified);
+      this.lastPublishedAt = new Date().toISOString();
+      this.broadcast(verified.rawEvent);
+
+      const urls = [
+        ...new Set(
+          (options.relays ?? this.relayUrls)
+            .map((u) => u.trim())
+            .filter(Boolean),
+        ),
+      ];
+      const timeoutMs = options.timeoutMs ?? 10_000;
+      const published: string[] = [];
+      const failed: string[] = [];
+      const errorStrings: string[] = [];
+
+      this.pendingSnapshots.add(dTag);
+      try {
+        await Promise.all(
+          urls.map(async (url) => {
+            try {
+              await this.publishRelay(
+                url,
+                verified.rawEvent,
+                timeoutMs,
+                this.abort.signal,
+              );
+              published.push(url);
+            } catch (error) {
+              failed.push(url);
+              errorStrings.push(
+                `${url}: ${error instanceof Error ? error.message : String(error)}`,
+              );
+            }
+          }),
+        );
+      } finally {
+        this.pendingSnapshots.delete(dTag);
+      }
+      this.snapshotRelayErrors.set(dTag, errorStrings);
+      this.onChange?.("canonical-snapshot", true);
+      return {
+        announcement: structuredClone(verified),
+        relays: { published, failed },
+      };
+    };
+    const write = this.snapshotWrites.then(run);
+    this.snapshotWrites = write.catch(() => {});
+    return write;
+  }
+  private syncSnapshotSubscriptions() {
+    if (this.abort.signal.aborted) return;
+    const desired = new Set<string>();
+    for (const raw of this.relayUrls) {
+      try {
+        desired.add(relayUrl(raw));
+      } catch {
+        /* Skip invalid relay URLs. */
+      }
+    }
+    for (const [url, controller] of this.snapshotSubAborts) {
+      if (!desired.has(url)) {
+        controller.abort();
+        this.snapshotSubAborts.delete(url);
+      }
+    }
+    for (const url of desired) {
+      if (this.snapshotSubAborts.has(url)) continue;
+      const controller = new AbortController();
+      this.snapshotSubAborts.set(url, controller);
+      const combined = AbortSignal.any([this.abort.signal, controller.signal]);
+      void this.runSnapshotSubscription(url, combined)
+        .catch(() => {})
+        .finally(() => {
+          if (this.snapshotSubAborts.get(url) === controller) {
+            this.snapshotSubAborts.delete(url);
+          }
+        });
+    }
+  }
+  private async runSnapshotSubscription(
+    url: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (signal.aborted) return;
+    if (this.subscribeSnapshotRelay) {
+      await this.subscribeSnapshotRelay(
+        url,
+        (ev) => {
+          this.ingestDiscoveredSnapshotEvent(ev);
+        },
+        signal,
+      );
+      return;
+    }
+    const relay = new Relay(url, { enableReconnect: false });
+    let closed = false;
+    let sub: ReturnType<Relay["subscribe"]> | undefined;
+    const done = Promise.withResolvers<void>();
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      signal.removeEventListener("abort", cleanup);
+      relay.onclose = null;
+      if (sub) {
+        sub.oneose = undefined;
+        sub.closed = true;
+      }
+      try {
+        relay.close();
+      } catch {}
+      done.resolve();
+    };
+    signal.addEventListener("abort", cleanup, { once: true });
+    relay.onclose = cleanup;
+    try {
+      const connectPromise = relay.connect({ timeout: 10_000 });
+      void connectPromise.catch(() => {});
+      await Promise.race([connectPromise, done.promise]);
+      if (closed || signal.aborted) return;
+      sub = relay.subscribe(
+        [
+          {
+            kinds: [SNAPSHOT_ANNOUNCEMENT_KIND],
+            "#t": [SNAPSHOT_ANNOUNCEMENT_TAG_T],
+            limit: 50,
+          },
+        ],
+        {
+          onevent: (ev) => {
+            if (!closed) this.ingestDiscoveredSnapshotEvent(ev);
+          },
+          oneose() {},
+        },
+      );
+      await done.promise;
+    } catch {
+      /* Relay offline or unreachable; refreshed on next announcement tick. */
+    } finally {
+      cleanup();
+    }
+  }
+  /** Perform a bounded one-shot fetch (REQ -> EOSE) of `kind:30066` events from configured relays. */
+  async syncSnapshotAnnouncements(options: {
+    timeoutMs?: number;
+    relays?: string[];
+  } = {}): Promise<VerifiedSnapshotAnnouncement[]> {
+    if (this.abort.signal.aborted) return this.discoveredSnapshotAnnouncements();
+    const timeoutMs = options.timeoutMs ?? 3_000;
+    const urls: string[] = [];
+    for (const raw of options.relays ?? this.relayUrls) {
+      try {
+        const normalized = relayUrl(raw);
+        if (!urls.includes(normalized)) urls.push(normalized);
+      } catch {
+        /* Skip invalid relay URLs. */
+      }
+    }
+    this.syncSnapshotSubscriptions();
+    await Promise.all(
+      urls.map(async (url) => {
+        const timerSignal = AbortSignal.timeout(timeoutMs);
+        const signal = AbortSignal.any([this.abort.signal, timerSignal]);
+        if (this.subscribeSnapshotRelay) {
+          await this.subscribeSnapshotRelay(
+            url,
+            (ev) => {
+              this.ingestDiscoveredSnapshotEvent(ev);
+            },
+            signal,
+          ).catch(() => {});
+          return;
+        }
+        const relay = new Relay(url, { enableReconnect: false });
+        let closed = false;
+        let sub: ReturnType<Relay["subscribe"]> | undefined;
+        const done = Promise.withResolvers<void>();
+        const cleanup = () => {
+          if (closed) return;
+          closed = true;
+          signal.removeEventListener("abort", cleanup);
+          relay.onclose = null;
+          if (sub) {
+            sub.oneose = undefined;
+            sub.closed = true;
+          }
+          try {
+            relay.close();
+          } catch {}
+          done.resolve();
+        };
+        signal.addEventListener("abort", cleanup, { once: true });
+        relay.onclose = cleanup;
+        try {
+          const connectPromise = relay.connect({ timeout: timeoutMs });
+          void connectPromise.catch(() => {});
+          await Promise.race([connectPromise, done.promise]);
+          if (closed || signal.aborted) return;
+          sub = relay.subscribe(
+            [
+              {
+                kinds: [SNAPSHOT_ANNOUNCEMENT_KIND],
+                "#t": [SNAPSHOT_ANNOUNCEMENT_TAG_T],
+                limit: 50,
+              },
+            ],
+            {
+              onevent: (ev) => {
+                if (!closed) this.ingestDiscoveredSnapshotEvent(ev);
+              },
+              oneose: cleanup,
+            },
+          );
+          await done.promise;
+        } catch {
+          /* Ignore offline relay during bounded sync. */
+        } finally {
+          cleanup();
+        }
+      }),
+    );
+    return this.discoveredSnapshotAnnouncements();
+  }
   private offerFor(job: Publication, origin: string): MapOffer | undefined {
     const live = this.maps().find((m) => m.id === job.id);
     const tree = job.offer?.hashtree;
@@ -889,8 +1238,11 @@ export class MapDiscovery {
       for (const event of this.views.values()) this.announceView(event);
       for (const [key, event] of this.rootManifests)
         this.announceRootManifest(key, event);
+      for (const [dTag, event] of this.snapshotAnnouncements)
+        this.announceSnapshot(dTag, event);
     }
     if (retry && !force) {
+      this.syncSnapshotSubscriptions();
       for (const id of this.pendingViews) {
         const event = this.views.get(id);
         if (event) this.announceView(event);
@@ -898,6 +1250,11 @@ export class MapDiscovery {
       for (const key of this.pendingRootManifests) {
         const event = this.rootManifests.get(key);
         if (event) this.announceRootManifest(key, event);
+      }
+      for (const [dTag, event] of this.snapshotAnnouncements) {
+        if ((this.snapshotRelayErrors.get(dTag)?.length ?? 0) > 0) {
+          this.announceSnapshot(dTag, event);
+        }
       }
     }
     if (force || retry) {
@@ -944,6 +1301,7 @@ export class MapDiscovery {
     rateLimits: DiscoveryRateLimitOptions = {},
     private readonly mapAccess?: MapAccessStore,
     private readonly identity?: ServerIdentity,
+    private readonly subscribeSnapshotRelay?: SnapshotRelaySubscriber,
   ) {
     this.maxGlobalConnections =
       rateLimits.maxGlobalConnections ??
@@ -965,6 +1323,7 @@ export class MapDiscovery {
   /** Rotate the live signing key when ServerIdentity imports or generates a new key. */
   async rotateIdentityKey(newKey: Uint8Array) {
     await this.updateAnnouncements(async () => {
+      const oldPubkey = getPublicKey(this.key);
       this.key = new Uint8Array(newKey);
       // Re-sign all active root manifests under the new identity key.
       const reSigned = new Map<string, Event>();
@@ -1000,6 +1359,49 @@ export class MapDiscovery {
         );
         await rename(path + ".tmp", path);
       }
+      // Re-sign locally published kind:30066 snapshot announcements owned by the rotated key.
+      const reSignedSnapshots = new Map<string, Event>();
+      for (const [dTag, oldEvent] of this.snapshotAnnouncements) {
+        try {
+          if (oldEvent.pubkey !== oldPubkey) {
+            reSignedSnapshots.set(dTag, oldEvent);
+            continue;
+          }
+          const verifiedOld = verifySnapshotAnnouncement(oldEvent, {
+            now: Math.max(Math.floor(Date.now() / 1000), oldEvent.created_at),
+          });
+          const createdAt = Math.max(
+            Math.floor(Date.now() / 1000),
+            oldEvent.created_at + 1,
+          );
+          const event = signSnapshotAnnouncement(
+            verifiedOld.content,
+            this.key,
+            createdAt,
+          );
+          const verifiedNew = verifySnapshotAnnouncement(event, { now: createdAt });
+          reSignedSnapshots.set(dTag, event);
+          this.discoveredSnapshots.set(`${verifiedNew.pubkey}:${dTag}`, verifiedNew);
+          this.broadcast(event);
+          this.announceSnapshot(dTag, event);
+        } catch {
+          /* Skip invalid legacy snapshot announcements. */
+        }
+      }
+      if (reSignedSnapshots.size > 0 || this.snapshotAnnouncements.size > 0) {
+        this.snapshotAnnouncements.clear();
+        for (const [dTag, ev] of reSignedSnapshots) {
+          this.snapshotAnnouncements.set(dTag, ev);
+        }
+        const snapPath = join(this.directory, "snapshot-announcements.json");
+        await writeFile(
+          snapPath + ".tmp",
+          JSON.stringify({
+            announcements: [...this.snapshotAnnouncements.values()],
+          }),
+        );
+        await rename(snapPath + ".tmp", snapPath);
+      }
       await this.refreshAnnouncementsNow(true);
       this.onChange?.("identity-rotated", true);
     });
@@ -1034,6 +1436,7 @@ export class MapDiscovery {
     maps: () => Array<{ id: string; path: string; offer: MapOffer }>,
     options: {
       publishRelay?: typeof publishAnnouncement;
+      subscribeSnapshotRelay?: SnapshotRelaySubscriber;
       rateLimits?: DiscoveryRateLimitOptions;
       mapAccess?: MapAccessStore;
       identity?: ServerIdentity;
@@ -1062,6 +1465,7 @@ export class MapDiscovery {
       options.rateLimits,
       options.mapAccess,
       options.identity,
+      options.subscribeSnapshotRelay,
     );
     if (d.mapAccess) {
       const previousOnChange = d.mapAccess.onChange;
@@ -1188,6 +1592,27 @@ export class MapDiscovery {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT")
         console.error("Saved root manifests unavailable:", error);
+    }
+    try {
+      const saved = JSON.parse(
+        await readFile(join(directory, "snapshot-announcements.json"), "utf8"),
+      );
+      for (const event of saved.announcements ?? []) {
+        const verified = verifySnapshotAnnouncement(event, {
+          now: Math.max(
+            Math.floor(Date.now() / 1000),
+            typeof event?.created_at === "number" ? event.created_at : 0,
+          ),
+        });
+        d.snapshotAnnouncements.set(verified.dTag, verified.rawEvent);
+        d.discoveredSnapshots.set(`${verified.pubkey}:${verified.dTag}`, verified);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+        console.error("Saved snapshot announcements unavailable:", error);
+    }
+    if (d.relayUrls.length > 0) {
+      d.syncSnapshotSubscriptions();
     }
     if (d.defaultView) {
       const event = d.views.get(d.defaultView)!;
@@ -1786,7 +2211,7 @@ export class MapDiscovery {
   ): AnnouncementRelayStatus[] {
     const errorByRelay = new Map<string, string>();
     for (const raw of errors) {
-      const match = /^(wss?:\/\/\S+?):\s*(.*)$/.exec(raw);
+      const match = /^(wss?:\/\/\S+?):\s+(.*)$/.exec(raw);
       if (match?.[1]) errorByRelay.set(match[1], match[2] ?? raw);
     }
     return this.relayUrls.map((relay) => {
@@ -1898,6 +2323,38 @@ export class MapDiscovery {
     }
     rootManifests.sort((a, b) => b.createdAt - a.createdAt);
 
+    const canonicalSnapshots: AnnouncementRecord[] = [];
+    for (const [dTag, event] of this.snapshotAnnouncements.entries()) {
+      latestSec = Math.max(latestSec, event.created_at);
+      let title = `Canonical PBF · ${dTag}`;
+      let summary = `kind:${SNAPSHOT_ANNOUNCEMENT_KIND} monthly basecase`;
+      try {
+        const verified = verifySnapshotAnnouncement(event, {
+          now: Math.max(Math.floor(Date.now() / 1000), event.created_at),
+        });
+        title = `Canonical PBF · ${verified.content.revision}`;
+        const label =
+          verified.content.planet.sourceLabel || verified.content.collection;
+        summary = `${label} · sha256:${verified.content.planet.sha256.slice(0, 12)}…`;
+      } catch {
+        /* Keep summary graceful. */
+      }
+      canonicalSnapshots.push({
+        id: event.id,
+        kind: event.kind,
+        dTag,
+        title,
+        summary,
+        createdAt: event.created_at,
+        relayStatuses: this.buildRelayStatuses(
+          this.pendingSnapshots.has(dTag),
+          this.snapshotRelayErrors.get(dTag) ?? [],
+        ),
+        event: structuredClone(event),
+      });
+    }
+    canonicalSnapshots.sort((a, b) => b.createdAt - a.createdAt);
+
     const lastPublishedAt =
       this.lastPublishedAt ??
       (latestSec > 0 ? new Date(latestSec * 1000).toISOString() : null);
@@ -1909,13 +2366,19 @@ export class MapDiscovery {
       kind0,
       maps,
       rootManifests,
+      canonicalSnapshots,
       lastPublishedAt,
     };
   }
-  /** Republish `kind:0` server profile, all public `kind:30064` maps, and active `kind:30065` root manifests. */
+  /** Republish `kind:0` server profile, all public `kind:30064` maps, active `kind:30065` root manifests, and `kind:30066` canonical snapshot announcements. */
   async republishAll(): Promise<
     AnnouncementsInspectorView & {
-      republished: { kind0: boolean; maps: number; rootManifests: number };
+      republished: {
+        kind0: boolean;
+        maps: number;
+        rootManifests: number;
+        canonicalSnapshots?: number;
+      };
     }
   > {
     let kind0Published = false;
@@ -1935,6 +2398,9 @@ export class MapDiscovery {
         kind0: kind0Published,
         maps: view.maps.length,
         rootManifests: view.rootManifests.length,
+        ...(view.canonicalSnapshots.length > 0
+          ? { canonicalSnapshots: view.canonicalSnapshots.length }
+          : {}),
       },
     };
   }
@@ -1980,6 +2446,9 @@ export class MapDiscovery {
         relays: this.relayUrls,
         ...this.viewCatalog(),
         rootManifests: [...this.rootManifests.values()],
+        canonicalSnapshots: [...this.snapshotAnnouncements.values()],
+        activeCanonicalSnapshot:
+          this.getActiveCanonicalSnapshot?.()?.rawEvent ?? null,
         publications: [...this.jobs.values()]
           .filter((j) => this.isLive(j) && !this.isPrivate(j.id) && j.event)
           .map((j) => j.event),
@@ -2322,6 +2791,8 @@ export class MapDiscovery {
           this.send(ws, sub, filters, event);
         for (const event of this.rootManifests.values())
           this.send(ws, sub, filters, event);
+        for (const event of this.snapshotAnnouncements.values())
+          this.send(ws, sub, filters, event);
         for (const event of this.withdrawals.values())
           this.send(ws, sub, filters, event);
         ws.send(JSON.stringify(["EOSE", sub]));
@@ -2333,12 +2804,16 @@ export class MapDiscovery {
   async close() {
     clearInterval(this.automatic);
     this.abort.abort();
+    for (const controller of this.snapshotSubAborts.values())
+      controller.abort();
+    this.snapshotSubAborts.clear();
     for (const work of this.relayWork.values()) work.controller.abort();
     this.relayWork.clear();
     await Promise.allSettled(this.relayActive.values());
     await this.pending;
     await this.viewWrites;
     await this.rootManifestWrites;
+    await this.snapshotWrites;
     await this.announcementWrites;
     for (const p of this.peers) p.close();
     this.peers.clear();

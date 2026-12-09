@@ -105,6 +105,11 @@ import {
   type OceanBasemapPlan,
 } from "../../packages/provisioning/src/batch-shards";
 import { PbfSources } from "./pbf-sources";
+import {
+  classifySourceCompatibility,
+  type CanonicalCompatibilityTier,
+  type VerifiedSnapshotAnnouncement,
+} from "./canonical-snapshot";
 
 export {
   buildOceanBasemap,
@@ -130,6 +135,8 @@ export interface BatchJobMetadata {
   autoUpdateManifest: boolean;
   manifestCollection: string;
   manifestRevision: string;
+  canonicalRevision?: string;
+  compatibilityTier?: CanonicalCompatibilityTier;
 }
 
 export interface StorageScratchDirectoryInfo {
@@ -388,6 +395,8 @@ export interface PreparationsOptions {
   workerPath?: string;
   /** Optional SSE event bus notified on job state and progress transitions. */
   events?: AdminEventBus;
+  /** Optional provider returning the active pinned monthly canonical PBF snapshot announcement. */
+  getActiveCanonicalPin?: () => VerifiedSnapshotAnnouncement | null;
 }
 
 /** Fixed-capacity ring buffer capturing the trailing bytes of child stderr without unbounded RAM growth. */
@@ -497,6 +506,8 @@ export class Preparations {
   onChange?: (reason: string, immediate?: boolean, jobId?: string) => void;
   /** Hook invoked after a shard job transitions to `"ready"` with `autoUpdateManifest === true`. */
   onShardReady?: (job: PreparationJob) => void | Promise<void>;
+  /** Provider returning the active pinned monthly canonical PBF snapshot announcement. */
+  getActiveCanonicalPin?: () => VerifiedSnapshotAnnouncement | null;
   private autoPruneScratch = true;
   private activeWorkers = new Map<string, ActiveWorker>();
   private settlingPromises = new Set<Promise<void>>();
@@ -546,6 +557,7 @@ export class Preparations {
       this.onChange = (reason, immediate, id) =>
         bus.emit("preparations", { reason, immediate, id });
     }
+    this.getActiveCanonicalPin = options.getActiveCanonicalPin;
   }
   static async open(
     directory: string,
@@ -2484,6 +2496,8 @@ export class Preparations {
     autoUpdateManifest: boolean;
     manifestCollection: string;
     manifestRevision: string;
+    canonicalRevision?: string;
+    compatibilityTier?: CanonicalCompatibilityTier;
     jobs: PreparationJob[];
   }> {
     if (this.closing) {
@@ -2491,6 +2505,8 @@ export class Preparations {
     }
     const template = raw.template as BatchTemplateId;
     const isWorldOcean = template === "world-ocean";
+    const activePin = this.getActiveCanonicalPin?.() ?? null;
+    const canonicalSha256 = activePin?.content.planet.sha256;
     let cachedSource:
       | Awaited<ReturnType<typeof verifiedSources>>[number]
       | undefined;
@@ -2511,13 +2527,22 @@ export class Preparations {
       }
       if (!cachedSource && template !== "world-overview") {
         cachedSource =
-          cachedList.find((s) => s.kind === "planet") ?? cachedList[0];
+          (canonicalSha256
+            ? cachedList.find((s) => s.sha256 === canonicalSha256)
+            : undefined) ??
+          cachedList.find((s) => s.kind === "planet") ??
+          cachedList[0];
       } else if (
         !cachedSource &&
         template === "world-overview" &&
         raw.useNaturalEarth !== true
       ) {
-        cachedSource = cachedList.find((s) => s.kind === "planet");
+        cachedSource =
+          (canonicalSha256
+            ? cachedList.find(
+                (s) => s.kind === "planet" && s.sha256 === canonicalSha256,
+              )
+            : undefined) ?? cachedList.find((s) => s.kind === "planet");
       }
     }
 
@@ -2611,6 +2636,22 @@ export class Preparations {
 
     const batchId = crypto.randomUUID();
     const allowStorageRisk = raw.allowStorageRisk === true;
+    const compatibility =
+      !isWorldOcean && !useNaturalEarth && cachedSource
+        ? classifySourceCompatibility(cachedSource.sha256, activePin)
+        : undefined;
+    const canonicalRevision =
+      compatibility?.revision ??
+      (typeof raw.canonicalRevision === "string" && raw.canonicalRevision.trim()
+        ? raw.canonicalRevision.trim()
+        : undefined);
+    const compatibilityTier: CanonicalCompatibilityTier | undefined =
+      compatibility?.tier ??
+      (raw.compatibilityTier === "canonical-monthly" ||
+      raw.compatibilityTier === "regional-extract" ||
+      raw.compatibilityTier === "unpinned"
+        ? raw.compatibilityTier
+        : undefined);
     const batchMeta: BatchJobMetadata = {
       batchId,
       template: plan.template,
@@ -2618,6 +2659,8 @@ export class Preparations {
       autoUpdateManifest: plan.autoUpdateManifest,
       manifestCollection: plan.manifestCollection,
       manifestRevision: plan.manifestRevision,
+      ...(canonicalRevision ? { canonicalRevision } : {}),
+      ...(compatibilityTier ? { compatibilityTier } : {}),
     };
 
     const jobs: PreparationJob[] = [];
@@ -2649,6 +2692,8 @@ export class Preparations {
       autoUpdateManifest: plan.autoUpdateManifest,
       manifestCollection: plan.manifestCollection,
       manifestRevision: plan.manifestRevision,
+      ...(canonicalRevision ? { canonicalRevision } : {}),
+      ...(compatibilityTier ? { compatibilityTier } : {}),
       jobs,
     };
   }
@@ -2739,6 +2784,7 @@ export class Preparations {
           fast: this.fastConcurrency,
           heavy: this.heavyConcurrency,
         },
+        activeCanonicalSnapshot: this.getActiveCanonicalPin?.() ?? null,
         cachedSources: await verifiedSources(this.sourceDirectory),
         jobs: await Promise.all(
           [...this.jobs.values()]
