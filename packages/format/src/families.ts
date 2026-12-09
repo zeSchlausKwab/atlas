@@ -177,6 +177,7 @@ const builtIn = (id: string) =>
     "ai-scene",
     "objects",
     "query",
+    "ocean",
   ].includes(id);
 
 function stripV4Fields(f: DataFamily): DataFamily {
@@ -224,6 +225,13 @@ export function familyCatalog(m: Omit<Manifest, "snapshot">): DataFamily[] {
     });
   for (const l of m.tileLayers ?? []) {
     add(`tile:${l}`, `tile/${l}/`, "atlas-vector");
+    Object.assign(result.at(-1)!.coverage, {
+      minZoom: m.minZoom,
+      maxZoom: m.maxZoom,
+    });
+  }
+  if (m.capabilities.includes("ocean-basemap")) {
+    add("ocean", "ocean/", "osl1");
     Object.assign(result.at(-1)!.coverage, {
       minZoom: m.minZoom,
       maxZoom: m.maxZoom,

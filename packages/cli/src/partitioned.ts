@@ -921,6 +921,9 @@ export async function compilePartitioned(o: PartitionedOptions) {
                   ...(s.layers.includes("buildings")
                     ? ["building-heights"]
                     : []),
+                  ...(o.ocean && s.layers.includes("water")
+                    ? ["ocean-fill"]
+                    : []),
                 ],
               };
             }),
@@ -979,6 +982,7 @@ export async function compilePartitioned(o: PartitionedOptions) {
         (s.layers.includes("water") || s.featureKinds.includes("objects"))
       )
         caps.add("land-sea-surfaces");
+      if (o.ocean && s.layers.includes("water")) caps.add("ocean-fill");
       manifest.capabilities = [...caps];
       if (s.aiScene) manifest.families ??= [];
       if (featureKinds.size) manifest.featureKinds = [...featureKinds];
