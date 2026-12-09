@@ -4,8 +4,19 @@ import {
   type MapLayer,
   type TransportMode,
 } from "../../format/src/index";
+import type {
+  SnapshotAnnouncementContent,
+  VerifiedSnapshotAnnouncement,
+} from "../../format/src/snapshot-announcement";
 import { FEATURE_KINDS, type FeatureKind } from "../../features/src/index";
 import { NO_SIZE_LIMIT } from "./capacity";
+import {
+  isCanonicalCompatibilityTier,
+  resolveBasecaseSnapshot,
+  type CanonicalCompatibilityReport,
+  type CanonicalCompatibilityTier,
+  type LocalPbfSourceCandidate,
+} from "./canonical-snapshot";
 import { bounds as polygonBounds, validatePolygon } from "../../offline/src/geometry";
 import type { PackageSelection } from "./selection";
 import {
@@ -74,6 +85,17 @@ export interface BatchOverrides {
   maxBytes?: number;
 }
 
+export interface BatchShardMeta {
+  /** Monthly canonical basecase revision (e.g. `"2026-12"`) when applicable. */
+  canonicalRevision?: string;
+  /** Compatibility classification relative to the active monthly canonical PBF pin. */
+  compatibilityTier?: CanonicalCompatibilityTier;
+  /** Full canonical compatibility classification report for PBF-backed batches. */
+  canonicalCompatibility?: CanonicalCompatibilityReport;
+  /** Whether the active monthly canonical PBF is cached locally. */
+  canonicalCached?: boolean;
+}
+
 export interface BatchShardRequest {
   template: BatchTemplateId;
   scope?: "world" | "all" | "emea" | ContinentId | "continent" | "custom";
@@ -81,7 +103,7 @@ export interface BatchShardRequest {
   shards?: readonly string[];
   polygon?: [number, number][];
   name?: string;
-  /** Verified source snapshot hash (64 lowercase hex) for PBF-compiled builds; omitted for `world-ocean` / Natural Earth `world-overview`. */
+  /** Verified source snapshot hash (64 lowercase hex) for PBF-compiled builds; omitted for `world-ocean` / Natural Earth `world-overview`, or auto-resolved from cached canonical PBF via `activeCanonicalPin` + `localSources`. */
   snapshot?: string;
   /** Optional ocean source fingerprint — attached when `includeOcean === true` or `template === "world-ocean"`. */
   ocean?: { sha256: string };
@@ -97,6 +119,17 @@ export interface BatchShardRequest {
   existingShards?: Iterable<string>;
   /** Use Natural Earth overview when compiling `world-overview` without a Planet PBF. */
   useNaturalEarth?: boolean;
+  /** Optional active verified (or content-only) `kind:30066` monthly canonical PBF announcement. */
+  activeCanonicalPin?:
+    | VerifiedSnapshotAnnouncement
+    | SnapshotAnnouncementContent
+    | null;
+  /** Optional locally cached PBF sources used to auto-prefer the canonical monthly PBF when `snapshot` is omitted. */
+  localSources?: ReadonlyArray<LocalPbfSourceCandidate>;
+  /** Optional explicit monthly canonical basecase revision provenance (non-breaking). */
+  canonicalRevision?: string;
+  /** Optional explicit monthly basecase compatibility tier provenance (non-breaking). */
+  compatibilityTier?: CanonicalCompatibilityTier;
   overrides?: BatchOverrides;
 }
 
@@ -107,6 +140,9 @@ export interface BatchShardPlanItem {
   oceanBasemap?: OceanBasemapPlan;
   selection: PackageSelection;
   estimatedBytes: number;
+  canonicalRevision?: string;
+  compatibilityTier?: CanonicalCompatibilityTier;
+  canonicalCompatibility?: CanonicalCompatibilityReport;
 }
 
 export interface BatchShardPlan {
@@ -119,6 +155,11 @@ export interface BatchShardPlan {
   skippedShards: string[];
   estimatedTotalBytes: number;
   items: BatchShardPlanItem[];
+  canonicalRevision?: string;
+  compatibilityTier?: CanonicalCompatibilityTier;
+  canonicalCompatibility?: CanonicalCompatibilityReport;
+  canonicalCached?: boolean;
+  meta?: BatchShardMeta;
 }
 
 const MIB = 1024 * 1024;
@@ -347,15 +388,91 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
   const existing = new Set<string>(req.existingShards ?? []);
   const skipExisting = req.skipExistingShards !== false;
   const overrides = req.overrides ?? {};
-  const revision =
+  if (
+    req.compatibilityTier !== undefined &&
+    !isCanonicalCompatibilityTier(req.compatibilityTier)
+  ) {
+    throw new Error(
+      `Invalid compatibilityTier "${String(req.compatibilityTier)}". Expected canonical-monthly, regional-extract, or unpinned`,
+    );
+  }
+  const explicitCanonicalRevision =
+    typeof req.canonicalRevision === "string" && req.canonicalRevision.trim()
+      ? req.canonicalRevision.trim()
+      : undefined;
+  const explicitManifestRevision =
     typeof req.manifestRevision === "string" && req.manifestRevision.trim()
       ? req.manifestRevision.trim()
-      : new Date().toISOString().slice(0, 10);
+      : undefined;
+  const defaultRevision =
+    explicitManifestRevision ?? new Date().toISOString().slice(0, 10);
+
+  const nonPbfItemProvenance = {
+    ...(explicitCanonicalRevision !== undefined
+      ? { canonicalRevision: explicitCanonicalRevision }
+      : {}),
+    ...(req.compatibilityTier !== undefined
+      ? { compatibilityTier: req.compatibilityTier }
+      : {}),
+  };
+  const nonPbfPlanProvenance =
+    explicitCanonicalRevision !== undefined ||
+    req.compatibilityTier !== undefined
+      ? {
+          ...nonPbfItemProvenance,
+          meta: { ...nonPbfItemProvenance } as BatchShardMeta,
+        }
+      : {};
+
+  let resolvedPbfBasecase: ReturnType<typeof resolveBasecaseSnapshot> | undefined;
+  const getPbfBasecase = () => {
+    if (!resolvedPbfBasecase) {
+      resolvedPbfBasecase = resolveBasecaseSnapshot(
+        req.localSources ?? [],
+        req.activeCanonicalPin,
+        req.snapshot,
+      );
+    }
+    return resolvedPbfBasecase;
+  };
   const requireSnapshot = (): string => {
-    if (typeof req.snapshot !== "string" || !req.snapshot.trim()) {
+    const resolved = getPbfBasecase().snapshot;
+    if (typeof resolved !== "string" || !resolved.trim()) {
       throw new Error(`Template "${template}" requires a PBF source snapshot`);
     }
-    return req.snapshot;
+    return resolved;
+  };
+  const getPbfProvenance = () => {
+    const basecase = getPbfBasecase();
+    const canonicalCompatibility = basecase.compatibility;
+    const canonicalRevision =
+      explicitCanonicalRevision ?? canonicalCompatibility.revision;
+    const compatibilityTier =
+      req.compatibilityTier ?? canonicalCompatibility.tier;
+    const canonicalCached = basecase.canonicalCached;
+    const itemProvenance = {
+      ...(canonicalRevision !== undefined ? { canonicalRevision } : {}),
+      compatibilityTier,
+      canonicalCompatibility,
+    };
+    const meta: BatchShardMeta = {
+      ...itemProvenance,
+      canonicalCached,
+    };
+    const manifestRevision =
+      explicitManifestRevision ??
+      (compatibilityTier === "canonical-monthly" && canonicalRevision
+        ? canonicalRevision
+        : defaultRevision);
+    return {
+      manifestRevision,
+      itemProvenance,
+      planProvenance: {
+        ...itemProvenance,
+        canonicalCached,
+        meta,
+      },
+    };
   };
 
   if (template === "world-ocean") {
@@ -461,15 +578,17 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
       autoPruneScratch,
       autoUpdateManifest: false,
       manifestCollection: collection,
-      manifestRevision: revision,
+      manifestRevision: defaultRevision,
       skippedShards: [],
       estimatedTotalBytes: estimatedBytes,
+      ...nonPbfPlanProvenance,
       items: [
         {
           name,
           oceanBasemap,
           selection,
           estimatedBytes,
+          ...nonPbfItemProvenance,
         },
       ],
     };
@@ -491,19 +610,22 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
         autoPruneScratch,
         autoUpdateManifest: false,
         manifestCollection: collection,
-        manifestRevision: revision,
+        manifestRevision: defaultRevision,
         skippedShards: [],
         estimatedTotalBytes: 110 * MIB,
+        ...nonPbfPlanProvenance,
         items: [
           {
             name,
             naturalEarth: true,
             selection: worldOverviewSelection(name),
             estimatedBytes: 110 * MIB,
+            ...nonPbfItemProvenance,
           },
         ],
       };
     }
+    const pbfProvenance = getPbfProvenance();
     const selection: PackageSelection = {
       name,
       snapshot: requireSnapshot(),
@@ -531,10 +653,18 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
       autoPruneScratch,
       autoUpdateManifest: false,
       manifestCollection: collection,
-      manifestRevision: revision,
+      manifestRevision: pbfProvenance.manifestRevision,
       skippedShards: [],
       estimatedTotalBytes: 115 * MIB,
-      items: [{ name, selection, estimatedBytes: 115 * MIB }],
+      ...pbfProvenance.planProvenance,
+      items: [
+        {
+          name,
+          selection,
+          estimatedBytes: 115 * MIB,
+          ...pbfProvenance.itemProvenance,
+        },
+      ],
     };
   }
 
@@ -572,6 +702,7 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
       }
     }
 
+    const pbfProvenance = getPbfProvenance();
     const skippedShards: string[] = [];
     const items: BatchShardPlanItem[] = [];
     let estimatedTotalBytes = 0;
@@ -615,6 +746,7 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
         name: recipe.selection.name,
         selection: recipe.selection,
         estimatedBytes: est,
+        ...pbfProvenance.itemProvenance,
       });
     }
 
@@ -629,14 +761,16 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
       autoPruneScratch,
       autoUpdateManifest,
       manifestCollection: collection,
-      manifestRevision: revision,
+      manifestRevision: pbfProvenance.manifestRevision,
       skippedShards,
       estimatedTotalBytes,
+      ...pbfProvenance.planProvenance,
       items,
     };
   }
 
   // regional-nav | regional-full
+  const pbfProvenance = getPbfProvenance();
   const isFull = template === "regional-full";
   const shardProfile: CanonicalShardProfile = isFull ? "full" : "navigation";
   const collection =
@@ -706,6 +840,7 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
         name: recipe.selection.name,
         selection: recipe.selection,
         estimatedBytes: est,
+        ...pbfProvenance.itemProvenance,
       });
     }
 
@@ -715,9 +850,10 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
       autoPruneScratch,
       autoUpdateManifest,
       manifestCollection: collection,
-      manifestRevision: revision,
+      manifestRevision: pbfProvenance.manifestRevision,
       skippedShards,
       estimatedTotalBytes,
+      ...pbfProvenance.planProvenance,
       items,
     };
   }
@@ -764,14 +900,16 @@ export function buildBatchPlan(req: BatchShardRequest): BatchShardPlan {
     autoPruneScratch,
     autoUpdateManifest: false,
     manifestCollection: collection,
-    manifestRevision: revision,
+    manifestRevision: pbfProvenance.manifestRevision,
     skippedShards: [],
     estimatedTotalBytes: isFull ? 5 * 1024 * MIB : Math.round(2.5 * 1024 * MIB),
+    ...pbfProvenance.planProvenance,
     items: [
       {
         name,
         selection,
         estimatedBytes: isFull ? 5 * 1024 * MIB : Math.round(2.5 * 1024 * MIB),
+        ...pbfProvenance.itemProvenance,
       },
     ],
   };

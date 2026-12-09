@@ -321,6 +321,48 @@ flowchart LR
    - Clients keep `Compact World (z0–6)` mounted permanently (`~150–400 MiB`).
    - As the user pans/zooms past `z6` or plans a route, the client automatically resolves intersecting `z5/<x>/<y>` cells from the active manifest and pulls only the enabled families from available FIPS peers (or HTTPS fallback when permitted).
 
+### 7.4 Monthly Canonical PBF Snapshot Announcements (`kind:30066`)
+
+Trustless FIPS striping across independent builders requires every builder to start from the **exact same immutable OSM Planet PBF digest** and **pinned compiler settings** (§6.2). To coordinate this input basecase without central build infrastructure, curators publish signed **Monthly Canonical PBF Snapshot Announcements** as Nostr parameterized replaceable events (**`kind:30066`**), sitting upstream of `kind:30065` and `kind:30064`:
+
+| Nostr Kind | Role | Replaceable `d` Tag | Purpose |
+| --- | --- | --- | --- |
+| **`kind:30066`** | **Input Basecase** | `atlas-snapshot/<collection>/<revision>` | Pins the monthly immutable Planet PBF `sha256` (+ optional Ocean `sha256` & compiler settings) so independent builders converge on identical v4 Merkle roots. |
+| **`kind:30065`** | **Trusted Output Roots** | `atlas-manifest/<collection>/<revision>` | Pins verified `(z5/<x>/<y>, familyId) -> merkleRoot + directoryRootHash` outputs. |
+| **`kind:30064`** | **Peer Availability** | Map offer ID | Advertises served `family-root` digests and FIPS/HTTPS endpoints for untrusted bandwidth striping. |
+
+- **Canonical Tags (`kind:30066`):** `["d", "atlas-snapshot/<collection>/<revision>"]` (`revision` formatted `YYYY-MM` or `YYYY-MM-DD`), `["v", "4"]`, `["collection", "<collection>"]`, `["revision", "<revision>"]`, `["planet-sha256", "<64-hex>"]`, optional `["ocean-sha256", "<64-hex>"]`, `["t", "atlas-snapshot"]`, and `["t", "atlas-v4"]`.
+- **Canonical Content JSON (sorted keys, BIP-340 Schnorr signed):**
+  ```json
+  {
+    "collection": "atlas-planet",
+    "compiler": {
+      "formatVersion": 4,
+      "tileCodec": "TIL3",
+      "tilePackMinZoom": 14,
+      "tilePackSize": 4,
+      "zstdLevel": 6
+    },
+    "ocean": { "bytes": 820000000, "sha256": "<64-hex>", "url": "https://..." },
+    "planet": {
+      "bytes": 86000000000,
+      "mirrors": ["https://..."],
+      "osmTimestamp": "2026-12-01T00:00:00Z",
+      "sha256": "<64-hex>",
+      "sourceLabel": "OSM Planet 2026-12-01",
+      "url": "https://planet.openstreetmap.org/pbf/planet-261201.osm.pbf"
+    },
+    "publishedAt": "2026-12-01T06:00:00Z",
+    "revision": "2026-12",
+    "version": 4
+  }
+  ```
+- **Three-Tier Builder Compatibility Model:**
+  1. **`canonical-monthly`**: Local build source `sha256` matches the active `kind:30066` pin (`crossBuilderDeterministic: true`, `visualComposable: true`) — independent builders emit identical `merkleRoot` and `FAM1`/`PAG1` digests for shared `z5` shards.
+  2. **`regional-extract`**: Local build uses a regional extract (e.g., Geofabrik) or older PBF while a monthly pin is active (`crossBuilderDeterministic: false`, `visualComposable: true`) — shards remain visually composable on the `z5` grid, but Merkle roots and shard-border features differ from canonical builders.
+  3. **`unpinned`**: No monthly canonical pin is active (or no PBF source hash is attached) — visually composable without cross-builder Merkle pinning.
+- **Default Basecase Preference:** When a host pins a verified `kind:30066` announcement and the pinned Planet PBF is cached locally, shard batch planning prefers that cached canonical PBF automatically whenever an explicit snapshot is omitted.
+
 ---
 
 ## 8. Phased Implementation Roadmap
