@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 555" width="1120" height="555" role="img" aria-label="Atlas v4 Container Layout and Offset-Free Family Merkle Tree">
+  <defs>
+    <marker id="arrDark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#023b21"/>
+    </marker>
+    <marker id="arrOrg" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#ba4107"/>
+    </marker>
+    <marker id="arrTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#1b5e7a"/>
+    </marker>
+    <style>
+      .title { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-weight: 800; fill: #023b21; }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-weight: 500; fill: #495d54; }
+      .sec { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 800; letter-spacing: 0.7px; }
+      .lbl { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12.5px; font-weight: 700; fill: #12261d; }
+      .desc { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; fill: #41554c; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; font-weight: 600; }
+    </style>
+  </defs>
+
+  <rect x="2" y="2" width="1116" height="551" rx="18" fill="#faf8f2" stroke="#dad3c3" stroke-width="1.5"/>
+
+  <text x="28" y="38" class="title" font-size="20">.atlas v4 Binary Container &amp; Offset-Free Family Merkle Tree</text>
+  <text x="28" y="58" class="sub" font-size="12.5">Separating logical content identity from physical file offsets unlocks zero-overfetch FIPS reads, trustless peer striping, and 85–95% update cache reuse</text>
+
+  <!-- LEFT PANEL: Physical File Layout -->
+  <rect x="24" y="80" width="448" height="448" rx="14" fill="#f3efe5" stroke="#dcd5c6" stroke-width="1.2"/>
+  <text x="42" y="105" class="sec" fill="#154d66">A. PHYSICAL SINGLE-PASS FILE (HTTPS 206 RANGE READY)</text>
+
+  <!-- 32B Header -->
+  <rect x="42" y="122" width="412" height="66" rx="10" fill="#023b21"/>
+  <text x="56" y="143" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#ffffff">Fixed 32-Byte Header</text>
+  <text x="440" y="143" text-anchor="end" class="mono" fill="#a8dec0">bytes 0 .. 31</text>
+  <rect x="54" y="152" width="76" height="24" rx="5" fill="#0b5130" stroke="#3c825e"/>
+  <text x="92" y="168" text-anchor="middle" class="mono" font-size="9.5" fill="#e5f5ec">ATLAS001</text>
+  <rect x="135" y="152" width="56" height="24" rx="5" fill="#0b5130" stroke="#3c825e"/>
+  <text x="163" y="168" text-anchor="middle" class="mono" font-size="9.5" fill="#e5f5ec">v4 u32</text>
+  <rect x="196" y="152" width="62" height="24" rx="5" fill="#0b5130" stroke="#3c825e"/>
+  <text x="227" y="168" text-anchor="middle" class="mono" font-size="9.5" fill="#e5f5ec">flags</text>
+  <rect x="263" y="152" width="94" height="24" rx="5" fill="#0b5130" stroke="#3c825e"/>
+  <text x="310" y="168" text-anchor="middle" class="mono" font-size="9.5" fill="#e5f5ec">indexOffset</text>
+  <rect x="362" y="152" width="80" height="24" rx="5" fill="#0b5130" stroke="#3c825e"/>
+  <text x="402" y="168" text-anchor="middle" class="mono" font-size="9.5" fill="#e5f5ec">fileLen</text>
+
+  <!-- Payload Blocks -->
+  <rect x="42" y="198" width="412" height="144" rx="10" fill="#ffffff" stroke="#b9c9bf" stroke-width="1.3"/>
+  <text x="56" y="218" class="lbl">Zstd-Compressed Payload Blocks</text>
+  <text x="440" y="218" text-anchor="end" class="mono" font-size="9.8" fill="#4f665c">each SHA-256 hashed</text>
+
+  <rect x="56" y="228" width="122" height="46" rx="7" fill="#e8f3ec" stroke="#8cb69d"/>
+  <text x="66" y="247" class="mono" fill="#023b21">TIL3 / TPK1</text>
+  <text x="66" y="263" class="desc">Display &amp; 4×4 z14+</text>
+
+  <rect x="187" y="228" width="122" height="46" rx="7" fill="#e6f2f7" stroke="#8ab4c9"/>
+  <text x="197" y="247" class="mono" fill="#154d66">OSL1 / water</text>
+  <text x="197" y="263" class="desc">Adaptive ocean</text>
+
+  <rect x="318" y="228" width="122" height="46" rx="7" fill="#fdf1e7" stroke="#d9a682"/>
+  <text x="328" y="247" class="mono" fill="#9a3707">RCL4 / MLD1</text>
+  <text x="328" y="263" class="desc">z14→z11→z8 route</text>
+
+  <rect x="56" y="284" width="122" height="46" rx="7" fill="#f2eef9" stroke="#b3a7d1"/>
+  <text x="66" y="303" class="mono" fill="#463a94">PST3 / labels</text>
+  <text x="66" y="319" class="desc">Search &amp; places</text>
+
+  <rect x="187" y="284" width="122" height="46" rx="7" fill="#f7f2e3" stroke="#cbb986"/>
+  <text x="197" y="303" class="mono" fill="#785109">DEM1 / GTF1</text>
+  <text x="197" y="319" class="desc">Terrain &amp; transit</text>
+
+  <rect x="318" y="284" width="122" height="46" rx="7" fill="#eef2f3" stroke="#adbac0"/>
+  <text x="328" y="303" class="mono" fill="#2c444d">POI1 / WebP</text>
+  <text x="328" y="319" class="desc">Meta &amp; COG raster</text>
+
+  <!-- Directory Pages -->
+  <rect x="42" y="352" width="412" height="66" rx="10" fill="#eef6f2" stroke="#78a88d" stroke-width="1.3"/>
+  <text x="56" y="374" class="lbl" fill="#023b21">Family Merkle Directory Blobs (PAG1 &amp; FAM1)</text>
+  <text x="56" y="393" class="desc">Offset-free zstd nodes served directly by SHA-256 over FIPS :39020</text>
+  <text x="56" y="408" class="mono" fill="#023b21">OFF1 companion offset pages stay local for HTTPS Range only</text>
+
+  <!-- Root Footer -->
+  <rect x="42" y="428" width="412" height="82" rx="10" fill="#ffffff" stroke="#1b5e7a" stroke-width="1.4"/>
+  <text x="56" y="450" class="lbl" fill="#154d66">Compressed Root Index Footer (zstd, ≤ 64 MiB)</text>
+  <text x="56" y="469" class="mono" fill="#154d66">{ manifest, families: DataFamilyV4[], blocks, pages }</text>
+  <text x="56" y="487" class="desc">HTTPS client: Range 0..31 → Range indexOffset..EOF → coalesced</text>
+  <text x="56" y="501" class="desc">206 Range block reads (works on any static server, CDN, or S3)</text>
+
+  <!-- RIGHT PANEL: Offset-Free Merkle & Multi-Hoster Striping -->
+  <rect x="492" y="80" width="604" height="448" rx="14" fill="#eef4f0" stroke="#c2d6c9" stroke-width="1.2"/>
+  <text x="510" y="105" class="sec" fill="#023b21">B. OFFSET-FREE FAMILY MERKLE &amp; CROSS-HOSTER STRIPING</text>
+
+  <!-- Trusted Root Manifest -->
+  <rect x="628" y="122" width="332" height="60" rx="10" fill="#023b21"/>
+  <text x="794" y="144" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#ffffff">Trusted Publisher Manifest (Nostr kind:30065)</text>
+  <text x="794" y="165" text-anchor="middle" class="mono" fill="#b7e2cb">z5/17/11 · tile:buildings → merkleRoot 0x9f4c…</text>
+
+  <!-- FAM1 Node -->
+  <rect x="594" y="206" width="400" height="58" rx="10" fill="#ffffff" stroke="#023b21" stroke-width="1.5"/>
+  <text x="610" y="227" class="lbl" fill="#023b21">FAM1 Root Blob  (NO byte offsets!)</text>
+  <text x="610" y="244" class="mono" font-size="9.8" fill="#354b41">SHA256("atlas-v4-family\0" || id || schema || pages…)</text>
+  <text x="610" y="257" class="desc">Lists sorted spatial pages + 32B pageBlobHash per page</text>
+
+  <!-- PAG1 Nodes -->
+  <rect x="514" y="294" width="268" height="62" rx="10" fill="#ffffff" stroke="#6ea186" stroke-width="1.3"/>
+  <text x="528" y="315" class="lbl">PAG1 Spatial Page (32×32 tiles)</text>
+  <text x="528" y="332" class="mono" fill="#023b21">key → { payloadHash, len, codec }</text>
+  <text x="528" y="348" class="desc">Deterministic across every builder &amp; hoster</text>
+
+  <rect x="806" y="294" width="268" height="62" rx="10" fill="#ffffff" stroke="#6ea186" stroke-width="1.3"/>
+  <text x="820" y="315" class="lbl">PAG1 Fine-Zoom Pack Page (z14–16)</text>
+  <text x="820" y="332" class="mono" fill="#023b21">tile/.../p/px/py → TPK1 (4×4)</text>
+  <text x="820" y="348" class="desc">16× fewer dir entries · ~2.5 km privacy blur</text>
+
+  <!-- Payload Leaves -->
+  <rect x="514" y="382" width="168" height="44" rx="8" fill="#fdf6ee" stroke="#ba4107" stroke-width="1.2"/>
+  <text x="598" y="400" text-anchor="middle" class="mono" fill="#9a3707">TIL3 Block (6 KiB)</text>
+  <text x="598" y="416" text-anchor="middle" class="desc">Exact bytes · 0 overfetch</text>
+
+  <rect x="706" y="382" width="172" height="44" rx="8" fill="#fdf6ee" stroke="#ba4107" stroke-width="1.2"/>
+  <text x="792" y="400" text-anchor="middle" class="mono" fill="#9a3707">TPK1 Pack (38 KiB)</text>
+  <text x="792" y="416" text-anchor="middle" class="desc">16 z16 tiles in 1 zstd stream</text>
+
+  <rect x="902" y="382" width="172" height="44" rx="8" fill="#e6f2f7" stroke="#1b5e7a" stroke-width="1.2"/>
+  <text x="988" y="400" text-anchor="middle" class="mono" fill="#154d66">OSL1 Leaf Index</text>
+  <text x="988" y="416" text-anchor="middle" class="desc">9 B/quad · solid ocean</text>
+
+  <!-- Multi-hoster strip callout -->
+  <rect x="514" y="446" width="560" height="64" rx="10" fill="#ffffff" stroke="#ba4107" stroke-width="1.3"/>
+  <text x="528" y="467" class="lbl" fill="#9a3707">Why Offset-Free Matters: Identical Roots Across Different Archives</text>
+  <text x="528" y="485" class="desc">Hoster A (6.9 GiB Display) &amp; Hoster B (36 GiB Full-Stack) share identical FAM1/PAG1/leaf hashes.</text>
+  <text x="528" y="501" class="desc">Clients stripe V3_MSG_GET(sha256) across peers &amp; reuse 85–95% of cached blocks on updates.</text>
+
+  <!-- Merkle arrows -->
+  <g fill="none" stroke-width="1.8">
+    <path d="M 794 182 L 794 203" stroke="#023b21" marker-end="url(#arrDark)"/>
+    <path d="M 710 264 L 648 291" stroke="#023b21" marker-end="url(#arrDark)"/>
+    <path d="M 878 264 L 940 291" stroke="#023b21" marker-end="url(#arrDark)"/>
+    <path d="M 610 356 L 598 379" stroke="#ba4107" marker-end="url(#arrOrg)"/>
+    <path d="M 885 356 L 792 379" stroke="#ba4107" marker-end="url(#arrOrg)"/>
+    <path d="M 970 356 L 988 379" stroke="#1b5e7a" marker-end="url(#arrTeal)"/>
+  </g>
+</svg>

@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 530" width="1120" height="530" role="img" aria-label="Atlas v4 End-to-End Architecture">
+  <defs>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#023b21"/>
+    </marker>
+    <marker id="arrowOrange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#ba4107"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#1b5e7a"/>
+    </marker>
+    <style>
+      .title { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-weight: 800; fill: #023b21; }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-weight: 500; fill: #495d54; }
+      .colhdr { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 700; letter-spacing: 0.9px; fill: #4c6057; }
+      .boxhdr { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 700; fill: #12261d; }
+      .boxbody { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11.5px; fill: #3f5249; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; font-weight: 600; }
+      .pill { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10px; font-weight: 700; }
+    </style>
+  </defs>
+
+  <!-- Explicit warm-paper backdrop for Light + Dark mode clarity -->
+  <rect x="2" y="2" width="1116" height="526" rx="18" fill="#faf8f2" stroke="#dad3c3" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="38" class="title" font-size="20">Atlas v4 End-to-End Architecture</text>
+  <text x="28" y="58" class="sub" font-size="12.5">Single-file immutable archives compiled in Rust, delivered over static HTTPS or trustless FIPS striping, executed locally via Rust/WASM &amp; native clients</text>
+
+  <!-- Column 1: Sources -->
+  <rect x="24" y="82" width="212" height="422" rx="14" fill="#f3efe5" stroke="#dcd5c6" stroke-width="1.2"/>
+  <text x="40" y="106" class="colhdr">1. OPEN SOURCES</text>
+
+  <rect x="38" y="122" width="184" height="84" rx="10" fill="#ffffff" stroke="#cfd8d1" stroke-width="1.2"/>
+  <text x="50" y="144" class="boxhdr">OpenStreetMap PBF</text>
+  <text x="50" y="162" class="boxbody">Planet or regional extracts</text>
+  <text x="50" y="178" class="boxbody">Roads, buildings, POIs,</text>
+  <text x="50" y="193" class="boxbody">admin borders &amp; turns</text>
+
+  <rect x="38" y="218" width="184" height="74" rx="10" fill="#ffffff" stroke="#bfd3df" stroke-width="1.2"/>
+  <text x="50" y="240" class="boxhdr" fill="#154d66">OSMData Water</text>
+  <text x="50" y="258" class="boxbody">water-polygons-split-4326</text>
+  <text x="50" y="274" class="boxbody">Standalone ocean basemap</text>
+
+  <rect x="38" y="304" width="184" height="106" rx="10" fill="#ffffff" stroke="#dfd3c3" stroke-width="1.2"/>
+  <text x="50" y="326" class="boxhdr">Optional Families</text>
+  <text x="50" y="346" class="boxbody">• Copernicus GLO-30 DEM</text>
+  <text x="50" y="363" class="boxbody">• GeoTIFF / COG Imagery</text>
+  <text x="50" y="380" class="boxbody">• GTFS Transit Schedules</text>
+  <text x="50" y="397" class="boxbody">• Wikidata / POI Abstracts</text>
+
+  <rect x="38" y="422" width="184" height="68" rx="10" fill="#fdf6ee" stroke="#e4c8ad" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="50" y="443" class="boxhdr" fill="#9a3707">Live / Social Layer</text>
+  <text x="50" y="460" class="boxbody">Stays outside .atlas files</text>
+  <text x="50" y="476" class="boxbody">(signed Nostr GeoJSON)</text>
+
+  <!-- Column 2: Rust + Bun Compiler -->
+  <rect x="272" y="82" width="244" height="422" rx="14" fill="#eef4f0" stroke="#c2d6c9" stroke-width="1.2"/>
+  <text x="288" y="106" class="colhdr" fill="#023b21">2. PARALLEL COMPILER</text>
+
+  <rect x="286" y="122" width="216" height="78" rx="10" fill="#ffffff" stroke="#9ec0ac" stroke-width="1.2"/>
+  <text x="298" y="143" class="boxhdr">Rust PBF &amp; Source Hub</text>
+  <text x="298" y="160" class="mono" fill="#023b21">crates/osm-import · rayon</text>
+  <text x="298" y="176" class="boxbody">Persisted NodeStore fences,</text>
+  <text x="298" y="191" class="boxbody">zstd SQLite, multipolygons</text>
+
+  <rect x="286" y="210" width="216" height="92" rx="10" fill="#ffffff" stroke="#9ec0ac" stroke-width="1.2"/>
+  <text x="298" y="231" class="boxhdr">Deterministic Family Stages</text>
+  <text x="298" y="249" class="mono" fill="#023b21">TIL3 + TPK1  ·  RCL4 + MLD1</text>
+  <text x="298" y="266" class="mono" fill="#1b5e7a">PST3 Search  ·  OSL1 Ocean</text>
+  <text x="298" y="283" class="mono" fill="#7a4c0b">DEM1 · POI1 · GTF1 · WebP</text>
+  <text x="298" y="297" class="boxbody" font-size="10.5">Canonical order + fixed zstd L6</text>
+
+  <rect x="286" y="312" width="216" height="86" rx="10" fill="#ffffff" stroke="#9ec0ac" stroke-width="1.2"/>
+  <text x="298" y="333" class="boxhdr">Canonical z5 Grid Shards</text>
+  <text x="298" y="351" class="mono" fill="#023b21">z5/&lt;x&gt;/&lt;y&gt;  (~281 land cells)</text>
+  <text x="298" y="368" class="boxbody">Bounded 10–45 GiB scratch,</text>
+  <text x="298" y="384" class="boxbody">auto-pruned after each shard</text>
+
+  <rect x="286" y="408" width="216" height="82" rx="10" fill="#023b21"/>
+  <text x="298" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#ffffff">Single-File .atlas v4</text>
+  <text x="298" y="449" class="mono" fill="#b7e2cb">ATLAS001 · FAM1 → PAG1 → Leaf</text>
+  <text x="298" y="466" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#d9efe3">Offset-free per-family SHA-256</text>
+  <text x="298" y="481" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#d9efe3">Merkle roots + zstd footer</text>
+
+  <!-- Column 3: Delivery & Mesh -->
+  <rect x="552" y="82" width="248" height="422" rx="14" fill="#f9f2ec" stroke="#e3cab6" stroke-width="1.2"/>
+  <text x="568" y="106" class="colhdr" fill="#9a3707">3. MULTI-TRANSPORT DELIVERY</text>
+
+  <rect x="566" y="122" width="220" height="96" rx="10" fill="#ffffff" stroke="#d2c3b3" stroke-width="1.2"/>
+  <text x="578" y="144" class="boxhdr">Static HTTPS 206 Range</text>
+  <text x="578" y="162" class="mono" font-size="10" fill="#1b5e7a">Caddy · Nginx · S3 · CDN</text>
+  <text x="578" y="180" class="boxbody">Zero server CPU; coalesced range</text>
+  <text x="578" y="196" class="boxbody">fetches + SHA-256 verification</text>
+  <text x="578" y="211" class="boxbody">Primary web inspection path</text>
+
+  <rect x="566" y="230" width="220" height="122" rx="10" fill="#ffffff" stroke="#df9e7b" stroke-width="1.4"/>
+  <text x="578" y="252" class="boxhdr" fill="#9a3707">Native Rust FIPS Mesh</text>
+  <text x="578" y="270" class="mono" font-size="10" fill="#ba4107">atlas-peer · UDP/TCP NAT mesh</text>
+  <text x="578" y="288" class="boxbody" font-size="11">• v3 Datagram + XOR-8 FEC :39020</text>
+  <text x="578" y="304" class="boxbody">• MuxStream v2 pipelined batch</text>
+  <text x="578" y="320" class="boxbody">• Direct sha256 → (file, off, len)</text>
+  <text x="578" y="336" class="boxbody">• Zero Hashtree SQLite on v4 hosts</text>
+
+  <rect x="566" y="364" width="220" height="126" rx="10" fill="#ffffff" stroke="#c8d6cc" stroke-width="1.2"/>
+  <text x="578" y="386" class="boxhdr">Nostr Discovery &amp; Trust</text>
+  <rect x="578" y="395" width="94" height="20" rx="6" fill="#023b21"/>
+  <text x="625" y="409" text-anchor="middle" class="pill" fill="#ffffff">kind:30065</text>
+  <text x="680" y="409" class="boxbody" font-weight="600">Authority</text>
+  <text x="578" y="431" class="boxbody">Trusted publisher signed roots</text>
+  <rect x="578" y="441" width="94" height="20" rx="6" fill="#ba4107"/>
+  <text x="625" y="455" text-anchor="middle" class="pill" fill="#ffffff">kind:30064</text>
+  <text x="680" y="455" class="boxbody" font-weight="600">Bandwidth</text>
+  <text x="578" y="478" class="boxbody">Trustless multi-peer striping</text>
+
+  <!-- Column 4: Clients -->
+  <rect x="836" y="82" width="260" height="422" rx="14" fill="#eef3f7" stroke="#bfd3e0" stroke-width="1.2"/>
+  <text x="852" y="106" class="colhdr" fill="#154d66">4. LOCAL-FIRST CLIENTS</text>
+
+  <rect x="850" y="122" width="232" height="90" rx="10" fill="#ffffff" stroke="#a6c4d6" stroke-width="1.2"/>
+  <text x="862" y="143" class="boxhdr">WebGL2 WASM Composer</text>
+  <text x="862" y="160" class="mono" fill="#1b5e7a">Up to 128 maps · &lt;0.2 ms CPU</text>
+  <text x="862" y="177" class="boxbody">3-tier draw: overview &lt; ocean &lt; detail</text>
+  <text x="862" y="193" class="boxbody">3D buildings, 4 presets, IDB cache</text>
+
+  <rect x="850" y="222" width="232" height="82" rx="10" fill="#ffffff" stroke="#a6c4d6" stroke-width="1.2"/>
+  <text x="862" y="243" class="boxhdr">Offline Routing &amp; Spatial</text>
+  <text x="862" y="260" class="mono" fill="#023b21">routing-wasm · spatial-wasm</text>
+  <text x="862" y="277" class="boxbody">MLD/CRP (z14→z11→z8), isochrones,</text>
+  <text x="862" y="292" class="boxbody">Search v3 (PST3), cross-shard stitch</text>
+
+  <rect x="850" y="314" width="232" height="86" rx="10" fill="#ffffff" stroke="#b9c7e4" stroke-width="1.2"/>
+  <text x="862" y="335" class="boxhdr">AI Chat v2 &amp; QuickJS Sandbox</text>
+  <text x="862" y="352" class="mono" fill="#463a94">packages/chat · QuickJS + WASM</text>
+  <text x="862" y="369" class="boxbody">~22 gated tools, KV prefix cache,</text>
+  <text x="862" y="385" class="boxbody">map camera/annotate/export (.gpx)</text>
+
+  <rect x="850" y="410" width="232" height="80" rx="10" fill="#ffffff" stroke="#a6c4d6" stroke-width="1.2"/>
+  <text x="862" y="431" class="boxhdr">Host Console &amp; Native Mobile</text>
+  <text x="862" y="448" class="mono" fill="#9a3707">Host v4 · Android · Earthly FIPS</text>
+  <text x="862" y="465" class="boxbody">z5 coverage heatmap, Merkle sync,</text>
+  <text x="862" y="480" class="boxbody">native Rust FIPS mobile streaming</text>
+
+  <!-- Connecting Arrows between columns -->
+  <g fill="none" stroke-width="2.2">
+    <path d="M 236 164 L 270 164" stroke="#023b21" marker-end="url(#arrowGreen)"/>
+    <path d="M 236 255 L 270 255" stroke="#1b5e7a" marker-end="url(#arrowBlue)"/>
+    <path d="M 236 355 L 270 355" stroke="#023b21" marker-end="url(#arrowGreen)"/>
+
+    <path d="M 516 449 C 534 449, 534 170, 550 170" stroke="#1b5e7a" marker-end="url(#arrowBlue)"/>
+    <path d="M 516 449 C 534 449, 534 291, 550 291" stroke="#ba4107" marker-end="url(#arrowOrange)"/>
+    <path d="M 516 449 L 550 449" stroke="#023b21" marker-end="url(#arrowGreen)"/>
+
+    <path d="M 800 170 L 834 170" stroke="#1b5e7a" marker-end="url(#arrowBlue)"/>
+    <path d="M 800 291 L 834 291" stroke="#ba4107" marker-end="url(#arrowOrange)"/>
+    <path d="M 800 427 L 834 427" stroke="#023b21" marker-end="url(#arrowGreen)"/>
+  </g>
+</svg>

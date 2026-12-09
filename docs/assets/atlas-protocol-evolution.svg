@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 455" width="1120" height="455" role="img" aria-label="Atlas Protocol Evolution from v1/v2 through v3 to v4">
+  <defs>
+    <marker id="evoArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#ba4107"/>
+    </marker>
+    <style>
+      .title { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-weight: 800; fill: #023b21; }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-weight: 500; fill: #495d54; }
+      .era { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 16px; font-weight: 800; }
+      .tag { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; font-weight: 700; }
+      .h3 { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 700; fill: #12261d; }
+      .li { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11.5px; fill: #3c4f46; }
+      .pain { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; fill: #8a2c05; }
+      .win { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; fill: #023b21; font-weight: 600; }
+    </style>
+  </defs>
+
+  <rect x="2" y="2" width="1116" height="451" rx="18" fill="#faf8f2" stroke="#dad3c3" stroke-width="1.5"/>
+
+  <text x="28" y="38" class="title" font-size="20">Protocol &amp; Architecture Evolution: From Prototype to Global Mesh</text>
+  <text x="28" y="58" class="sub" font-size="12.5">Each protocol version solved hard empirical bottlenecks discovered on real regional builds, mini-PC hardware, and live FIPS networks</text>
+
+  <!-- ERA 1: v1 / v2 -->
+  <rect x="24" y="84" width="320" height="346" rx="14" fill="#f3efe5" stroke="#d5cdbc" stroke-width="1.3"/>
+  <rect x="40" y="100" width="96" height="24" rx="12" fill="#6d7872"/>
+  <text x="88" y="116" text-anchor="middle" class="tag" fill="#ffffff">v1 / v2 ERA</text>
+  <text x="148" y="117" class="era" fill="#3a4740">Early Prototype</text>
+
+  <text x="40" y="150" class="h3">What shipped</text>
+  <text x="40" y="170" class="li">• Single-file proof of concept + GeoJSON</text>
+  <text x="40" y="189" class="li">• JS geojson-vt tiling &amp; flat RTE1 graph</text>
+  <text x="40" y="208" class="li">• Single-map browser viewer &amp; search</text>
+  <text x="40" y="227" class="li">• Basic serial FIPS/TCP reads</text>
+  <text x="40" y="246" class="li">• Early single-file AI chat loop (51 tools)</text>
+
+  <rect x="40" y="274" width="288" height="140" rx="10" fill="#fff6f0" stroke="#e2baa2" stroke-width="1.2"/>
+  <text x="52" y="295" class="h3" fill="#9a3707">Bottlenecks that forced v3</text>
+  <text x="52" y="315" class="pain">× JS tiling &amp; whole-graph routing</text>
+  <text x="62" y="331" class="pain">OOM'd past city/microstate extracts</text>
+  <text x="52" y="351" class="pain">× Flat A* explored &gt;1.3M states on</text>
+  <text x="62" y="367" class="pain">regional drives (51 s Vienna→Bratislava)</text>
+  <text x="52" y="387" class="pain">× Serial FIPS round-trips stalled panning</text>
+  <text x="52" y="405" class="pain">× No spatial paging for multi-GiB areas</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="348" y1="256" x2="390" y2="256" stroke="#ba4107" stroke-width="2.5" marker-end="url(#evoArrow)"/>
+
+  <!-- ERA 2: v3 -->
+  <rect x="398" y="84" width="324" height="346" rx="14" fill="#eef3f7" stroke="#b9cedc" stroke-width="1.3"/>
+  <rect x="414" y="100" width="84" height="24" rx="12" fill="#1b5e7a"/>
+  <text x="456" y="116" text-anchor="middle" class="tag" fill="#ffffff">v3 ERA</text>
+  <text x="510" y="117" class="era" fill="#154d66">Rust Pipeline &amp; MLD</text>
+
+  <text x="414" y="150" class="h3">Major breakthroughs</text>
+  <text x="414" y="170" class="li">• Native Rust rayon PBF + TIL2 slicer</text>
+  <text x="414" y="189" class="li">• MLD/CRP 3-tier routing (z14→z11→z8)</text>
+  <text x="414" y="208" class="li">• Search v3 (PST3) + Rust/WASM spatial</text>
+  <text x="414" y="227" class="li">• Worker-meshed WebGL2 3D buildings</text>
+  <text x="414" y="246" class="li">• Parallel 64 KiB Hashtree + MuxStream</text>
+
+  <rect x="414" y="274" width="292" height="140" rx="10" fill="#fff6f0" stroke="#e2baa2" stroke-width="1.2"/>
+  <text x="426" y="295" class="h3" fill="#9a3707">Limits exposed at continental scale</text>
+  <text x="426" y="315" class="pain">× 64 KiB Hashtree chunks caused ~2.8×</text>
+  <text x="436" y="331" class="pain">wire overfetch + huge hoster SQLite DBs</text>
+  <text x="426" y="351" class="pain">× Offset-coupled roots broke striping &amp;</text>
+  <text x="436" y="367" class="pain">invalidated caches on every amendment</text>
+  <text x="426" y="387" class="pain">× Monolith DACH builds hit 153 GiB scratch</text>
+  <text x="426" y="405" class="pain">× TIL2 only had 8 coarse classes; no coast</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="726" y1="256" x2="768" y2="256" stroke="#ba4107" stroke-width="2.5" marker-end="url(#evoArrow)"/>
+
+  <!-- ERA 3: v4 (Current) -->
+  <rect x="776" y="84" width="320" height="346" rx="14" fill="#eaf3ee" stroke="#023b21" stroke-width="1.8"/>
+  <rect x="792" y="100" width="110" height="24" rx="12" fill="#023b21"/>
+  <text x="847" y="116" text-anchor="middle" class="tag" fill="#ffffff">v4 · CURRENT</text>
+  <text x="912" y="117" class="era" fill="#023b21">Global Mesh</text>
+
+  <text x="792" y="150" class="h3">Decisive architectural upgrades</text>
+  <text x="792" y="170" class="li">• Offset-free FAM1/PAG1 family Merkle</text>
+  <text x="792" y="189" class="li">• zstd + TIL3 (~32 classes) + TPK1 4×4</text>
+  <text x="792" y="208" class="li">• Canonical z5 shards (10–45 GiB scratch)</text>
+  <text x="792" y="227" class="li">• Standalone OSL1 Ocean (166.5 MiB EU)</text>
+  <text x="792" y="246" class="li">• FIPS v3 Datagram + XOR-8 FEC (:39020)</text>
+
+  <rect x="792" y="274" width="288" height="140" rx="10" fill="#ffffff" stroke="#7fb095" stroke-width="1.3"/>
+  <text x="804" y="295" class="h3" fill="#023b21">Measured wins in production</text>
+  <text x="804" y="315" class="win">✓ 0× chunk overfetch · direct mmap serving</text>
+  <text x="804" y="335" class="win">✓ 16× fewer z14–16 dir entries (TPK1)</text>
+  <text x="804" y="355" class="win">✓ 85–95% SHA-256 cache reuse on updates</text>
+  <text x="804" y="375" class="win">✓ 128-map composition + ChatEngine v2</text>
+  <text x="804" y="395" class="win">✓ Host Console v4 + Android/Earthly FIPS</text>
+</svg>
