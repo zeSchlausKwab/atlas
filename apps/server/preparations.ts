@@ -3,6 +3,14 @@ import {
   WORLD_WORKSPACE_ALLOWANCE,
 } from "../../packages/provisioning/src/world-overview";
 import { isWorldSelection } from "../../packages/provisioning/src/world-selection";
+import { hasPrebuiltBinariesSync } from "../../packages/provisioning/src/native-binary";
+
+function hasPbfCompilerTools(): boolean {
+  return (
+    Boolean(Bun.which("osmium")) &&
+    (Boolean(Bun.which("cargo")) || hasPrebuiltBinariesSync())
+  );
+}
 import {
   WorkStorage,
   removeWorkspace,
@@ -961,10 +969,10 @@ export class Preparations {
         );
       if (
         change.sourceKind !== "atlas" &&
-        (!Bun.which("osmium") || !Bun.which("cargo"))
+        !hasPbfCompilerTools()
       )
         throw new Error(
-          "PBF amendments require Osmium and Cargo on this server",
+          "PBF amendments require Osmium and pre-built native compiler binaries (or Cargo) on this server",
         );
     }
     const size = Bun.file(target.path).size;
@@ -1632,9 +1640,9 @@ export class Preparations {
           previous.cachedSource.mtimeMs !== cached.mtimeMs)
       )
         throw new Error("Cached PBF changed since this build started.");
-      if (!Bun.which("osmium") || !Bun.which("cargo"))
+      if (!hasPbfCompilerTools())
         throw new Error(
-          "PBF preparation requires Osmium and Cargo on the server.",
+          "PBF preparation requires Osmium and pre-built native compiler binaries (or Cargo) on the server.",
         );
     } else if (plan) {
       validateSelectionScope(value, WORLD_SOURCE);
@@ -1642,9 +1650,9 @@ export class Preparations {
         throw new Error(
           "Area, routing padding or source budget changed. Check the PBF source again.",
         );
-      if (!Bun.which("osmium") || !Bun.which("cargo"))
+      if (!hasPbfCompilerTools())
         throw new Error(
-          "PBF preparation requires Osmium and Cargo on the server.",
+          "PBF preparation requires Osmium and pre-built native compiler binaries (or Cargo) on the server.",
         );
       validateImportSize(plan, value);
     } else if (atlas && atlas.state !== "ready") {
@@ -2777,7 +2785,7 @@ export class Preparations {
         })),
         globalSource: {
           ...WORLD_SOURCE,
-          ready: !!Bun.which("osmium") && !!Bun.which("cargo"),
+          ready: hasPbfCompilerTools(),
         },
         oceanSource: await configuredOcean()
           .then((v) =>

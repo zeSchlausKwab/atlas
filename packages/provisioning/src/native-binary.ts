@@ -1,4 +1,5 @@
-import { access, constants } from "node:fs/promises";
+import { accessSync, constants } from "node:fs";
+import { access } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runCompiler } from "./process";
@@ -12,6 +13,28 @@ function candidatePaths(bin: string): string[] {
   }
   candidates.push(join(ROOT, "target/release", bin));
   return candidates;
+}
+
+/** Synchronously check whether all required pre-built native compiler binaries are executable. */
+export function hasPrebuiltBinariesSync(
+  bins: readonly string[] = [
+    "source-store",
+    "display-tiles",
+    "transport-partitioned",
+  ],
+): boolean {
+  for (const bin of bins) {
+    let ok = false;
+    for (const path of candidatePaths(bin)) {
+      try {
+        accessSync(path, constants.X_OK);
+        ok = true;
+        break;
+      } catch {}
+    }
+    if (!ok) return false;
+  }
+  return true;
 }
 
 /** Return the path to an existing executable release binary, if present. */
