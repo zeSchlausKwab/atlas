@@ -35,11 +35,17 @@ export async function publicCors(
   request: Request,
   origins: Set<string>,
   handle: () => Promise<Response>,
+  isTrustedAdminOrigin?: (origin: string, url: URL) => boolean,
 ) {
-  const path = new URL(request.url).pathname;
+  const url = new URL(request.url);
+  const path = url.pathname;
   const origin = request.headers.get("Origin");
   if (!publicPath(path)) {
-    if (origin && origin !== new URL(request.url).origin)
+    const sameOrigin =
+      !origin ||
+      origin === url.origin ||
+      Boolean(isTrustedAdminOrigin?.(origin, url));
+    if (!sameOrigin)
       return new Response("Same-origin administration required", {
         status: 403,
       });

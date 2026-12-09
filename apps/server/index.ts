@@ -465,7 +465,10 @@ const server = Bun.serve<DiscoveryPeerData>({
         return;
       return new Response("Nostr WebSocket endpoint", { status: 426 });
     }
-    return publicCors(request, origins, async () => {
+    return publicCors(
+      request,
+      origins,
+      async () => {
       const path = new URL(request.url).pathname;
       const authResponse = await access.handleAuth(request, remoteAddress);
       if (authResponse) return authResponse;
@@ -808,7 +811,13 @@ const server = Bun.serve<DiscoveryPeerData>({
         if (clientRes) return clientRes;
       }
       return new Response("Not found", { status: 404 });
-    });
+      },
+      (origin, url) =>
+        url.protocol === "http:" &&
+        origin === `https://${url.host}` &&
+        Boolean(access.isAllowedOrigin?.(origin)) &&
+        Boolean(access.networkAllowed?.(request, remoteAddress)),
+    );
   },
 });
 

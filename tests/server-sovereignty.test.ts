@@ -1529,3 +1529,71 @@ test("publicCors allows Authorization header in CORS preflight for private map e
   );
   expect(adminPreflight.status).toBe(403);
 });
+
+test("publicCors and adminAccess allow loopback TLS-terminating proxy Origin for configured HTTPS admin host only", async () => {
+  const policy = corsPolicy("*");
+  const access = adminAccess("https://atlas.earthly.city", "127.0.0.1/32,::1/128", {
+    token: "super-secret-atlas-token-1234",
+  });
+  const trustedCheck = (request: Request, remoteAddress: string) =>
+    (origin: string, url: URL) =>
+      url.protocol === "http:" &&
+      origin === `https://${url.host}` &&
+      Boolean(access.isAllowedOrigin?.(origin)) &&
+      Boolean(access.networkAllowed?.(request, remoteAddress));
+
+  // Caddy forwards HTTPS -> loopback HTTP with Host: atlas.earthly.city and browser Origin: https://atlas.earthly.city
+  const loginReq = new Request("http://atlas.earthly.city/admin/auth/login", {
+    method: "POST",
+    headers: {
+      Origin: "https://atlas.earthly.city",
+      "Content-Type": "application/json; charset=utf-8",
+    },
+    body: JSON.stringify({ token: "super-secret-atlas-token-1234" }),
+  });
+  const loginRes = await publicCors(
+    loginReq,
+    policy,
+    async () => (await access.handleAuth(loginReq, "127.0.0.1"))!,
+    trustedCheck(loginReq, "127.0.0.1"),
+  );
+  expect(loginRes.status).toBe(200);
+  const cookie = loginRes.headers.get("Set-Cookie") ?? "";
+  expect(cookie).toContain("atlas_admin_session=");
+  expect(cookie).toContain("HttpOnly");
+  expect(cookie).toContain("Secure");
+
+  // Non-loopback peer spoofing the HTTPS Origin is rejected with 403.
+  const spoofedPeerReq = new Request("http://atlas.earthly.city/admin/auth/login", {
+    method: "POST",
+    headers: {
+      Origin: "https://atlas.earthly.city",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ token: "super-secret-atlas-token-1234" }),
+  });
+  const spoofedPeerRes = await publicCors(
+    spoofedPeerReq,
+    policy,
+    async () => new Response("should not run"),
+    trustedCheck(spoofedPeerReq, "203.0.113.50"),
+  );
+  expect(spoofedPeerRes.status).toBe(403);
+
+  // Different external Origin is rejected even from loopback.
+  const evilOriginReq = new Request("http://atlas.earthly.city/admin/auth/login", {
+    method: "POST",
+    headers: {
+      Origin: "https://evil.example",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ token: "super-secret-atlas-token-1234" }),
+  });
+  const evilOriginRes = await publicCors(
+    evilOriginReq,
+    policy,
+    async () => new Response("should not run"),
+    trustedCheck(evilOriginReq, "127.0.0.1"),
+  );
+  expect(evilOriginRes.status).toBe(403);
+});

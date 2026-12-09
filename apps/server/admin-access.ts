@@ -337,7 +337,11 @@ export function adminAccess(
               429,
               { "Retry-After": "60" },
             );
-          if (request.headers.get("Content-Type") !== "application/json")
+          const contentType = (request.headers.get("Content-Type") ?? "")
+            .split(";")[0]
+            ?.trim()
+            .toLowerCase();
+          if (contentType !== "application/json")
             return json({ error: "Same-origin JSON request required" }, 403);
           let body: { token?: unknown };
           try {

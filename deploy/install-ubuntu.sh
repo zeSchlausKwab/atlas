@@ -32,6 +32,8 @@ if [[ -n "${ATLAS_SERVER_NAME}" || -n "${ATLAS_SERVER_DESCRIPTION}" || -n "${ATL
 fi
 ATLAS_PUBLIC_DOMAIN="${ATLAS_PUBLIC_DOMAIN:-}"
 ATLAS_TLS_EMAIL="${ATLAS_TLS_EMAIL:-}"
+ATLAS_CADDY_MODE="${ATLAS_CADDY_MODE:-auto}"
+ATLAS_CADDYFILE="${ATLAS_CADDYFILE:-/etc/caddy/Caddyfile}"
 ATLAS_SERVER_NSEC="${ATLAS_SERVER_NSEC:-}"
 ATLAS_ADMIN_TOKEN="${ATLAS_ADMIN_TOKEN:-}"
 ATLAS_ADMIN_ORIGINS="${ATLAS_ADMIN_ORIGINS:-}"
@@ -71,6 +73,8 @@ ATLAS_REPO_URL="${ATLAS_REPO_URL:-https://github.com/zeSchlausKwab/atlas.git}"
 ATLAS_REPO_REF="${ATLAS_REPO_REF:-main}"
 ATLAS_SOURCE_DIR="${ATLAS_SOURCE_DIR:-}"
 ATLAS_SKIP_BUILD="${ATLAS_SKIP_BUILD:-0}"
+ATLAS_PRUNE_BUILD_CACHE="${ATLAS_PRUNE_BUILD_CACHE:-0}"
+ATLAS_COMPILER_WORKERS="${ATLAS_COMPILER_WORKERS:-}"
 ATLAS_BUN_VERSION="${ATLAS_BUN_VERSION:-1.3.11}"
 ATLAS_MEMORY_HIGH="${ATLAS_MEMORY_HIGH:-80%}"
 ATLAS_PEER_MEMORY_HIGH="${ATLAS_PEER_MEMORY_HIGH:-1G}"
@@ -107,14 +111,18 @@ Options:
   --region <region>             Server region label (ATLAS_SERVER_REGION)
   --domain <domain>             Public domain for Caddy Auto-HTTPS (ATLAS_PUBLIC_DOMAIN)
   --tls-email <email>           Optional Let's Encrypt ACME email (ATLAS_TLS_EMAIL)
+  --caddy-mode <mode>           Caddyfile mode: auto|replace|append|skip (default: auto)
+  --caddyfile <path>            Caddyfile path (default: /etc/caddy/Caddyfile)
   --data-dir <path>             Persistent data directory (default: /var/lib/atlas)
   --install-dir <path>          Application install directory (default: /opt/atlas)
   --port <port>                 Internal Atlas HTTP port (default: 3100)
   --bind <ip>                   Atlas HTTP bind IP (default: 127.0.0.1 with Caddy, else 0.0.0.0)
+  --fips-visible <ip:port>      Publicly advertised FIPS socket (ATLAS_FIPS_VISIBLE)
   --uplinks <spec>              FIPS uplinks (npub1...@udp://IP:PORT[,...] or JSON/file path)
   --repo-url <url>              Git repository URL (ATLAS_REPO_URL)
   --repo-ref <ref>              Git branch/tag/commit (ATLAS_REPO_REF)
   --skip-build                  Skip git clone and Bun/Rust/WASM builds (ATLAS_SKIP_BUILD=1)
+  --prune-build-cache           Remove Cargo intermediate caches after build (ATLAS_PRUNE_BUILD_CACHE=1)
   -h, --help                    Show this help text
 
 Environment variables:
@@ -515,6 +523,33 @@ while [[ $# -gt 0 ]]; do
       ATLAS_TLS_EMAIL="${1#*=}"
       shift
       ;;
+    --caddy-mode)
+      [[ $# -ge 2 ]] || die "--caddy-mode requires a value"
+      ATLAS_CADDY_MODE="$2"
+      shift 2
+      ;;
+    --caddy-mode=*)
+      ATLAS_CADDY_MODE="${1#*=}"
+      shift
+      ;;
+    --caddyfile)
+      [[ $# -ge 2 ]] || die "--caddyfile requires a value"
+      ATLAS_CADDYFILE="$2"
+      shift 2
+      ;;
+    --caddyfile=*)
+      ATLAS_CADDYFILE="${1#*=}"
+      shift
+      ;;
+    --fips-visible)
+      [[ $# -ge 2 ]] || die "--fips-visible requires a value"
+      ATLAS_FIPS_VISIBLE="$2"
+      shift 2
+      ;;
+    --fips-visible=*)
+      ATLAS_FIPS_VISIBLE="${1#*=}"
+      shift
+      ;;
     --data-dir)
       [[ $# -ge 2 ]] || die "--data-dir requires a value"
       ATLAS_DATA_DIR="$2"
@@ -586,6 +621,10 @@ while [[ $# -gt 0 ]]; do
       ATLAS_SKIP_BUILD=1
       shift
       ;;
+    --prune-build-cache)
+      ATLAS_PRUNE_BUILD_CACHE=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -648,7 +687,16 @@ validate_port "ATLAS_PORT" "$ATLAS_PORT"
 validate_port "ATLAS_FIPS_PORT" "$ATLAS_FIPS_PORT"
 validate_port "ATLAS_FIPS_TCP_PORT" "$ATLAS_FIPS_TCP_PORT"
 validate_bool_flag "ATLAS_SKIP_BUILD" "$ATLAS_SKIP_BUILD"
+validate_bool_flag "ATLAS_PRUNE_BUILD_CACHE" "$ATLAS_PRUNE_BUILD_CACHE"
 validate_bool_flag "ATLAS_EMBED_CLIENT" "$ATLAS_EMBED_CLIENT"
+validate_abs_dir "ATLAS_CADDYFILE" "$ATLAS_CADDYFILE"
+case "$ATLAS_CADDY_MODE" in
+  auto|replace|append|skip) ;;
+  *) die "ATLAS_CADDY_MODE must be one of auto, replace, append, skip: ${ATLAS_CADDY_MODE}" ;;
+esac
+if [[ -n "$ATLAS_COMPILER_WORKERS" ]]; then
+  [[ "$ATLAS_COMPILER_WORKERS" =~ ^[1-8]$ ]] || die "ATLAS_COMPILER_WORKERS must be an integer 1..8: ${ATLAS_COMPILER_WORKERS}"
+fi
 validate_memory_limit "ATLAS_MEMORY_HIGH" "$ATLAS_MEMORY_HIGH"
 validate_memory_limit "ATLAS_PEER_MEMORY_HIGH" "$ATLAS_PEER_MEMORY_HIGH"
 
@@ -774,6 +822,9 @@ EOF
   if [[ -n "$ATLAS_PUBLIC_URL" ]]; then
     printf 'ATLAS_PUBLIC_URL=%s\n' "$ATLAS_PUBLIC_URL"
   fi
+  if [[ -n "$ATLAS_COMPILER_WORKERS" ]]; then
+    printf 'ATLAS_COMPILER_WORKERS=%s\n' "$ATLAS_COMPILER_WORKERS"
+  fi
   if [[ -n "$ATLAS_ADMIN_ORIGINS" && -n "$ATLAS_ADMIN_SUBNETS" ]]; then
     cat <<EOF
 ATLAS_ADMIN_ORIGINS=${ATLAS_ADMIN_ORIGINS}
@@ -830,7 +881,81 @@ render_atlas_peer_service() {
   printf '%s' "$tmpl"
 }
 
+resolve_effective_caddy_mode() {
+  if [[ -z "$ATLAS_PUBLIC_DOMAIN" || "$ATLAS_CADDY_MODE" == "skip" ]]; then
+    printf 'skip'
+    return 0
+  fi
+  if [[ "$ATLAS_CADDY_MODE" == "replace" || "$ATLAS_CADDY_MODE" == "append" ]]; then
+    printf '%s' "$ATLAS_CADDY_MODE"
+    return 0
+  fi
+  # auto: preserve any pre-existing multi-site Caddyfile (e.g., shared VPS hosting other apps)
+  if [[ -s "$ATLAS_CADDYFILE" ]]; then
+    if grep -qF "# BEGIN atlas (" "$ATLAS_CADDYFILE" 2>/dev/null || \
+       ! grep -qF "# Managed by Atlas bare-metal installer" "$ATLAS_CADDYFILE" 2>/dev/null; then
+      printf 'append'
+      return 0
+    fi
+  fi
+  printf 'replace'
+}
+
+render_caddy_site_block() {
+  local tmpl site_body begin_marker end_marker
+  tmpl="$(read_file_preserve_newlines "$(find_template "Caddyfile.tmpl")")"
+  tmpl="$(replace_all "$tmpl" "{{ATLAS_CADDY_GLOBAL_BLOCK}}" "")"
+  tmpl="$(replace_all "$tmpl" "{{ATLAS_PUBLIC_DOMAIN}}" "$ATLAS_PUBLIC_DOMAIN")"
+  tmpl="$(replace_all "$tmpl" "{{ATLAS_PORT}}" "$ATLAS_PORT")"
+  # Strip leading standalone-file header comments and blank lines when embedding in a shared Caddyfile
+  site_body="$(printf '%s\n' "$tmpl" | awk 'started || !/^[[:space:]]*(#|$)/ { started=1; print }')"
+  begin_marker="# BEGIN atlas (${ATLAS_PUBLIC_DOMAIN})"
+  end_marker="# END atlas (${ATLAS_PUBLIC_DOMAIN})"
+  printf '%s\n%s\n%s\n' "$begin_marker" "$site_body" "$end_marker"
+}
+
+merge_caddyfile_with_block() {
+  local existing_path="$1"
+  local domain="$2"
+  local block_text="$3"
+  local begin_marker="# BEGIN atlas (${domain})"
+  local end_marker="# END atlas (${domain})"
+
+  if [[ ! -s "$existing_path" ]]; then
+    printf '%s\n' "$block_text"
+    return 0
+  fi
+
+  if grep -qF "$begin_marker" "$existing_path" 2>/dev/null; then
+    local line in_block=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ "$line" == "$begin_marker" ]]; then
+        printf '%s\n' "$block_text"
+        in_block=1
+        continue
+      fi
+      if (( in_block == 1 )); then
+        if [[ "$line" == "$end_marker" ]]; then
+          in_block=0
+        fi
+        continue
+      fi
+      printf '%s\n' "$line"
+    done < "$existing_path"
+  else
+    cat "$existing_path"
+    printf '\n%s\n' "$block_text"
+  fi
+}
+
 render_caddyfile() {
+  local mode="$1"
+  if [[ "$mode" == "append" ]]; then
+    local site_block
+    site_block="$(render_caddy_site_block)"
+    merge_caddyfile_with_block "$ATLAS_CADDYFILE" "$ATLAS_PUBLIC_DOMAIN" "$site_block"
+    return 0
+  fi
   local tmpl global_block=""
   tmpl="$(read_file_preserve_newlines "$(find_template "Caddyfile.tmpl")")"
   if [[ -n "$ATLAS_TLS_EMAIL" ]]; then
@@ -926,11 +1051,13 @@ RENDERED_ATLAS_SERVICE=""
 RENDERED_ATLAS_PEER_SERVICE=""
 RENDERED_CADDYFILE=""
 
+EFFECTIVE_CADDY_MODE="$(resolve_effective_caddy_mode)"
+
 render_templates() {
   RENDERED_ATLAS_SERVICE="$(render_atlas_service)"
   RENDERED_ATLAS_PEER_SERVICE="$(render_atlas_peer_service)"
-  if [[ -n "$ATLAS_PUBLIC_DOMAIN" ]]; then
-    RENDERED_CADDYFILE="$(render_caddyfile)"
+  if [[ "$EFFECTIVE_CADDY_MODE" != "skip" ]]; then
+    RENDERED_CADDYFILE="$(render_caddyfile "$EFFECTIVE_CADDY_MODE")"
   else
     RENDERED_CADDYFILE=""
   fi
@@ -953,7 +1080,10 @@ server_env=${ATLAS_DATA_DIR}/server.env (mode 0600)
 server_profile=${ATLAS_DATA_DIR}/server-profile.json (mode 0644)
 bun_version=${ATLAS_BUN_VERSION}
 skip_build=${ATLAS_SKIP_BUILD}
-caddy_enabled=$(if [[ -n "$ATLAS_PUBLIC_DOMAIN" ]]; then printf 'yes'; else printf 'no'; fi)
+caddy_enabled=$(if [[ "$EFFECTIVE_CADDY_MODE" != "skip" ]]; then printf 'yes'; else printf 'no'; fi)
+caddy_mode=${EFFECTIVE_CADDY_MODE}
+caddyfile=${ATLAS_CADDYFILE}
+prune_build_cache=${ATLAS_PRUNE_BUILD_CACHE}
 public_domain=${ATLAS_PUBLIC_DOMAIN}
 
 === BEGIN FILE: ${ATLAS_DATA_DIR}/server.env (mode 0600, owner ${ATLAS_USER}:${ATLAS_GROUP}) ===
@@ -981,18 +1111,18 @@ ${RENDERED_ATLAS_PEER_SERVICE}
 === END FILE: /etc/systemd/system/atlas-peer.service ===
 EOF
 
-  if [[ -n "$ATLAS_PUBLIC_DOMAIN" ]]; then
+  if [[ "$EFFECTIVE_CADDY_MODE" != "skip" ]]; then
     cat <<EOF
 
-=== BEGIN FILE: /etc/caddy/Caddyfile (mode 0644, owner root:root) ===
+=== BEGIN FILE: ${ATLAS_CADDYFILE} (mode 0644, owner root:root, caddy_mode=${EFFECTIVE_CADDY_MODE}) ===
 ${RENDERED_CADDYFILE}
-=== END FILE: /etc/caddy/Caddyfile ===
+=== END FILE: ${ATLAS_CADDYFILE} ===
 EOF
   else
     cat <<'EOF'
 
 === CADDY SKIPPED ===
-# Caddy apt repo & /etc/caddy/Caddyfile skipped (ATLAS_PUBLIC_DOMAIN not set; FIPS/LAN-only mode)
+# Caddy apt repo & /etc/caddy/Caddyfile skipped (ATLAS_PUBLIC_DOMAIN not set or --caddy-mode=skip)
 EOF
   fi
 
@@ -1097,7 +1227,7 @@ install_system_deps() {
   fi
   apt-get install -y -qq --no-install-recommends "${pkgs[@]}"
 
-  if [[ -n "$ATLAS_PUBLIC_DOMAIN" ]]; then
+  if [[ "$EFFECTIVE_CADDY_MODE" != "skip" ]]; then
     if ! command -v caddy >/dev/null 2>&1; then
       log "Installing Caddy from official Cloudsmith apt repository for ${ATLAS_PUBLIC_DOMAIN}..."
       apt-get install -y -qq --no-install-recommends debian-keyring debian-archive-keyring apt-transport-https
@@ -1254,6 +1384,17 @@ install_rust_and_build() {
     install -m 0755 -o "$ATLAS_USER" -g "$ATLAS_GROUP" \
       "${ATLAS_INSTALL_DIR}/apps/android/native/target/release/atlas-probe" "${ATLAS_BIN_DIR}/atlas-probe"
   fi
+
+  if [[ "$ATLAS_PRUNE_BUILD_CACHE" == "1" ]]; then
+    log "Pruning Cargo intermediate build caches (ATLAS_PRUNE_BUILD_CACHE=1)..."
+    rm -rf \
+      "${ATLAS_INSTALL_DIR}/target/release/deps" \
+      "${ATLAS_INSTALL_DIR}/target/release/build" \
+      "${ATLAS_INSTALL_DIR}/target/release/incremental" \
+      "${ATLAS_INSTALL_DIR}/target/release/.fingerprint" \
+      "${ATLAS_INSTALL_DIR}/target/wasm32-unknown-unknown" \
+      "${ATLAS_INSTALL_DIR}/apps/android/native/target"
+  fi
 }
 
 # Step 5: Unified identity.key (0600), server-profile.json, uplinks.json, server.env (0600)
@@ -1320,12 +1461,30 @@ install_services_and_caddy() {
   systemctl restart atlas.service
   systemctl restart atlas-peer.service
 
-  if [[ -n "$ATLAS_PUBLIC_DOMAIN" ]]; then
-    log "Writing /etc/caddy/Caddyfile for ${ATLAS_PUBLIC_DOMAIN}..."
-    install -d -m 0755 /etc/caddy
-    write_atomic "/etc/caddy/Caddyfile" 0644 "root:root" "$RENDERED_CADDYFILE"
+  if [[ "$EFFECTIVE_CADDY_MODE" != "skip" ]]; then
+    local caddy_dir caddy_tmp caddy_backup
+    caddy_dir="$(dirname "$ATLAS_CADDYFILE")"
+    install -d -m 0755 "$caddy_dir"
+    if [[ "$EFFECTIVE_CADDY_MODE" == "append" && -s "$ATLAS_CADDYFILE" ]]; then
+      caddy_backup="${ATLAS_CADDYFILE}.before-atlas-$(date -u +%Y%m%dT%H%M%SZ)"
+      cp -a "$ATLAS_CADDYFILE" "$caddy_backup"
+      log "Backed up existing ${ATLAS_CADDYFILE} -> ${caddy_backup}"
+      log "Upserting '# BEGIN atlas (${ATLAS_PUBLIC_DOMAIN})' block into ${ATLAS_CADDYFILE}..."
+    else
+      log "Writing ${ATLAS_CADDYFILE} for ${ATLAS_PUBLIC_DOMAIN} (mode=${EFFECTIVE_CADDY_MODE})..."
+    fi
+    caddy_tmp="$(mktemp "${caddy_dir}/.atlas-caddyfile.XXXXXX")"
+    printf '%s\n' "$RENDERED_CADDYFILE" > "$caddy_tmp"
     if command -v caddy >/dev/null 2>&1; then
-      caddy validate --config /etc/caddy/Caddyfile >/dev/null
+      if ! caddy validate --config "$caddy_tmp" --adapter caddyfile >/dev/null; then
+        rm -f "$caddy_tmp"
+        die "Merged Caddyfile failed validation; left existing ${ATLAS_CADDYFILE} untouched."
+      fi
+    fi
+    chmod 0644 "$caddy_tmp"
+    chown root:root "$caddy_tmp"
+    mv -f "$caddy_tmp" "$ATLAS_CADDYFILE"
+    if command -v caddy >/dev/null 2>&1; then
       systemctl enable caddy.service
       systemctl reload-or-restart caddy.service
     fi

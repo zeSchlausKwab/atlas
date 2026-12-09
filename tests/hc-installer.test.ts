@@ -438,6 +438,111 @@ describe("bare-metal Ubuntu/Debian installer & templates", () => {
     }
   });
 
+  test("auto caddy mode preserves existing multi-site Caddyfile (append + idempotent upsert) and supports shared-VPS flags", async () => {
+    const { mkdtemp, rm, writeFile } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const dir = await mkdtemp(resolve(tmpdir(), "atlas-caddy-test-"));
+    try {
+      const existingCaddy = resolve(dir, "Caddyfile");
+      const original = [
+        "{",
+        "    email schlauskwab@proton.me",
+        "}",
+        "",
+        "earthly.city, www.earthly.city {",
+        "    reverse_proxy 127.0.0.1:3000",
+        "}",
+        "",
+        "relay.earthly.city {",
+        "    reverse_proxy 127.0.0.1:3334",
+        "}",
+        "",
+        "# BEGIN earthly-map-plugin",
+        "maps.earthly.city {",
+        "    reverse_proxy 127.0.0.1:3337",
+        "}",
+        "# END earthly-map-plugin",
+        "",
+      ].join("\n");
+      await writeFile(existingCaddy, original, "utf8");
+
+      const res = await runInstaller(
+        [
+          "--dry-run",
+          "--yes",
+          "--domain",
+          "atlas.earthly.city",
+          "--tls-email",
+          "ops@earthly.city",
+          "--caddyfile",
+          existingCaddy,
+          "--fips-visible",
+          "159.198.47.154:42132",
+          "--prune-build-cache",
+        ],
+        {
+          ATLAS_MEMORY_HIGH: "3G",
+          ATLAS_COMPILER_WORKERS: "3",
+        },
+      );
+      expect(res.code, res.stderr).toBe(0);
+      expect(res.stdout).toContain("caddy_mode=append");
+      expect(res.stdout).toContain("prune_build_cache=1");
+
+      const merged = extractRenderedFile(res.stdout, existingCaddy);
+      // Existing sites preserved verbatim
+      expect(merged).toContain("earthly.city, www.earthly.city {");
+      expect(merged).toContain("relay.earthly.city {");
+      expect(merged).toContain("maps.earthly.city {");
+      // Global email block NOT duplicated
+      expect(merged).toContain("email schlauskwab@proton.me");
+      expect(merged).not.toContain("email ops@earthly.city");
+      // Atlas site block cleanly marked
+      expect(merged).toContain("# BEGIN atlas (atlas.earthly.city)");
+      expect(merged).toContain("atlas.earthly.city {");
+      expect(merged).toContain("reverse_proxy 127.0.0.1:3100");
+      expect(merged).toContain("# END atlas (atlas.earthly.city)");
+
+      // Idempotent re-run replaces existing marker block in-place (no duplicates)
+      await writeFile(existingCaddy, merged + "\n", "utf8");
+      const res2 = await runInstaller([
+        "--dry-run",
+        "--yes",
+        "--domain",
+        "atlas.earthly.city",
+        "--port",
+        "3105",
+        "--caddyfile",
+        existingCaddy,
+      ]);
+      expect(res2.code, res2.stderr).toBe(0);
+      const merged2 = extractRenderedFile(res2.stdout, existingCaddy);
+      expect(
+        merged2.match(/# BEGIN atlas \(atlas\.earthly\.city\)/g)?.length,
+      ).toBe(1);
+      expect(merged2).toContain("reverse_proxy 127.0.0.1:3105");
+      expect(merged2).not.toContain("reverse_proxy 127.0.0.1:3100");
+
+      // Check shared-VPS env + peer unit flags
+      const env = parseEnvFile(
+        extractRenderedFile(res.stdout, "/var/lib/atlas/server.env"),
+      );
+      expect(env.ATLAS_COMPILER_WORKERS).toBe("3");
+      const peerUnit = extractRenderedFile(
+        res.stdout,
+        "/etc/systemd/system/atlas-peer.service",
+      );
+      expect(peerUnit).toContain("0.0.0.0:42132 159.198.47.154:42132");
+      const atlasUnit = extractRenderedFile(
+        res.stdout,
+        "/etc/systemd/system/atlas.service",
+      );
+      expect(atlasUnit).toContain("MemoryHigh=3G");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("fleet runbook covers 3-server topology, firewalls, key safety, and kind:30065 mirroring without Docker", async () => {
     const md = await Bun.file(FLEET_README).text();
     expect(md).toContain("Home");
