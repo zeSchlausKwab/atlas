@@ -468,6 +468,25 @@
 
             <!-- Dynamic Configuration Body for Templates 1–4 -->
             <form id="create-build-form" class="hc-stack" novalidate>
+              <!-- Monthly Canonical PBF Basecase Status Strip (compile-from-PBF modes) -->
+              <section
+                id="create-canonical-strip"
+                class="hc-canonical-strip"
+                data-state="unpinned"
+                aria-label="Monthly Canonical PBF Basecase"
+                hidden
+              >
+                <div class="hc-canonical-strip-main">
+                  <div class="hc-row">
+                    <span class="hc-eyebrow hc-eyebrow-inline">MONTHLY CANONICAL PBF BASECASE</span>
+                    <span id="create-canonical-pill" class="hc-pill">No monthly basecase pinned</span>
+                    <span id="create-canonical-regional-badge" class="hc-pill hc-pill-info" hidden></span>
+                  </div>
+                  <p id="create-canonical-note" class="hc-muted hc-text-sm" role="status"></p>
+                </div>
+                <div id="create-canonical-actions" class="hc-row hc-canonical-strip-actions"></div>
+              </section>
+
               <!-- World Overview Info -->
               <section id="create-world-overview-box" class="hc-card" hidden>
                 <h3>World Overview (z0–6)</h3>
@@ -1734,7 +1753,210 @@
               </details>
             </section>
 
-            <!-- 4. Signed Announcement Inspector -->
+            <!-- 4. Monthly Canonical PBF Basecase (kind:30066) -->
+            <section
+              id="srv-canonical-card"
+              class="hc-card"
+              aria-labelledby="srv-canonical-heading"
+            >
+              <div class="hc-card-head">
+                <div>
+                  <p class="hc-eyebrow">KIND:30066 · DETERMINISTIC BASECASE</p>
+                  <h2 id="srv-canonical-heading">Monthly Canonical PBF Basecase (kind:30066)</h2>
+                  <p id="srv-canonical-meta" class="hc-muted hc-text-sm">
+                    Pin a shared monthly OSM Planet PBF so independent hosts produce identical z5 Merkle roots.
+                  </p>
+                </div>
+                <div class="hc-row">
+                  <span id="srv-canonical-status-pill" class="hc-pill">Unpinned</span>
+                  <button
+                    id="srv-canonical-refresh-btn"
+                    class="hc-btn hc-btn-secondary hc-btn-sm"
+                    type="button"
+                  >
+                    Refresh
+                  </button>
+                </div>
+              </div>
+
+              <div id="srv-canonical-active" class="hc-canonical-active" data-pinned="false">
+                <p class="hc-muted hc-text-sm">Loading active monthly basecase…</p>
+              </div>
+
+              <div class="hc-stack-sm">
+                <strong class="hc-text-sm">Discovered kind:30066 Announcements</strong>
+                <div id="srv-canonical-discovered-list" class="hc-stack-sm"></div>
+              </div>
+
+              <details id="srv-canonical-publish-details" class="hc-details">
+                <summary>Publish Monthly Basecase</summary>
+                <div class="hc-details-body">
+                  <form id="srv-canonical-publish-form" class="hc-stack" novalidate>
+                    <div class="hc-field">
+                      <label for="srv-canonical-prefill">Prefill from cached local PBF (optional)</label>
+                      <span id="srv-canonical-prefill-hint" class="hc-hint">
+                        Select a verified local PBF to auto-fill its URL, SHA-256, size, and label, or enter values manually below.
+                      </span>
+                      <select
+                        id="srv-canonical-prefill"
+                        aria-invalid="false"
+                        aria-describedby="srv-canonical-prefill-hint"
+                      >
+                        <option value="">Manual URL &amp; SHA-256 entry</option>
+                      </select>
+                    </div>
+
+                    <div class="hc-grid-2">
+                      <div class="hc-field">
+                        <label for="srv-canonical-revision">Revision (YYYY-MM)</label>
+                        <span id="srv-canonical-revision-hint" class="hc-hint">
+                          Monthly snapshot revision, e.g. <code>2026-12</code> (or <code>YYYY-MM-DD</code>).
+                        </span>
+                        <input
+                          id="srv-canonical-revision"
+                          name="revision"
+                          type="text"
+                          required
+                          pattern="^\d{4}-\d{2}(-\d{2})?$"
+                          placeholder="2026-12"
+                          aria-invalid="false"
+                          aria-describedby="srv-canonical-revision-hint"
+                          data-error="srv-canonical-revision-error"
+                        />
+                        <div id="srv-canonical-revision-error" class="error-msg">
+                          <span role="img" aria-label="Error">⚠</span> Enter a
+                          revision in <code>YYYY-MM</code> or <code>YYYY-MM-DD</code> format.
+                        </div>
+                      </div>
+
+                      <div class="hc-field">
+                        <label for="srv-canonical-collection">Collection (optional)</label>
+                        <span id="srv-canonical-collection-hint" class="hc-hint">
+                          Snapshot collection slug (defaults to <code>planet-monthly</code>).
+                        </span>
+                        <input
+                          id="srv-canonical-collection"
+                          name="collection"
+                          type="text"
+                          maxlength="64"
+                          pattern="^[a-z0-9][a-z0-9_-]{0,63}$"
+                          value="planet-monthly"
+                          aria-invalid="false"
+                          aria-describedby="srv-canonical-collection-hint"
+                          data-error="srv-canonical-collection-error"
+                        />
+                        <div id="srv-canonical-collection-error" class="error-msg">
+                          <span role="img" aria-label="Error">⚠</span> Use
+                          lowercase letters, digits, hyphens, or underscores.
+                        </div>
+                      </div>
+                    </div>
+
+                    <div class="hc-field">
+                      <label for="srv-canonical-planet-url">Planet PBF URL</label>
+                      <span id="srv-canonical-planet-url-hint" class="hc-hint">
+                        Immutable dated <code>https://</code> URL for the canonical OSM Planet PBF.
+                      </span>
+                      <input
+                        id="srv-canonical-planet-url"
+                        name="planetUrl"
+                        type="url"
+                        required
+                        placeholder="https://planet.openstreetmap.org/pbf/planet-261201.osm.pbf"
+                        aria-invalid="false"
+                        aria-describedby="srv-canonical-planet-url-hint"
+                        data-error="srv-canonical-planet-url-error"
+                      />
+                      <div id="srv-canonical-planet-url-error" class="error-msg">
+                        <span role="img" aria-label="Error">⚠</span> Enter a
+                        valid <code>https://</code> or <code>http://</code> URL.
+                      </div>
+                    </div>
+
+                    <div class="hc-field">
+                      <label for="srv-canonical-planet-sha256">Planet PBF SHA-256</label>
+                      <span id="srv-canonical-planet-sha256-hint" class="hc-hint">
+                        64-character hexadecimal SHA-256 digest of the canonical PBF file.
+                      </span>
+                      <input
+                        id="srv-canonical-planet-sha256"
+                        name="planetSha256"
+                        type="text"
+                        required
+                        pattern="^[a-fA-F0-9]{64}$"
+                        placeholder="64-character hex SHA-256"
+                        autocomplete="off"
+                        aria-invalid="false"
+                        aria-describedby="srv-canonical-planet-sha256-hint"
+                        data-error="srv-canonical-planet-sha256-error"
+                      />
+                      <div id="srv-canonical-planet-sha256-error" class="error-msg">
+                        <span role="img" aria-label="Error">⚠</span> Enter a
+                        valid 64-character hexadecimal SHA-256 checksum.
+                      </div>
+                    </div>
+
+                    <div class="hc-grid-2">
+                      <div class="hc-field">
+                        <label for="srv-canonical-source-label">Source label (optional)</label>
+                        <span id="srv-canonical-source-label-hint" class="hc-hint">
+                          Human-readable label, e.g. OSM Planet 2026-12-01.
+                        </span>
+                        <input
+                          id="srv-canonical-source-label"
+                          name="sourceLabel"
+                          type="text"
+                          maxlength="80"
+                          placeholder="OSM Planet 2026-12-01"
+                          aria-invalid="false"
+                          aria-describedby="srv-canonical-source-label-hint"
+                        />
+                      </div>
+
+                      <div class="hc-field">
+                        <label for="srv-canonical-notes">Notes (optional)</label>
+                        <span id="srv-canonical-notes-hint" class="hc-hint">
+                          Optional operator note recorded in the kind:30066 event.
+                        </span>
+                        <input
+                          id="srv-canonical-notes"
+                          name="notes"
+                          type="text"
+                          maxlength="240"
+                          placeholder="Monthly Atlas v4 canonical basecase"
+                          aria-invalid="false"
+                          aria-describedby="srv-canonical-notes-hint"
+                        />
+                      </div>
+                    </div>
+
+                    <label class="hc-check-compact" id="srv-canonical-ocean-wrap">
+                      <input id="srv-canonical-include-ocean" type="checkbox" disabled />
+                      <span id="srv-canonical-ocean-label">
+                        Include cached ocean polygons zip (checking ATLAS_OCEAN_SOURCE…)
+                      </span>
+                    </label>
+
+                    <div class="hc-row">
+                      <button
+                        id="srv-canonical-publish-submit"
+                        class="hc-btn hc-btn-primary"
+                        type="submit"
+                      >
+                        Publish &amp; Pin
+                      </button>
+                      <span
+                        id="srv-canonical-publish-status"
+                        class="hc-muted hc-text-sm"
+                        role="status"
+                      ></span>
+                    </div>
+                  </form>
+                </div>
+              </details>
+            </section>
+
+            <!-- 5. Signed Announcement Inspector -->
             <section
               id="srv-announcements-card"
               class="hc-card"

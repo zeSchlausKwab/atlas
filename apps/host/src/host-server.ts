@@ -4,19 +4,32 @@ import {
   apiPost,
   copyToClipboard,
   createEl,
+  fetchCanonicalSnapshot,
   formatFipsLogEntry,
+  getCanonicalSnapshotCache,
+  getLocalSources,
+  onCanonicalSnapshotChange,
+  onLocalSourcesChange,
+  pinCanonicalSnapshot,
+  publishCanonicalSnapshot,
   safeHttpUrl,
   truncateNpub,
   type AnnouncementRecord,
   type AnnouncementsResponse,
+  type CachedSourceSummary,
+  type CanonicalSnapshotAdminResponse,
   type FipsProbeResponse,
   type FipsStatusResponse,
   type FipsUplinkConfig,
   type HttpsConfigResponse,
   type HttpsTestResponse,
   type IdentityResponse,
+  type LocalSourcesSnapshot,
   type MapExposure,
+  type PreparationsPayload,
+  type PublishCanonicalSnapshotRequest,
   type ScratchStorageResponse,
+  type VerifiedSnapshotAnnouncement,
 } from "./host-api";
 import { storageSize } from "./host-budget";
 import { setText } from "./host-dom";
@@ -72,6 +85,10 @@ function formatExpiryCountdown(expiresAt?: number): string | null {
   if (diffHours <= 0) return "Expired";
   if (diffHours < 24) return `Expires in ${Math.ceil(diffHours)}h`;
   return `Expires in ${Math.ceil(diffHours / 24)}d`;
+}
+
+export function currentUtcRevision(now = new Date()): string {
+  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
 }
 
 export function createServerController(options: {
@@ -791,7 +808,543 @@ export function createServerController(options: {
   });
 
   // =========================================================================
-  // 4. Signed Announcement Inspector
+  // 4. Monthly Canonical PBF Basecase (kind:30066)
+  // =========================================================================
+  const canonicalMetaEl = document.getElementById("srv-canonical-meta");
+  const canonicalStatusPill = document.getElementById(
+    "srv-canonical-status-pill",
+  );
+  const canonicalRefreshBtn = document.getElementById(
+    "srv-canonical-refresh-btn",
+  ) as HTMLButtonElement | null;
+  const canonicalActiveEl = document.getElementById("srv-canonical-active");
+  const canonicalDiscoveredEl = document.getElementById(
+    "srv-canonical-discovered-list",
+  );
+  const canonicalPublishDetails = document.getElementById(
+    "srv-canonical-publish-details",
+  ) as HTMLDetailsElement | null;
+  const canonicalPublishForm = document.getElementById(
+    "srv-canonical-publish-form",
+  ) as HTMLFormElement | null;
+  const canonicalPrefillSel = document.getElementById(
+    "srv-canonical-prefill",
+  ) as HTMLSelectElement | null;
+  const canonicalRevisionInput = document.getElementById(
+    "srv-canonical-revision",
+  ) as HTMLInputElement | null;
+  const canonicalCollectionInput = document.getElementById(
+    "srv-canonical-collection",
+  ) as HTMLInputElement | null;
+  const canonicalPlanetUrlInput = document.getElementById(
+    "srv-canonical-planet-url",
+  ) as HTMLInputElement | null;
+  const canonicalPlanetShaInput = document.getElementById(
+    "srv-canonical-planet-sha256",
+  ) as HTMLInputElement | null;
+  const canonicalSourceLabelInput = document.getElementById(
+    "srv-canonical-source-label",
+  ) as HTMLInputElement | null;
+  const canonicalNotesInput = document.getElementById(
+    "srv-canonical-notes",
+  ) as HTMLInputElement | null;
+  const canonicalIncludeOceanCheck = document.getElementById(
+    "srv-canonical-include-ocean",
+  ) as HTMLInputElement | null;
+  const canonicalOceanLabelEl = document.getElementById(
+    "srv-canonical-ocean-label",
+  );
+  const canonicalPublishSubmit = document.getElementById(
+    "srv-canonical-publish-submit",
+  ) as HTMLButtonElement | null;
+  const canonicalPublishStatus = document.getElementById(
+    "srv-canonical-publish-status",
+  );
+
+  let localCachedSources: CachedSourceSummary[] = [];
+  let localOceanSource: PreparationsPayload["oceanSource"] = null;
+  let localSourcesLoaded = false;
+  let selectedPrefillBytes: number | undefined;
+
+  if (canonicalRevisionInput && !canonicalRevisionInput.value.trim()) {
+    canonicalRevisionInput.value = currentUtcRevision();
+  }
+
+  function applyLocalSourcesToCanonicalForm(sources: LocalSourcesSnapshot) {
+    localCachedSources = sources.cachedSources ?? [];
+    localOceanSource = sources.oceanSource ?? null;
+    localSourcesLoaded = true;
+
+    if (canonicalPrefillSel) {
+      const prev = canonicalPrefillSel.value;
+      canonicalPrefillSel.replaceChildren();
+      canonicalPrefillSel.add(new Option("Manual URL & SHA-256 entry", ""));
+      const eligible = [...localCachedSources]
+        .filter((s) => Boolean(s.sha256))
+        .sort((a, b) => Number(b.kind === "planet") - Number(a.kind === "planet"));
+      for (const s of eligible) {
+        canonicalPrefillSel.add(
+          new Option(
+            `${s.name} · ${storageSize(s.bytes)} · ${shortHash(s.sha256!, 8, 6)}`,
+            s.id,
+          ),
+        );
+      }
+      if ([...canonicalPrefillSel.options].some((o) => o.value === prev)) {
+        canonicalPrefillSel.value = prev;
+      }
+    }
+
+    if (canonicalIncludeOceanCheck && canonicalOceanLabelEl) {
+      const hasOcean = Boolean(localOceanSource?.url && localOceanSource?.sha256);
+      canonicalIncludeOceanCheck.disabled = !hasOcean;
+      if (!hasOcean) {
+        canonicalIncludeOceanCheck.checked = false;
+        setText(
+          canonicalOceanLabelEl,
+          "Include cached ocean polygons zip (ATLAS_OCEAN_SOURCE not configured)",
+        );
+      } else {
+        const sizePart =
+          typeof localOceanSource?.bytes === "number" && localOceanSource.bytes > 0
+            ? ` · ${storageSize(localOceanSource.bytes)}`
+            : "";
+        setText(
+          canonicalOceanLabelEl,
+          `Include cached ocean polygons zip (SHA-256 ${shortHash(localOceanSource!.sha256, 10, 6)}${sizePart})`,
+        );
+      }
+    }
+  }
+
+  async function ensureLocalSourcesForCanonicalForm() {
+    if (localSourcesLoaded) return;
+    const cached = getLocalSources();
+    if (cached) {
+      applyLocalSourcesToCanonicalForm(cached);
+      return;
+    }
+    try {
+      const prep = await apiJson<PreparationsPayload>("/admin/preparations");
+      applyLocalSourcesToCanonicalForm({
+        cachedSources: prep.cachedSources ?? [],
+        oceanSource: prep.oceanSource ?? null,
+      });
+    } catch {
+      // Non-fatal if preparations endpoint is unavailable
+    }
+  }
+
+  function renderSafeUrlNode(rawUrl: string): HTMLElement {
+    const safe = safeHttpUrl(rawUrl);
+    if (safe) {
+      const link = createEl("a", safe);
+      link.href = safe;
+      link.target = "_blank";
+      link.rel = "noopener";
+      return link;
+    }
+    return createEl("code", rawUrl, "hc-code-inline");
+  }
+
+  function renderActiveCanonicalAnnouncement(
+    data: CanonicalSnapshotAdminResponse | null,
+  ) {
+    if (!canonicalActiveEl) return;
+    canonicalActiveEl.replaceChildren();
+    const active = data?.active ?? null;
+    canonicalActiveEl.dataset.pinned = String(Boolean(active));
+
+    if (canonicalStatusPill) {
+      if (!active) {
+        canonicalStatusPill.className = "hc-pill";
+        setText(canonicalStatusPill, "Unpinned");
+      } else if (data?.canonicalCached) {
+        canonicalStatusPill.className = "hc-pill hc-pill-ok";
+        setText(
+          canonicalStatusPill,
+          `Pinned · ${active.content.revision} (cached)`,
+        );
+      } else {
+        canonicalStatusPill.className = "hc-pill hc-pill-warn";
+        setText(
+          canonicalStatusPill,
+          `Pinned · ${active.content.revision} (not cached)`,
+        );
+      }
+    }
+
+    if (!active) {
+      canonicalActiveEl.append(
+        createEl(
+          "p",
+          "No monthly canonical PBF is pinned yet. Pin a discovered kind:30066 announcement below or publish a new monthly basecase.",
+          "hc-muted hc-text-sm",
+        ),
+      );
+      return;
+    }
+
+    const head = createEl("div", undefined, "hc-card-head");
+    const leftGroup = createEl("div", undefined, "hc-row");
+    leftGroup.append(
+      createEl(
+        "span",
+        `Active · ${active.content.revision}`,
+        data?.canonicalCached ? "hc-pill hc-pill-ok" : "hc-pill hc-pill-warn",
+      ),
+      createEl(
+        "span",
+        data?.canonicalCached ? "Cached locally" : "Not cached locally",
+        data?.canonicalCached ? "hc-pill hc-pill-ok" : "hc-pill hc-pill-warn",
+      ),
+      createEl("code", active.dTag),
+    );
+
+    const unpinBtn = createEl(
+      "button",
+      "Unpin",
+      "hc-btn hc-btn-secondary hc-btn-sm",
+    );
+    unpinBtn.id = "srv-canonical-unpin-btn";
+    unpinBtn.type = "button";
+    unpinBtn.onclick = async () => {
+      unpinBtn.disabled = true;
+      try {
+        await pinCanonicalSnapshot({ unpin: true });
+        reportHostNotice("Unpinned monthly canonical basecase.", "Canonical Basecase");
+      } catch (err) {
+        reportHostError(err, "Unpin basecase");
+        unpinBtn.disabled = false;
+      }
+    };
+
+    head.append(leftGroup, unpinBtn);
+    canonicalActiveEl.append(head);
+
+    const dl = createEl("dl", undefined, "hc-canonical-meta-grid");
+
+    const urlItem = createEl("div");
+    urlItem.append(createEl("dt", "Planet PBF URL"));
+    const urlDd = createEl("dd");
+    urlDd.append(renderSafeUrlNode(active.content.planet.url));
+    if (
+      typeof active.content.planet.bytes === "number" &&
+      active.content.planet.bytes > 0
+    ) {
+      urlDd.append(
+        createEl(
+          "span",
+          ` · ${storageSize(active.content.planet.bytes)}`,
+          "hc-muted",
+        ),
+      );
+    }
+    urlItem.append(urlDd);
+
+    const shaItem = createEl("div");
+    shaItem.append(createEl("dt", "Planet SHA-256"));
+    const shaDd = createEl("dd");
+    const shaCode = createEl(
+      "code",
+      shortHash(active.content.planet.sha256, 12, 10),
+      "hc-code-inline",
+    );
+    shaCode.title = active.content.planet.sha256;
+    shaDd.append(shaCode);
+    shaItem.append(shaDd);
+
+    const pubItem = createEl("div");
+    pubItem.append(createEl("dt", "Publisher (npub)"));
+    const pubDd = createEl("dd");
+    const pubCode = createEl("code", truncateNpub(active.npub), "hc-code-inline");
+    pubCode.title = active.npub;
+    pubDd.append(pubCode);
+    pubItem.append(pubDd);
+
+    dl.append(urlItem, shaItem, pubItem);
+
+    if (active.content.ocean) {
+      const oceanItem = createEl("div");
+      oceanItem.append(createEl("dt", "Ocean Basecase"));
+      const oceanDd = createEl("dd");
+      const oceanSha = createEl(
+        "code",
+        shortHash(active.content.ocean.sha256, 10, 8),
+        "hc-code-inline",
+      );
+      oceanSha.title = active.content.ocean.sha256;
+      oceanDd.append(renderSafeUrlNode(active.content.ocean.url), " · ", oceanSha);
+      oceanItem.append(oceanDd);
+      dl.append(oceanItem);
+    }
+
+    canonicalActiveEl.append(dl);
+
+    if (active.content.notes) {
+      canonicalActiveEl.append(
+        createEl("p", active.content.notes, "hc-muted hc-text-sm"),
+      );
+    }
+  }
+
+  function renderDiscoveredCanonicalAnnouncements(
+    data: CanonicalSnapshotAdminResponse | null,
+  ) {
+    if (!canonicalDiscoveredEl) return;
+    canonicalDiscoveredEl.replaceChildren();
+    const discovered: VerifiedSnapshotAnnouncement[] = data?.discovered ?? [];
+    const activeEventId = data?.active?.eventId ?? null;
+
+    if (!discovered.length) {
+      canonicalDiscoveredEl.append(
+        createEl(
+          "p",
+          "No kind:30066 announcements discovered from configured Nostr relays yet.",
+          "hc-muted hc-text-sm",
+        ),
+      );
+      return;
+    }
+
+    for (const ann of discovered) {
+      const isPinned = activeEventId === ann.eventId;
+      const card = createEl("article", undefined, "hc-announcement-card");
+      card.dataset.eventId = ann.eventId;
+
+      const head = createEl("div", undefined, "hc-card-head");
+      const titleGroup = createEl("div", undefined, "hc-row");
+      titleGroup.append(
+        createEl("span", "kind:30066", "hc-pill hc-pill-accent"),
+        createEl("strong", ann.content.revision),
+        createEl("code", ann.content.collection),
+      );
+      if (isPinned) {
+        titleGroup.append(createEl("span", "Pinned", "hc-pill hc-pill-ok"));
+      }
+
+      const rightGroup = createEl("div", undefined, "hc-row");
+      if (!isPinned) {
+        const pinBtn = createEl(
+          "button",
+          "Pin as Basecase",
+          "hc-btn hc-btn-primary hc-btn-sm",
+        );
+        pinBtn.type = "button";
+        pinBtn.dataset.action = "pin-basecase";
+        pinBtn.dataset.eventId = ann.eventId;
+        pinBtn.onclick = async () => {
+          pinBtn.disabled = true;
+          try {
+            await pinCanonicalSnapshot({ eventId: ann.eventId });
+            reportHostNotice(
+              `Pinned ${ann.content.revision} as active monthly basecase.`,
+              "Canonical Basecase",
+            );
+          } catch (err) {
+            reportHostError(err, "Pin basecase");
+            pinBtn.disabled = false;
+          }
+        };
+        rightGroup.append(pinBtn);
+      }
+
+      head.append(titleGroup, rightGroup);
+
+      const urlLine = createEl("p", undefined, "hc-muted hc-text-sm");
+      urlLine.append("Planet: ", renderSafeUrlNode(ann.content.planet.url));
+      if (
+        typeof ann.content.planet.bytes === "number" &&
+        ann.content.planet.bytes > 0
+      ) {
+        urlLine.append(` · ${storageSize(ann.content.planet.bytes)}`);
+      }
+
+      const metaLine = createEl("p", undefined, "hc-muted hc-text-sm");
+      const shaEl = createEl(
+        "code",
+        shortHash(ann.content.planet.sha256, 12, 10),
+        "hc-code-inline",
+      );
+      shaEl.title = ann.content.planet.sha256;
+      const npubEl = createEl("code", truncateNpub(ann.npub), "hc-code-inline");
+      npubEl.title = ann.npub;
+      metaLine.append("SHA-256 ", shaEl, " · Publisher ", npubEl);
+
+      card.append(head, urlLine, metaLine);
+      if (ann.content.notes) {
+        card.append(createEl("p", ann.content.notes, "hc-muted hc-text-sm"));
+      }
+      canonicalDiscoveredEl.append(card);
+    }
+  }
+
+  function applyCanonicalView(data: CanonicalSnapshotAdminResponse | null) {
+    const discCount = data?.discovered?.length ?? 0;
+    const activeRev = data?.active?.content.revision;
+    setText(
+      canonicalMetaEl,
+      activeRev
+        ? `Active basecase ${activeRev} (${data?.canonicalCached ? "cached locally" : "not cached locally"}) · ${discCount} discovered ${discCount === 1 ? "announcement" : "announcements"} on Nostr relays.`
+        : `No active monthly pin · ${discCount} discovered kind:30066 ${discCount === 1 ? "announcement" : "announcements"} on Nostr relays.`,
+    );
+    renderActiveCanonicalAnnouncement(data);
+    renderDiscoveredCanonicalAnnouncements(data);
+  }
+
+  async function refreshCanonicalSnapshot(force = false) {
+    try {
+      const [data] = await Promise.all([
+        fetchCanonicalSnapshot({ force }),
+        ensureLocalSourcesForCanonicalForm(),
+      ]);
+      applyCanonicalView(data);
+    } catch (err) {
+      setText(canonicalMetaEl, String(err));
+    }
+  }
+
+  canonicalRefreshBtn?.addEventListener("click", () => {
+    void refreshCanonicalSnapshot(true);
+  });
+
+  canonicalPublishDetails?.addEventListener("toggle", () => {
+    if (canonicalPublishDetails.open) {
+      void ensureLocalSourcesForCanonicalForm();
+    }
+  });
+
+  canonicalPrefillSel?.addEventListener("change", () => {
+    const id = canonicalPrefillSel.value;
+    if (!id) {
+      selectedPrefillBytes = undefined;
+      return;
+    }
+    const found = localCachedSources.find((s) => s.id === id);
+    if (!found) return;
+    selectedPrefillBytes = found.bytes > 0 ? found.bytes : undefined;
+    if (canonicalPlanetUrlInput) {
+      canonicalPlanetUrlInput.value = found.url ?? "";
+      options.validation.syncControl(canonicalPlanetUrlInput, false);
+    }
+    if (canonicalPlanetShaInput) {
+      canonicalPlanetShaInput.value = found.sha256 ?? "";
+      options.validation.syncControl(canonicalPlanetShaInput, false);
+    }
+    if (canonicalSourceLabelInput) {
+      canonicalSourceLabelInput.value = found.name ?? "";
+    }
+    if (canonicalRevisionInput && !canonicalRevisionInput.value.trim()) {
+      canonicalRevisionInput.value = currentUtcRevision();
+    }
+  });
+
+  canonicalPlanetUrlInput?.addEventListener("input", () => {
+    selectedPrefillBytes = undefined;
+  });
+  canonicalPlanetShaInput?.addEventListener("input", () => {
+    selectedPrefillBytes = undefined;
+  });
+
+  canonicalPublishForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!options.validation.validateForm(canonicalPublishForm)) return;
+    const revision = canonicalRevisionInput?.value.trim() ?? "";
+    const collection = canonicalCollectionInput?.value.trim() || undefined;
+    const rawUrl = canonicalPlanetUrlInput?.value.trim() ?? "";
+    const safeUrl = safeHttpUrl(rawUrl);
+    const sha256 = (canonicalPlanetShaInput?.value.trim() ?? "").toLowerCase();
+    const sourceLabel = canonicalSourceLabelInput?.value.trim() || undefined;
+    const notes = canonicalNotesInput?.value.trim() || undefined;
+
+    if (!/^\d{4}-\d{2}(-\d{2})?$/.test(revision)) {
+      setText(
+        canonicalPublishStatus,
+        "Enter a revision in YYYY-MM or YYYY-MM-DD format.",
+      );
+      return;
+    }
+    if (!safeUrl) {
+      setText(
+        canonicalPublishStatus,
+        "Enter a valid https:// or http:// Planet PBF URL.",
+      );
+      return;
+    }
+    if (!/^[a-f0-9]{64}$/.test(sha256)) {
+      setText(
+        canonicalPublishStatus,
+        "Enter a valid 64-character hexadecimal SHA-256 digest.",
+      );
+      return;
+    }
+
+    const payload: PublishCanonicalSnapshotRequest = {
+      ...(collection ? { collection } : {}),
+      revision,
+      planet: {
+        url: safeUrl,
+        sha256,
+        ...(selectedPrefillBytes ? { bytes: selectedPrefillBytes } : {}),
+        ...(sourceLabel ? { sourceLabel } : {}),
+      },
+      ...(canonicalIncludeOceanCheck?.checked &&
+      localOceanSource?.url &&
+      localOceanSource?.sha256
+        ? {
+            ocean: {
+              url: localOceanSource.url,
+              sha256: localOceanSource.sha256,
+              ...(typeof localOceanSource.bytes === "number"
+                ? { bytes: localOceanSource.bytes }
+                : {}),
+            },
+          }
+        : {}),
+      ...(notes ? { notes } : {}),
+      pinAsActive: true,
+    };
+
+    if (canonicalPublishSubmit) canonicalPublishSubmit.disabled = true;
+    setText(
+      canonicalPublishStatus,
+      "Signing kind:30066 announcement and publishing to relays…",
+    );
+    try {
+      const res = await publishCanonicalSnapshot(payload);
+      const okCount = res.relays?.published?.length ?? 0;
+      const failCount = res.relays?.failed?.length ?? 0;
+      const msg = `Published & pinned ${res.announcement.content.revision} (${okCount} ${okCount === 1 ? "relay" : "relays"} OK${failCount ? `, ${failCount} failed` : ""}).`;
+      setText(canonicalPublishStatus, msg);
+      reportHostNotice(msg, "Canonical Basecase");
+      void refreshAnnouncements();
+    } catch (err) {
+      setText(canonicalPublishStatus, String(err));
+      reportHostError(err, "Publish Monthly Basecase");
+    } finally {
+      if (canonicalPublishSubmit) canonicalPublishSubmit.disabled = false;
+    }
+  });
+
+  onCanonicalSnapshotChange((data) => {
+    applyCanonicalView(data);
+  });
+
+  onLocalSourcesChange((sources) => {
+    applyLocalSourcesToCanonicalForm(sources);
+  });
+
+  const existingCanonical = getCanonicalSnapshotCache();
+  if (existingCanonical) {
+    applyCanonicalView(existingCanonical);
+  }
+  const existingLocalSources = getLocalSources();
+  if (existingLocalSources) {
+    applyLocalSourcesToCanonicalForm(existingLocalSources);
+  }
+
+  // =========================================================================
+  // 5. Signed Announcement Inspector
   // =========================================================================
   const annMetaEl = document.getElementById("srv-announcements-meta");
   const annListEl = document.getElementById("srv-announcements-list");
@@ -878,6 +1431,7 @@ export function createServerController(options: {
   }
 
   async function refreshAnnouncements() {
+    void refreshCanonicalSnapshot();
     if (!annListEl) return;
     try {
       const data = await apiJson<AnnouncementsResponse>("/admin/announcements");
@@ -1186,6 +1740,7 @@ export function createServerController(options: {
       refreshIdentity(),
       refreshFips(),
       refreshHttps(),
+      refreshCanonicalSnapshot(true),
       refreshAnnouncements(),
       refreshStorage(),
       refreshWorkStorage(),
@@ -1197,6 +1752,7 @@ export function createServerController(options: {
     refreshIdentity,
     refreshFips,
     refreshHttps,
+    refreshCanonicalSnapshot,
     refreshAnnouncements,
     refreshStorage,
   };
