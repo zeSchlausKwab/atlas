@@ -8,7 +8,8 @@ import {
 import { publishPrepared } from "../../packages/provisioning/src/publish-prepared";
 import { packComposition } from "../../packages/provisioning/src/composition";
 import type { OceanBasemapPlan } from "../../packages/provisioning/src/batch-shards";
-import { loadOceanBasemap, type CompositionExport } from "./preparations";
+import { buildOceanBasemap } from "../../packages/cli/src/ocean-basemap";
+import type { CompositionExport } from "./preparations";
 import { importArchive, type ArchiveImport } from "./archive-import";
 import {
   amendRasters,
@@ -212,7 +213,6 @@ process.on(
           readBytes: ob.oceanSource.bytes,
           writtenBytes: 0,
         });
-        const { buildOceanBasemap } = await loadOceanBasemap();
         const built = await buildOceanBasemap({
           oceanZipPath: ob.oceanZipPath,
           oceanSource: ob.oceanSource,

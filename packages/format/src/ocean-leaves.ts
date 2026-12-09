@@ -27,10 +27,10 @@ function validateLeaf(leaf: OceanSolidLeaf): void {
   }
   const limit = 2 ** z;
   if (!Number.isInteger(x) || x < 0 || x >= limit) {
-    throw new Error(`Invalid OSL1 leaf x=${x} for zoom ${z}`);
+    throw new Error(`Invalid OSL1 leaf x=${x} out of range for zoom ${z}`);
   }
   if (!Number.isInteger(y) || y < 0 || y >= limit) {
-    throw new Error(`Invalid OSL1 leaf y=${y} for zoom ${z}`);
+    throw new Error(`Invalid OSL1 leaf y=${y} out of range for zoom ${z}`);
   }
 }
 
@@ -80,7 +80,9 @@ export function decodeOceanSolidLeaves(bytes: Uint8Array): OceanSolidLeaf[] {
     throw new Error("Truncated OSL1 records");
   }
   if (bytes.byteLength > expectedLength) {
-    throw new Error("Trailing OSL1 bytes");
+    throw new Error(
+      `Trailing OSL1 bytes: unexpected length ${bytes.byteLength} (expected ${expectedLength})`,
+    );
   }
   const leaves: OceanSolidLeaf[] = new Array(count);
   let at = OSL1_HEADER_BYTES;

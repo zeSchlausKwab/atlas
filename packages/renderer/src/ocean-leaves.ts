@@ -1,107 +1,18 @@
 /**
- * Compact binary decoder/encoder and fast ancestor lookup for adaptive
- * quadtree solid-ocean leaves (`"ocean/solid-leaves"`, `OSL1` format).
- *
- * Binary layout (little-endian):
- *   bytes 0..4 : ASCII `"OSL1"` (`0x4f, 0x53, 0x4c, 0x31`)
- *   bytes 4..8 : `u32` leaf count
- *   count × 9B : `[u8 z, u32 x, u32 y]`
+ * Compact binary decoder/encoder re-exports and fast ancestor lookup for
+ * adaptive quadtree solid-ocean leaves (`"ocean/solid-leaves"`, `OSL1` format).
  *
  * Zero Node/Bun dependencies so browser, worker, and test code share one path.
  */
 
-export const OCEAN_SOLID_LEAVES_KEY = "ocean/solid-leaves";
+import type { OceanSolidLeaf } from "../../format/src/ocean-leaves";
 
-const MAGIC_0 = 0x4f; // 'O'
-const MAGIC_1 = 0x53; // 'S'
-const MAGIC_2 = 0x4c; // 'L'
-const MAGIC_3 = 0x31; // '1'
-const HEADER_BYTES = 8;
-const RECORD_BYTES = 9;
-const MAX_LEAF_ZOOM = 26;
-
-export interface OceanSolidLeaf {
-  z: number;
-  x: number;
-  y: number;
-}
-
-export function encodeOceanSolidLeaves(
-  leaves: ReadonlyArray<OceanSolidLeaf>,
-): Uint8Array<ArrayBuffer> {
-  const out = new Uint8Array(HEADER_BYTES + leaves.length * RECORD_BYTES);
-  const dv = new DataView(out.buffer);
-  out[0] = MAGIC_0;
-  out[1] = MAGIC_1;
-  out[2] = MAGIC_2;
-  out[3] = MAGIC_3;
-  dv.setUint32(4, leaves.length, true);
-  for (let i = 0; i < leaves.length; i++) {
-    const leaf = leaves[i]!;
-    if (
-      !Number.isInteger(leaf.z) ||
-      !Number.isInteger(leaf.x) ||
-      !Number.isInteger(leaf.y) ||
-      leaf.z < 0 ||
-      leaf.z > MAX_LEAF_ZOOM
-    ) {
-      throw new Error(
-        `Invalid ocean solid leaf coordinates: (${leaf.z}/${leaf.x}/${leaf.y})`,
-      );
-    }
-    const maxCoord = 2 ** leaf.z;
-    if (
-      leaf.x < 0 ||
-      leaf.y < 0 ||
-      leaf.x >= maxCoord ||
-      leaf.y >= maxCoord
-    ) {
-      throw new Error(
-        `Ocean solid leaf out of range: (${leaf.z}/${leaf.x}/${leaf.y})`,
-      );
-    }
-    const off = HEADER_BYTES + i * RECORD_BYTES;
-    out[off] = leaf.z;
-    dv.setUint32(off + 1, leaf.x, true);
-    dv.setUint32(off + 5, leaf.y, true);
-  }
-  return out;
-}
-
-export function decodeOceanSolidLeaves(bytes: Uint8Array): OceanSolidLeaf[] {
-  if (bytes.byteLength < HEADER_BYTES) {
-    throw new Error("Truncated OSL1 ocean solid-leaves block");
-  }
-  if (
-    bytes[0] !== MAGIC_0 ||
-    bytes[1] !== MAGIC_1 ||
-    bytes[2] !== MAGIC_2 ||
-    bytes[3] !== MAGIC_3
-  ) {
-    throw new Error("Invalid OSL1 ocean solid-leaves magic");
-  }
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const count = dv.getUint32(4, true);
-  const expectedLength = HEADER_BYTES + count * RECORD_BYTES;
-  if (bytes.byteLength !== expectedLength) {
-    throw new Error(
-      `Invalid OSL1 ocean solid-leaves length: expected ${expectedLength} bytes for ${count} leaves, got ${bytes.byteLength}`,
-    );
-  }
-  const leaves: OceanSolidLeaf[] = new Array(count);
-  for (let i = 0; i < count; i++) {
-    const off = HEADER_BYTES + i * RECORD_BYTES;
-    const z = bytes[off]!;
-    const x = dv.getUint32(off + 1, true);
-    const y = dv.getUint32(off + 5, true);
-    const maxCoord = 2 ** z;
-    if (z > MAX_LEAF_ZOOM || x >= maxCoord || y >= maxCoord) {
-      throw new Error(`Invalid OSL1 leaf record at index ${i}: ${z}/${x}/${y}`);
-    }
-    leaves[i] = { z, x, y };
-  }
-  return leaves;
-}
+export {
+  OCEAN_SOLID_LEAVES_KEY,
+  encodeOceanSolidLeaves,
+  decodeOceanSolidLeaves,
+  type OceanSolidLeaf,
+} from "../../format/src/ocean-leaves";
 
 /** Fast, zero-string-allocation lookup index for adaptive solid-ocean leaves. */
 export class OceanSolidLeafIndex {

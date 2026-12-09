@@ -106,36 +106,11 @@ import {
 } from "../../packages/provisioning/src/batch-shards";
 import { PbfSources } from "./pbf-sources";
 
-export interface OceanBasemapOptions {
-  oceanZipPath: string;
-  oceanSource: { url: string; sha256: string; bytes: number };
-  outputPath: string;
-  workDir: string;
-  name: string;
-  bounds?: [number, number, number, number];
-  minZoom?: number;
-  maxZoom?: number;
-  signal?: AbortSignal;
-  progress?: (message: string) => void;
-}
-
-export interface OceanBasemapResult {
-  outputPath: string;
-  bytes: number;
-  coastalTiles: number;
-  solidLeaves: number;
-  packedBlocks: number;
-}
-
-export interface OceanBasemapModule {
-  buildOceanBasemap: (options: OceanBasemapOptions) => Promise<OceanBasemapResult>;
-}
-
-const OCEAN_BASEMAP_MODULE_PATH = "../../packages/cli/src/ocean-basemap";
-
-/** Typed dynamic loader for `packages/cli/src/ocean-basemap.ts`. */
-export const loadOceanBasemap = (): Promise<OceanBasemapModule> =>
-  import(OCEAN_BASEMAP_MODULE_PATH as string) as Promise<OceanBasemapModule>;
+export {
+  buildOceanBasemap,
+  type OceanBasemapOptions,
+  type OceanBasemapResult,
+} from "../../packages/cli/src/ocean-basemap";
 
 function oceanBasemapWorkspaceAllowance(spec: OceanBasemapPlan): number {
   const lonSpan = Math.max(0.01, spec.bounds[2] - spec.bounds[0]);
