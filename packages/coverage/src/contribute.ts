@@ -9,6 +9,7 @@ import {
   type Polygon,
 } from "../../offline/src/geometry";
 import { DISK_RESERVE, MIB } from "../../provisioning/src/capacity";
+import type { SourceKind } from "../../provisioning/src/source-cache";
 import type { CoverageSource } from "./index";
 import {
   densityWeightForBounds,
@@ -35,7 +36,7 @@ export interface ContributionSource extends CoverageSource {
 
 export interface LocalPbfInfo {
   id: string;
-  kind: "planet" | "europe" | "regional";
+  kind: SourceKind;
   name: string;
   sha256: string;
   bytes: number;
@@ -500,9 +501,28 @@ function resolveTargetEpoch(
 
 function pbfBounds(pbf: LocalPbfInfo): BBox | undefined {
   if (pbf.bounds) return pbf.bounds;
-  if (pbf.kind === "planet") return PLANET_BOUNDS;
-  if (pbf.kind === "europe") return EUROPE_BOUNDS;
-  return undefined;
+  switch (pbf.kind) {
+    case "planet":
+      return PLANET_BOUNDS;
+    case "europe":
+      return EUROPE_BOUNDS;
+    case "north-america":
+      return [-170, 5, -50, 84];
+    case "central-america":
+      return [-95, 5, -58, 28];
+    case "south-america":
+      return [-85, -58, -32, 15];
+    case "africa":
+      return [-26, -38, 55, 38];
+    case "asia":
+      return [25, -12, 180, 82];
+    case "australia-oceania":
+      return [110, -52, 180, 25];
+    case "dach":
+      return [5.5, 45.5, 17.5, 55.2];
+    default:
+      return undefined;
+  }
 }
 
 function matchLocalPbf(
@@ -520,7 +540,7 @@ function matchLocalPbf(
     };
   }
   const specificity = (k: LocalPbfInfo["kind"]) =>
-    k === "regional" ? 3 : k === "europe" ? 2 : 1;
+    k === "regional" || k === "dach" ? 3 : k === "planet" ? 1 : 2;
   const covering = localPbfs
     .filter((p) => {
       const pb = pbfBounds(p);

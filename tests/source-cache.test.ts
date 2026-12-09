@@ -62,9 +62,69 @@ test("planet inspection follows only official mirrors and pins size, identity an
     "https://attacker.example/planet.osm.pbf",
     mirror + "?x=1",
     "https://planet.openstreetmap.org/pbf/full-history/planet-261005.osm.pbf",
-    "https://download.geofabrik.de/asia-latest.osm.pbf",
+    "https://download.geofabrik.de/europe/unknown-subregion-latest.osm.pbf",
   ])
     expect(() => trustedSourceUrl(url)).toThrow();
+
+  // Geofabrik continent extracts (direct dated redirect AND ftp.gwdg.de -latest -> dated .md5 resolution)
+  const naDated =
+    "https://download.geofabrik.de/north-america/north-america-261208.osm.pbf";
+  const naMd5 = "e669ea3bca5c4cff6c7424f2f025d8c9";
+  const naMock = (async (url: string) => {
+    if (url === "https://download.geofabrik.de/north-america-latest.osm.pbf")
+      return new Response(null, {
+        status: 301,
+        headers: {
+          location:
+            "https://download.geofabrik.de/north-america/north-america-latest.osm.pbf",
+        },
+      });
+    if (
+      url ===
+      "https://download.geofabrik.de/north-america/north-america-latest.osm.pbf"
+    )
+      return new Response(null, {
+        status: 307,
+        headers: {
+          location:
+            "https://ftp.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de/north-america-latest.osm.pbf",
+        },
+      });
+    if (
+      url ===
+      "https://ftp.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de/north-america-latest.osm.pbf"
+    )
+      return new Response(null, {
+        status: 200,
+        headers: {
+          etag: '"gwdg-1"',
+          "last-modified": "Tue, 08 Dec 2026 23:24:17 GMT",
+          "content-length": "19591461387",
+        },
+      });
+    if (
+      url ===
+      "https://ftp.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de/north-america-latest.osm.pbf.md5"
+    )
+      return new Response(`${naMd5}  north-america-261208.osm.pbf\n`);
+    if (url === naDated)
+      return new Response(null, {
+        status: 200,
+        headers: {
+          etag: '"gf-na-261208"',
+          "last-modified": "Tue, 08 Dec 2026 23:24:17 GMT",
+          "content-length": "19591461387",
+        },
+      });
+    if (url === naDated + ".md5")
+      return new Response(`${naMd5}  north-america-261208.osm.pbf\n`);
+    throw new Error("Unexpected URL: " + url);
+  }) as SourceFetch;
+  const naPlan = await inspectSource("north-america", naMock);
+  expect(naPlan.kind).toBe("north-america");
+  expect(naPlan.name).toBe("OSM North America");
+  expect(naPlan.url).toBe(naDated);
+  expect(naPlan.md5).toBe(naMd5);
   await expect(
     inspectSource(
       "planet",

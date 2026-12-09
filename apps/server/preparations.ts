@@ -2526,9 +2526,18 @@ export class Preparations {
         );
       }
       if (!cachedSource && template !== "world-overview") {
+        const scopeContinent =
+          typeof raw.continent === "string"
+            ? raw.continent.trim().toLowerCase()
+            : "";
+        const continentKind =
+          scopeContinent === "oceania" ? "australia-oceania" : scopeContinent;
         cachedSource =
           (canonicalSha256
             ? cachedList.find((s) => s.sha256 === canonicalSha256)
+            : undefined) ??
+          (continentKind
+            ? cachedList.find((s) => s.kind === continentKind)
             : undefined) ??
           cachedList.find((s) => s.kind === "planet") ??
           cachedList[0];

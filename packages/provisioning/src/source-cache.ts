@@ -12,7 +12,89 @@ export const SOURCE_RESERVE = DISK_RESERVE;
 // Bound network read-ahead even on runtimes that do not propagate stream backpressure.
 export const SOURCE_RANGE_BYTES = 16 * 1024 ** 2;
 export class RetryableSourceError extends Error {}
-export type SourceKind = "planet" | "europe" | "regional";
+export type GeofabrikContinentKind =
+  | "europe"
+  | "north-america"
+  | "south-america"
+  | "central-america"
+  | "africa"
+  | "asia"
+  | "australia-oceania"
+  | "dach";
+export type SourceKind = "planet" | GeofabrikContinentKind | "regional";
+
+interface GeofabrikCatalogEntry {
+  kind: GeofabrikContinentKind;
+  name: string;
+  /** Geofabrik subdirectory (e.g. "south-america" or "europe/dach"). */
+  dir: string;
+  /** Filename prefix before -(latest|YYMMDD).osm.pbf (e.g. "south-america" or "dach"). */
+  slug: string;
+  /** Initial download.geofabrik.de entry URL. */
+  entryUrl: string;
+}
+
+export const GEOFABRIK_SOURCE_CATALOG: Record<
+  GeofabrikContinentKind,
+  GeofabrikCatalogEntry
+> = {
+  europe: {
+    kind: "europe",
+    name: "OSM Europe",
+    dir: "europe",
+    slug: "europe",
+    entryUrl: "https://download.geofabrik.de/europe-latest.osm.pbf",
+  },
+  "north-america": {
+    kind: "north-america",
+    name: "OSM North America",
+    dir: "north-america",
+    slug: "north-america",
+    entryUrl: "https://download.geofabrik.de/north-america-latest.osm.pbf",
+  },
+  "south-america": {
+    kind: "south-america",
+    name: "OSM South America",
+    dir: "south-america",
+    slug: "south-america",
+    entryUrl: "https://download.geofabrik.de/south-america-latest.osm.pbf",
+  },
+  "central-america": {
+    kind: "central-america",
+    name: "OSM Central America",
+    dir: "central-america",
+    slug: "central-america",
+    entryUrl: "https://download.geofabrik.de/central-america-latest.osm.pbf",
+  },
+  africa: {
+    kind: "africa",
+    name: "OSM Africa",
+    dir: "africa",
+    slug: "africa",
+    entryUrl: "https://download.geofabrik.de/africa-latest.osm.pbf",
+  },
+  asia: {
+    kind: "asia",
+    name: "OSM Asia",
+    dir: "asia",
+    slug: "asia",
+    entryUrl: "https://download.geofabrik.de/asia-latest.osm.pbf",
+  },
+  "australia-oceania": {
+    kind: "australia-oceania",
+    name: "OSM Australia & Oceania",
+    dir: "australia-oceania",
+    slug: "australia-oceania",
+    entryUrl: "https://download.geofabrik.de/australia-oceania-latest.osm.pbf",
+  },
+  dach: {
+    kind: "dach",
+    name: "OSM DACH / Alps",
+    dir: "europe/dach",
+    slug: "dach",
+    entryUrl: "https://download.geofabrik.de/europe/dach-latest.osm.pbf",
+  },
+};
 export interface CachedSource {
   id: string;
   kind: SourceKind;
@@ -46,6 +128,33 @@ export interface SourceJob extends CachedSource {
   sha256?: string;
   error?: string;
 }
+function matchGeofabrikKind(
+  u: URL,
+  checksum: boolean,
+): GeofabrikContinentKind | null {
+  const end = checksum ? "\\.osm\\.pbf(?:\\.md5)?" : "\\.osm\\.pbf";
+  for (const entry of Object.values(GEOFABRIK_SOURCE_CATALOG)) {
+    const filePat = `${entry.slug}-(?:latest|\\d{6})${end}`;
+    if (u.hostname === "download.geofabrik.de") {
+      // Allow flat (/south-america-latest.osm.pbf), nested (/south-america/south-america-261208.osm.pbf),
+      // and parent-dir (/europe/dach-latest.osm.pbf or /europe/dach/dach-261208.osm.pbf).
+      const directFlat = entry.dir.includes("/")
+        ? `^/${entry.dir}-(?:latest|\\d{6})${end}$`
+        : `^/${filePat}$`;
+      const nested = `^/${entry.dir}/${filePat}$`;
+      if (new RegExp(directFlat).test(u.pathname) || new RegExp(nested).test(u.pathname)) {
+        return entry.kind;
+      }
+    } else if (u.hostname === "ftp.gwdg.de") {
+      const mirrorPath = `^/pub/misc/openstreetmap/download\\.geofabrik\\.de/${filePat}$`;
+      if (new RegExp(mirrorPath).test(u.pathname)) {
+        return entry.kind;
+      }
+    }
+  }
+  return null;
+}
+
 export function trustedSourceUrl(value: string, checksum = false) {
   const u = new URL(value);
   const end = checksum ? "\\.osm\\.pbf(?:\\.md5)?" : "\\.osm\\.pbf";
@@ -56,9 +165,7 @@ export function trustedSourceUrl(value: string, checksum = false) {
     u.hostname ===
       "osm-planet-eu-central-1.s3.dualstack.eu-central-1.amazonaws.com" &&
     new RegExp(`^/planet/pbf/\\d{4}/planet-\\d{6}${end}$`).test(u.pathname);
-  const europe =
-    u.hostname === "download.geofabrik.de" &&
-    new RegExp(`^/europe-(?:latest|\\d{6})${end}$`).test(u.pathname);
+  const geofabrik = matchGeofabrikKind(u, checksum) !== null;
   if (
     u.protocol !== "https:" ||
     u.username ||
@@ -66,22 +173,29 @@ export function trustedSourceUrl(value: string, checksum = false) {
     u.port ||
     u.search ||
     u.hash ||
-    !(planet || mirror || europe)
+    !(planet || mirror || geofabrik)
   )
     throw new Error("Untrusted source URL");
   return u.href;
 }
-function trustedSourceKind(href: string): "planet" | "europe" {
+function trustedSourceKind(href: string): "planet" | GeofabrikContinentKind {
   const u = new URL(href);
-  return u.hostname === "download.geofabrik.de" ? "europe" : "planet";
+  const gf = matchGeofabrikKind(u, false);
+  return gf ?? "planet";
 }
 export async function inspectSource(
   kind: SourceKind,
   fetcher: SourceFetch = fetch,
   options?: string | InspectSourceOptions,
 ): Promise<CachedSource> {
-  if (!["planet", "europe"].includes(kind))
-    throw new Error("Choose Planet or Europe");
+  const gfEntry =
+    kind !== "planet" && kind !== "regional"
+      ? GEOFABRIK_SOURCE_CATALOG[kind]
+      : undefined;
+  if (kind !== "planet" && !gfEntry)
+    throw new Error(
+      "Choose Planet or a supported Geofabrik continent extract (europe, north-america, south-america, central-america, africa, asia, australia-oceania, dach)",
+    );
   const pinnedUrl =
     typeof options === "string"
       ? options.trim() || undefined
@@ -107,12 +221,12 @@ export async function inspectSource(
       ? trustedSourceUrl(pinnedUrl)
       : kind === "planet"
         ? "https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf"
-        : "https://download.geofabrik.de/europe-latest.osm.pbf";
+        : gfEntry!.entryUrl;
   if (trustedSourceKind(url) !== kind) {
     throw new Error(`Untrusted source URL for ${kind}`);
   }
   let response: Response | undefined;
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 6; i++) {
     const checkedUrl = trustedSourceUrl(url);
     if (trustedSourceKind(checkedUrl) !== kind) {
       throw new Error(`Untrusted source redirect for ${kind}`);
@@ -130,6 +244,38 @@ export async function inspectSource(
   if (trustedSourceKind(url) !== kind) {
     throw new Error(`Untrusted source redirect for ${kind}`);
   }
+
+  // Geofabrik redirects large `-latest.osm.pbf` extracts (europe, north-america)
+  // to ftp.gwdg.de/.../<slug>-latest.osm.pbf; its sibling .md5 names the exact
+  // immutable dated file hosted directly on download.geofabrik.de/<dir>/<dated>.
+  if (gfEntry && response?.ok && /-latest\.osm\.pbf$/.test(url)) {
+    const latestChecksumRes = await fetcher(trustedSourceUrl(url + ".md5", true), {
+      redirect: "error",
+      signal: AbortSignal.timeout(30000),
+    });
+    if (latestChecksumRes.ok) {
+      const md5Line = (await latestChecksumRes.text()).trim();
+      const datedMatch = new RegExp(
+        `^[a-f0-9]{32}\\s+(${gfEntry.slug}-\\d{6}\\.osm\\.pbf)$`,
+        "i",
+      ).exec(md5Line);
+      if (datedMatch) {
+        const datedUrl = trustedSourceUrl(
+          `https://download.geofabrik.de/${gfEntry.dir}/${datedMatch[1]!}`,
+        );
+        const datedHead = await fetcher(datedUrl, {
+          method: "HEAD",
+          redirect: "manual",
+          signal: AbortSignal.timeout(30000),
+        });
+        if (datedHead.ok) {
+          url = datedUrl;
+          response = datedHead;
+        }
+      }
+    }
+  }
+
   if (!response?.ok || !/-\d{6}\.osm\.pbf$/.test(url))
     throw new Error("Source must resolve to an immutable dated PBF");
   const bytes = Number(response.headers.get("content-length")),
@@ -158,7 +304,7 @@ export async function inspectSource(
       .digest("hex")
       .slice(0, 32),
     kind,
-    name: kind === "planet" ? "OSM planet" : "OSM Europe",
+    name: kind === "planet" ? "OSM planet" : gfEntry!.name,
     url,
     bytes,
     etag,
