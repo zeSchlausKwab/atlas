@@ -61,6 +61,7 @@ export function purposeOf(key: string): TransferPurpose {
     return "directory";
   if (
     key.startsWith("tile/") ||
+    key.startsWith("ocean/") ||
     key.startsWith("raster/") ||
     key.startsWith("dem/") ||
     key.startsWith("boundary-display/")
