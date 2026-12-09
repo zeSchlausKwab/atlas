@@ -12,6 +12,7 @@ export function publicPath(path: string) {
     path === "/health" ||
     path === "/catalog" ||
     path === "/discovery" ||
+    path === "/canonical-snapshot" ||
     path === "/views" ||
     /^\/views\/[a-f0-9]{64}$/.test(path) ||
     path.startsWith("/hashtree/") ||
