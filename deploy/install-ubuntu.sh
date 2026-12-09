@@ -1153,10 +1153,18 @@ write_atomic() {
 }
 
 run_as_atlas() {
+  local atlas_cache="${ATLAS_INSTALL_DIR}/.cache"
+  local atlas_config="${ATLAS_INSTALL_DIR}/.config"
   if command -v runuser >/dev/null 2>&1; then
-    runuser -u "$ATLAS_USER" -- "$@"
+    runuser -u "$ATLAS_USER" -- env \
+      HOME="$ATLAS_DATA_DIR" \
+      XDG_CACHE_HOME="$atlas_cache" \
+      XDG_CONFIG_HOME="$atlas_config" \
+      BUN_INSTALL_CACHE_DIR="${atlas_cache}/bun" \
+      TMPDIR="/tmp" \
+      "$@"
   else
-    su -s /bin/bash "$ATLAS_USER" -c "$(printf '%q ' "$@")"
+    su -s /bin/bash "$ATLAS_USER" -c "HOME=$(printf '%q' "$ATLAS_DATA_DIR") XDG_CACHE_HOME=$(printf '%q' "$atlas_cache") XDG_CONFIG_HOME=$(printf '%q' "$atlas_config") BUN_INSTALL_CACHE_DIR=$(printf '%q' "${atlas_cache}/bun") TMPDIR=/tmp $(printf '%q ' "$@")"
   fi
 }
 
@@ -1265,9 +1273,25 @@ setup_user_and_dirs() {
 
   install -d -m 0755 -o "$ATLAS_USER" -g "$ATLAS_GROUP" "$ATLAS_INSTALL_DIR"
   install -d -m 0755 -o "$ATLAS_USER" -g "$ATLAS_GROUP" "$ATLAS_BIN_DIR"
+  install -d -m 0755 -o "$ATLAS_USER" -g "$ATLAS_GROUP" "${ATLAS_INSTALL_DIR}/.cache"
+  install -d -m 0755 -o "$ATLAS_USER" -g "$ATLAS_GROUP" "${ATLAS_INSTALL_DIR}/.config"
 }
 
 # Step 4: Pinned Bun, source sync, Rust toolchain, WASM & native binaries
+install_bun_archive() {
+  local bun_arch="$1"
+  log "Installing pinned Bun v${ATLAS_BUN_VERSION} (${bun_arch}) into ${ATLAS_BUN_BIN}..."
+  ATLAS_BUN_TMP="$(mktemp -d)"
+  trap 'rm -rf -- "${ATLAS_BUN_TMP:-}"' EXIT
+  curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${ATLAS_BUN_VERSION}/bun-linux-${bun_arch}.zip" \
+    -o "${ATLAS_BUN_TMP}/bun.zip"
+  unzip -q "${ATLAS_BUN_TMP}/bun.zip" -d "$ATLAS_BUN_TMP"
+  install -m 0755 -o "$ATLAS_USER" -g "$ATLAS_GROUP" "${ATLAS_BUN_TMP}/bun-linux-${bun_arch}/bun" "$ATLAS_BUN_BIN"
+  rm -rf -- "$ATLAS_BUN_TMP"
+  ATLAS_BUN_TMP=""
+  trap - EXIT
+}
+
 install_pinned_bun() {
   if [[ -x "$ATLAS_BUN_BIN" ]]; then
     local current_ver
@@ -1280,21 +1304,27 @@ install_pinned_bun() {
 
   local bun_arch
   case "$(uname -m)" in
-    x86_64|amd64)  bun_arch="x64" ;;
+    x86_64|amd64)
+      if [[ -r /proc/cpuinfo ]] && grep -qE '(^|[[:space:]])avx2([[:space:]]|$)' /proc/cpuinfo; then
+        bun_arch="x64"
+      else
+        bun_arch="x64-baseline"
+      fi
+      ;;
     aarch64|arm64) bun_arch="aarch64" ;;
     *) die "Unsupported CPU architecture for Bun: $(uname -m)" ;;
   esac
 
-  log "Installing pinned Bun v${ATLAS_BUN_VERSION} (${bun_arch}) into ${ATLAS_BUN_BIN}..."
-  ATLAS_BUN_TMP="$(mktemp -d)"
-  trap 'rm -rf -- "${ATLAS_BUN_TMP:-}"' EXIT
-  curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${ATLAS_BUN_VERSION}/bun-linux-${bun_arch}.zip" \
-    -o "${ATLAS_BUN_TMP}/bun.zip"
-  unzip -q "${ATLAS_BUN_TMP}/bun.zip" -d "$ATLAS_BUN_TMP"
-  install -m 0755 -o "$ATLAS_USER" -g "$ATLAS_GROUP" "${ATLAS_BUN_TMP}/bun-linux-${bun_arch}/bun" "$ATLAS_BUN_BIN"
-  rm -rf -- "$ATLAS_BUN_TMP"
-  ATLAS_BUN_TMP=""
-  trap - EXIT
+  install_bun_archive "$bun_arch"
+  if ! "$ATLAS_BUN_BIN" --version >/dev/null 2>&1; then
+    if [[ "$bun_arch" == "x64" ]]; then
+      warn "Bun (${bun_arch}) failed self-check on this CPU (likely missing AVX2); retrying with x64-baseline..."
+      install_bun_archive "x64-baseline"
+      "$ATLAS_BUN_BIN" --version >/dev/null 2>&1 || die "Installed Bun binary (${ATLAS_BUN_BIN}) failed --version self-check."
+    else
+      die "Installed Bun binary (${ATLAS_BUN_BIN}) failed --version self-check."
+    fi
+  fi
 }
 
 sync_source_tree() {
@@ -1341,7 +1371,8 @@ install_rust_and_build() {
 
   local rustup_home="${ATLAS_INSTALL_DIR}/.rustup"
   local cargo_home="${ATLAS_INSTALL_DIR}/.cargo"
-  install -d -m 0755 -o "$ATLAS_USER" -g "$ATLAS_GROUP" "$rustup_home" "$cargo_home"
+  install -d -m 0755 -o "$ATLAS_USER" -g "$ATLAS_GROUP" \
+    "$rustup_home" "$cargo_home" "${ATLAS_INSTALL_DIR}/.cache" "${ATLAS_INSTALL_DIR}/.config"
 
   if [[ ! -x "${cargo_home}/bin/cargo" ]]; then
     log "Installing Rust toolchain for '${ATLAS_USER}' under ${cargo_home}..."
@@ -1371,9 +1402,9 @@ install_rust_and_build() {
   run_as_atlas env PATH="$build_path" RUSTUP_HOME="$rustup_home" CARGO_HOME="$cargo_home" \
     bash -c "cd $(printf '%q' "$ATLAS_INSTALL_DIR") && $(printf '%q' "$ATLAS_BUN_BIN") run build:wasm && $(printf '%q' "$ATLAS_BUN_BIN") run build:host && $(printf '%q' "$ATLAS_BUN_BIN") run build:client"
 
-  log "Building native compiler binaries (display-tiles, source-store, transport-partitioned)..."
+  log "Building native compiler binaries (display-tiles, source-store, transport-partitioned, world-select, partition-routing)..."
   run_as_atlas env PATH="$build_path" RUSTUP_HOME="$rustup_home" CARGO_HOME="$cargo_home" CARGO_BUILD_JOBS="$jobs" \
-    bash -c "cd $(printf '%q' "$ATLAS_INSTALL_DIR") && cargo build --release --locked -p atlas-osm-import --bin display-tiles --bin source-store --bin transport-partitioned -p atlas-routing --bins"
+    bash -c "cd $(printf '%q' "$ATLAS_INSTALL_DIR") && cargo build --release --locked -p atlas-osm-import -p atlas-routing --bins"
 
   log "Building native FIPS peer binary (atlas-peer & atlas-probe)..."
   run_as_atlas env PATH="$build_path" RUSTUP_HOME="$rustup_home" CARGO_HOME="$cargo_home" CARGO_BUILD_JOBS="$jobs" \
@@ -1387,14 +1418,15 @@ install_rust_and_build() {
   fi
 
   if [[ "$ATLAS_PRUNE_BUILD_CACHE" == "1" ]]; then
-    log "Pruning Cargo intermediate build caches (ATLAS_PRUNE_BUILD_CACHE=1)..."
+    log "Pruning Cargo & Bun intermediate build caches (ATLAS_PRUNE_BUILD_CACHE=1)..."
     rm -rf \
       "${ATLAS_INSTALL_DIR}/target/release/deps" \
       "${ATLAS_INSTALL_DIR}/target/release/build" \
       "${ATLAS_INSTALL_DIR}/target/release/incremental" \
       "${ATLAS_INSTALL_DIR}/target/release/.fingerprint" \
       "${ATLAS_INSTALL_DIR}/target/wasm32-unknown-unknown" \
-      "${ATLAS_INSTALL_DIR}/apps/android/native/target"
+      "${ATLAS_INSTALL_DIR}/apps/android/native/target" \
+      "${ATLAS_INSTALL_DIR}/.cache"
   fi
 }
 

@@ -112,10 +112,18 @@ describe("bare-metal Ubuntu/Debian installer & templates", () => {
     expect(script).toContain("display-tiles");
     expect(script).toContain("source-store");
     expect(script).toContain("transport-partitioned");
+    expect(script).toContain("world-select");
     expect(script).toContain("atlas-peer");
     expect(script).toContain("build:wasm");
     expect(script).toContain("build:host");
     expect(script).toContain("build:client");
+    // Non-AVX2 x86_64 VPS CPUs (e.g. QEMU Virtual CPU) must use Bun's x64-baseline build
+    expect(script).toContain("x64-baseline");
+    expect(script).toContain("avx2");
+    // sudo -> run_as_atlas must never leak HOME=/root into bun install or wasm-pack
+    expect(script).toContain('HOME="$ATLAS_DATA_DIR"');
+    expect(script).toContain("BUN_INSTALL_CACHE_DIR=");
+    expect(script).toContain("XDG_CACHE_HOME=");
     // Idempotent non-interactive upgrades must preserve existing /host UI profile & uplinks edits
     expect(script).toContain(
       'if (( ASSUME_YES == 1 && PROFILE_EXPLICIT == 0 )) && [[ -s "${ATLAS_DATA_DIR}/server-profile.json" ]]; then',
