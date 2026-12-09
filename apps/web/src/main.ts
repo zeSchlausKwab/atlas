@@ -1448,9 +1448,15 @@ for (const id of ["place-labels", "street-labels", "poi-labels"])
     document.dispatchEvent(new Event("atlas-view-change"));
   };
 function setLayers() {
-  map?.setLayers(selectedLayers());
+  const layers = selectedLayers();
+  map?.setLayers(layers);
   saveLayers();
   world?.refresh();
+  const badge = document.getElementById("scene-badge");
+  if (badge) {
+    badge.hidden = !appearance.scene.extrude || !layers.includes("buildings");
+  }
+  document.dispatchEvent(new Event("atlas-layers-change"));
 }
 function readAppearanceState(): MapAppearanceState {
   const active = new Set<string>(selectedLayers());

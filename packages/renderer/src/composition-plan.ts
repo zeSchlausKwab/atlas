@@ -90,16 +90,45 @@ export function contains(coverage: Coverage, point: [number, number]) {
       !rings.slice(1).some((r) => inside(point, r as [number, number][])),
   );
 }
+function boundsOverlap(
+  a: readonly [number, number, number, number],
+  b: readonly [number, number, number, number],
+): boolean {
+  return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+}
 /** First source owns each selected channel inside its advertised polygon. Other
- * channels pass through. Empty water is authoritative; it is not missing data. */
+ * channels pass through. Empty water is authoritative; it is not missing data.
+ * Compact overview basemaps (maxZoom <= 6) yield to higher-detail sources once
+ * zoomed past their maxZoom so global overviews never shadow detailed shards. */
 export function planComposition(
   sources: readonly CompositionSource[],
   zoom: number,
 ): CoveragePart[] {
   const result: CoveragePart[] = [];
+  const prepared = sources.map((source) => {
+    const whole = coverageOf(source.manifest);
+    return {
+      source,
+      whole,
+      bounds: coverageBounds(whole),
+      isOverviewDeferred:
+        source.manifest.maxZoom <= 6 && zoom > source.manifest.maxZoom,
+    };
+  });
+  const ordered = prepared.some((p) => p.isOverviewDeferred)
+    ? [
+        ...prepared.filter((p) => !p.isOverviewDeferred),
+        ...prepared.filter((p) => p.isOverviewDeferred),
+      ]
+    : prepared;
+
   for (const channel of [...MAP_LAYERS, "labels", "boundaries"] as Channel[]) {
-    const claimed: Coverage[] = [];
-    for (const source of sources) {
+    const claimed: Array<{
+      coverage: Coverage;
+      bounds: [number, number, number, number];
+    }> = [];
+    for (const item of ordered) {
+      const { source, whole, bounds } = item;
       if (!source.enabled || zoom < source.manifest.minZoom) continue;
       const has =
         channel === "boundaries"
@@ -111,12 +140,12 @@ export function planComposition(
             : source.layers.includes(channel) &&
               (source.manifest.tileLayers ?? MAP_LAYERS).includes(channel);
       if (!has) continue;
-      const whole = coverageOf(source.manifest);
-      const coverage = claimed.length
-        ? geomDifference(whole, ...claimed)
+      const overlapping = claimed.filter((c) => boundsOverlap(bounds, c.bounds));
+      const coverage = overlapping.length
+        ? geomDifference(whole, ...overlapping.map((c) => c.coverage))
         : whole;
       if (coverage) result.push({ source: source.id, channel, coverage });
-      claimed.push(whole);
+      claimed.push({ coverage: whole, bounds });
     }
   }
   return result;

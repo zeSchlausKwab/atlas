@@ -498,6 +498,12 @@ export class StyleControls {
     if (orientation)
       orientation.textContent = `${Math.round(this.scene.pitch)}° tilt · ${Math.round(this.scene.bearing)}° bearing`;
     const badge = el("scene-badge");
-    if (badge) badge.hidden = !this.scene.extrude;
+    if (badge) {
+      const buildingsInput = document.querySelector?.<HTMLInputElement>(
+        '[data-mask="4"]',
+      );
+      badge.hidden =
+        !this.scene.extrude || buildingsInput?.checked === false;
+    }
   }
 }

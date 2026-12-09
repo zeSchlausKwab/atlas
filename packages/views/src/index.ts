@@ -117,8 +117,9 @@ export function parseCamera(v: unknown): ViewCamera {
     bearing: c.bearing,
   };
 }
+export const MAX_VIEW_SOURCES = 128;
 export function parseViewRecipe(value: unknown): ViewRecipe {
-  if (JSON.stringify(value).length > 128 * 1024)
+  if (JSON.stringify(value).length > 512 * 1024)
     throw new Error("View recipe is too large");
   const v = record(value, "view recipe");
   if (
@@ -130,7 +131,7 @@ export function parseViewRecipe(value: unknown): ViewRecipe {
     v.name.length > 120 ||
     !Array.isArray(v.sources) ||
     !v.sources.length ||
-    v.sources.length > 8
+    v.sources.length > MAX_VIEW_SOURCES
   )
     throw new Error("Invalid view recipe");
   const sources = v.sources.map((x: unknown): ViewSource => {

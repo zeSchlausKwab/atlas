@@ -2,6 +2,7 @@ import { test, expect } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { generateSecretKey } from "nostr-tools/pure";
 import {
+  MAX_VIEW_SOURCES,
   defaultPresentation,
   parseViewRecipe,
   parsePresentation,
@@ -229,4 +230,28 @@ test("Nostr discovery offers view recipes without replacing map identities", asy
     abort.abort();
     relay.close();
   }
+});
+
+test("view recipes support large multi-shard compositions up to MAX_VIEW_SOURCES", () => {
+  const makeSources = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      url: `http://localhost/maps/shard-${i}.atlas`,
+      root: i.toString(16).padStart(64, "0"),
+      enabled: true,
+      layers: ["land", "water", "buildings", "roads"] as const,
+      labels: true,
+      rasterLayers: {},
+    }));
+  const multi = parseViewRecipe({
+    ...recipe(),
+    sources: makeSources(34),
+  });
+  expect(multi.sources).toHaveLength(34);
+  expect(MAX_VIEW_SOURCES).toBeGreaterThanOrEqual(34);
+  expect(() =>
+    parseViewRecipe({
+      ...recipe(),
+      sources: makeSources(MAX_VIEW_SOURCES + 1),
+    }),
+  ).toThrow("Invalid view recipe");
 });

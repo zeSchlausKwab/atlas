@@ -45,7 +45,11 @@ import {
 } from "../../../packages/renderer/src/composition";
 import { AtlasReader } from "../../../packages/format/src/reader";
 import { type BlockStore } from "../../../packages/format/src/store";
-import { MAP_LAYERS, type MapLayer } from "../../../packages/format/src/index";
+import {
+  LAYER_MASKS,
+  MAP_LAYERS,
+  type MapLayer,
+} from "../../../packages/format/src/index";
 import {
   httpUrl,
   parseCatalog,
@@ -148,6 +152,10 @@ interface CardRefs {
   up: HTMLButtonElement;
   down: HTMLButtonElement;
   layers: Map<MapLayer, HTMLInputElement>;
+  layerNotes: Map<MapLayer, HTMLElement>;
+  globalOffNotice: HTMLElement;
+  globalOffText: HTMLElement;
+  globalOffButton: HTMLButtonElement;
   boundaries?: HTMLInputElement;
   labels?: HTMLInputElement;
   rasters: Map<string, { toggle: HTMLInputElement; dial: HTMLInputElement }>;
@@ -286,6 +294,43 @@ export async function createComposer(
       !publisher || applying;
     document.dispatchEvent(new Event("atlas-sources-change"));
   }
+  const globalLayerCheck = (layer: MapLayer) =>
+    document.querySelector<HTMLInputElement>(
+      `[data-mask="${LAYER_MASKS[layer]}"]`,
+    );
+  function syncEntryLayerNotes(entry: Entry) {
+    const refs = entry.cardRefs;
+    if (!refs) return;
+    const hiddenGlobally: MapLayer[] = [];
+    for (const [layer, note] of refs.layerNotes) {
+      const globalInput = globalLayerCheck(layer);
+      const isOff = Boolean(
+        entry.layers.includes(layer) && globalInput && !globalInput.checked,
+      );
+      note.textContent = isOff ? "(off)" : "";
+      note.hidden = !isOff;
+      const labelEl = note.parentElement;
+      if (labelEl) {
+        labelEl.title = isOff
+          ? `${layer[0]!.toUpperCase() + layer.slice(1)} is turned off globally in Map → Layers & data`
+          : "";
+      }
+      if (isOff) hiddenGlobally.push(layer);
+    }
+    if (hiddenGlobally.length) {
+      const names = hiddenGlobally
+        .map((l) => l[0]!.toUpperCase() + l.slice(1))
+        .join(", ");
+      refs.globalOffText.textContent = `Off globally in Map → Layers & data: ${names}. `;
+      refs.globalOffNotice.hidden = false;
+    } else {
+      refs.globalOffNotice.hidden = true;
+    }
+  }
+  const onGlobalLayersChange = () => {
+    entries.forEach(syncEntryLayerNotes);
+  };
+  document.addEventListener("atlas-layers-change", onGlobalLayersChange);
   const onPresentationChange = () => {
     if (!starting && !applying) {
       save();
@@ -319,6 +364,7 @@ export async function createComposer(
     communityEnabled = false;
     stopCommunityWatches();
     document.removeEventListener("atlas-view-change", onPresentationChange);
+    document.removeEventListener("atlas-layers-change", onGlobalLayersChange);
     for (const w of watches) w.close();
     for (const e of entries)
       if (e.reader?.source instanceof HashtreeSource) e.reader.source.clear();
@@ -519,6 +565,7 @@ export async function createComposer(
           : entry.reader
             ? `Ready · ${entry.offer.hashtree ? deliveryLabel(entry.offer.hashtree, delivery, activeSrc) : "Local file"} · ${size(entry.reader.bytesRead)} logical bytes · ${entry.reader.cacheHits} cache hits${activeSrc ? ` · ${size(activeSrc.networkBytes)} transferred / ${activeSrc.requests} ${src instanceof BlossomRangeSource ? "range" : "blob"} requests` : ""}`
             : "Waiting…");
+    syncEntryLayerNotes(entry);
   }
   function sync() {
     if (paused || applying) return;
@@ -649,11 +696,23 @@ export async function createComposer(
     status(entry);
     return opening;
   }
+  const SUBSCRIBE_CONCURRENCY = 8;
+  async function subscribeMany(list: Entry[]) {
+    for (let i = 0; i < list.length; i += SUBSCRIBE_CONCURRENCY) {
+      if (paused) return;
+      await Promise.all(list.slice(i, i + SUBSCRIBE_CONCURRENCY).map(subscribe));
+    }
+  }
+  const MAX_ACTIVE_SOURCES = 128;
   async function enable(entry: Entry, on: boolean) {
     if (paused) return false;
-    if (on && entries.filter((e) => e.enabled).length >= 8 && !entry.enabled) {
+    if (
+      on &&
+      entries.filter((e) => e.enabled).length >= MAX_ACTIVE_SOURCES &&
+      !entry.enabled
+    ) {
       message(
-        "Up to eight maps can be active at once. Switch one off before adding another.",
+        `Up to ${MAX_ACTIVE_SOURCES} maps can be active at once. Switch one off before adding another.`,
       );
       return false;
     }
@@ -781,26 +840,60 @@ export async function createComposer(
     layers.className = "composition-layers";
     layers.append(text("legend", "Display layers from this source"));
     const layerInputs = new Map<MapLayer, HTMLInputElement>();
+    const layerNotes = new Map<MapLayer, HTMLElement>();
     for (const layer of MAP_LAYERS) {
       if (!m.tileLayers?.includes(layer)) continue;
       const row = document.createElement("label"),
-        input = document.createElement("input");
+        input = document.createElement("input"),
+        note = text("small", "", "quiet");
+      note.hidden = true;
       input.type = "checkbox";
       input.checked = entry.layers.includes(layer);
       input.onchange = () => {
         entry.layers = input.checked
-          ? [...entry.layers, layer]
+          ? [...new Set([...entry.layers, layer])]
           : entry.layers.filter((l) => l !== layer);
+        // If the user explicitly turns a layer ON on a source card while that
+        // global layer switch is OFF in Map -> Layers & data, re-enable it so
+        // the layer renders immediately instead of staying silently hidden.
+        if (input.checked) {
+          const globalInput = globalLayerCheck(layer);
+          if (globalInput && !globalInput.disabled && !globalInput.checked) {
+            globalInput.checked = true;
+            globalInput.dispatchEvent(new Event("change"));
+          }
+        }
         sync();
         save();
       };
       layerInputs.set(layer, input);
+      layerNotes.set(layer, note);
       row.append(
         input,
         text("span", layer[0]!.toUpperCase() + layer.slice(1)),
+        note,
       );
       layers.append(row);
     }
+    const globalOffNotice = text("small", "", "quiet");
+    globalOffNotice.hidden = true;
+    const globalOffText = document.createElement("span");
+    const globalOffButton = text("button", "Turn back on") as HTMLButtonElement;
+    globalOffButton.type = "button";
+    globalOffButton.style.marginLeft = "4px";
+    globalOffButton.style.padding = "1px 6px";
+    globalOffButton.style.fontSize = "11px";
+    globalOffButton.onclick = () => {
+      for (const layer of entry.layers) {
+        const globalInput = globalLayerCheck(layer);
+        if (globalInput && !globalInput.disabled && !globalInput.checked) {
+          globalInput.checked = true;
+          globalInput.dispatchEvent(new Event("change"));
+        }
+      }
+    };
+    globalOffNotice.append(globalOffText, globalOffButton);
+    layers.append(globalOffNotice);
     let boundariesInput: HTMLInputElement | undefined;
     if (m.capabilities.includes("boundary-rendering")) {
       const row = document.createElement("label"),
@@ -974,6 +1067,10 @@ export async function createComposer(
       up,
       down,
       layers: layerInputs,
+      layerNotes,
+      globalOffNotice,
+      globalOffText,
+      globalOffButton,
       boundaries: boundariesInput,
       labels: labelsInput,
       rasters: rasterRefs,
@@ -1118,11 +1215,12 @@ export async function createComposer(
               ? requested.includes(offer.id) ||
                 requested.includes(offer.hashtree.root)
               : offer.id !== "demo") &&
-            entries.filter((e) => e.enabled).length < 8));
+            entries.filter((e) => e.enabled).length < MAX_ACTIVE_SOURCES));
     const entry: Entry = {
       offer,
       trust,
-      enabled: enabled && entries.filter((e) => e.enabled).length < 8,
+      enabled:
+        enabled && entries.filter((e) => e.enabled).length < MAX_ACTIVE_SOURCES,
       layers: saved?.layers?.filter((l) =>
         offer.manifest.tileLayers?.includes(l),
       ) ?? [...(offer.manifest.tileLayers ?? [])],
@@ -1230,9 +1328,7 @@ export async function createComposer(
         }
         buildCards();
         if (!starting)
-          void Promise.all(
-            entries.filter((e) => e.enabled && !e.reader).map(subscribe),
-          );
+          void subscribeMany(entries.filter((e) => e.enabled && !e.reader));
       },
       options.signal,
       message,
@@ -1642,7 +1738,14 @@ export async function createComposer(
       entries[0]
     )
       entries[0].enabled = true;
-    entries.sort((a, b) => Number(b.enabled) - Number(a.enabled));
+    // Place detailed regional/z5 shards ahead of low-zoom world overview basemaps (maxZoom <= 6)
+    // so the overview acts as the global base layer beneath detailed shards.
+    entries.sort(
+      (a, b) =>
+        Number(b.enabled) - Number(a.enabled) ||
+        Number(a.offer.manifest.maxZoom <= 6) -
+          Number(b.offer.manifest.maxZoom <= 6),
+    );
   }
   if (recipe)
     for (const source of recipe.sources.filter((s) => s.enabled)) {
@@ -1652,7 +1755,7 @@ export async function createComposer(
         );
     }
   buildCards();
-  await Promise.all(entries.filter((e) => e.enabled).map(subscribe));
+  await subscribeMany(entries.filter((e) => e.enabled));
   options.signal.throwIfAborted();
   starting = false;
   // Prefer display priority for the initial tool scope, independent of response timing.
@@ -1786,7 +1889,7 @@ export async function createComposer(
           entry.enabled = state.enabled;
         }
       }
-      await Promise.all(entries.filter((e) => e.enabled).map(subscribe));
+      await subscribeMany(entries.filter((e) => e.enabled));
       map.coverage = selected.recipe.coverage;
       el<HTMLInputElement>("coverage").checked = map.coverage;
       applying = false;

@@ -185,3 +185,76 @@ test("catalog URLs resolve against their host; unsafe URLs and malformed offers 
     parseCatalog({ maps: [offer, offer] }, "https://maps.example/catalog"),
   ).toThrow();
 });
+
+test("compact world overview (maxZoom <= 6) yields to detailed shards above z6 even if listed first", () => {
+  const overview = source("world-overview", [-180, -85, 180, 85], ["water"]);
+  overview.manifest.minZoom = 0;
+  overview.manifest.maxZoom = 6;
+  overview.manifest.capabilities = [
+    "vector-rendering",
+    "map-labels",
+    "boundary-rendering",
+  ];
+  overview.boundaries = true;
+
+  const shard = source(
+    "z5-17-10",
+    [11.25, 48.92, 22.5, 55.78],
+    ["land", "water", "buildings", "roads"],
+  );
+  shard.manifest.minZoom = 5;
+  shard.manifest.maxZoom = 16;
+  shard.manifest.capabilities = ["vector-rendering", "map-labels"];
+
+  // At z14 (past overview maxZoom 6), the detailed shard owns water & labels inside its bounds,
+  // while the overview still owns areas outside the shard.
+  const highZoom = planComposition([overview, shard], 14);
+  const shardWater = highZoom.find(
+    (p) => p.source === "z5-17-10" && p.channel === "water",
+  )!;
+  const overviewWater = highZoom.find(
+    (p) => p.source === "world-overview" && p.channel === "water",
+  )!;
+  const shardLabels = highZoom.find(
+    (p) => p.source === "z5-17-10" && p.channel === "labels",
+  )!;
+  expect(contains(shardWater.coverage, project(18.03, 53.11))).toBe(true);
+  expect(contains(overviewWater.coverage, project(18.03, 53.11))).toBe(false);
+  expect(contains(overviewWater.coverage, project(-74.0, 40.7))).toBe(true);
+  expect(contains(shardLabels.coverage, project(18.03, 53.11))).toBe(true);
+
+  // At z4 (within overview maxZoom), overview retains priority as configured.
+  const lowZoom = planComposition([overview, shard], 4);
+  expect(
+    contains(
+      lowZoom.find((p) => p.source === "world-overview" && p.channel === "water")!
+        .coverage,
+      project(18.03, 53.11),
+    ),
+  ).toBe(true);
+  expect(lowZoom.some((p) => p.source === "z5-17-10")).toBe(false);
+});
+
+test("planComposition scales cleanly to 35+ disjoint z5 shards without dropping sources", () => {
+  const shards: CompositionSource[] = [];
+  for (let row = 0; row < 5; row++) {
+    for (let col = 0; col < 7; col++) {
+      const west = -11.25 + col * 11.25;
+      const south = 25 + row * 8;
+      const s = source(
+        `z5-${col}-${row}`,
+        [west, south, west + 11.25, south + 8],
+        ["land", "water", "buildings", "roads"],
+      );
+      s.manifest.minZoom = 5;
+      s.manifest.maxZoom = 16;
+      shards.push(s);
+    }
+  }
+  const t0 = performance.now();
+  const plan = planComposition(shards, 15);
+  const elapsedMs = performance.now() - t0;
+  const buildingParts = plan.filter((p) => p.channel === "buildings");
+  expect(buildingParts).toHaveLength(35);
+  expect(elapsedMs).toBeLessThan(250);
+});

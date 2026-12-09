@@ -50,6 +50,7 @@ export interface CompositionMapSource extends CompositionSource {
 }
 interface Session {
   source: CompositionMapSource;
+  bounds: [number, number, number, number];
   tiles: CoveredTiles;
   raster: RasterPlane;
   scheduler: TileScheduler;
@@ -306,6 +307,7 @@ export class CompositionMap extends BaseMap implements WorkspaceMap {
       const existing = this.sessions.get(source.id);
       if (existing) {
         existing.source = source;
+        existing.bounds = coverageBounds(coverageOf(source.manifest));
         continue;
       }
       const prefix = `${++this.serial}|`,
@@ -313,6 +315,7 @@ export class CompositionMap extends BaseMap implements WorkspaceMap {
       const session = {} as Session;
       Object.assign(session, {
         source,
+        bounds: coverageBounds(coverageOf(source.manifest)),
         tiles,
         prefix,
         shown: [],
@@ -466,7 +469,7 @@ export class CompositionMap extends BaseMap implements WorkspaceMap {
 
     const frames: OverlayFrame[] = [];
     for (const s of this.sessions.values()) {
-      const b = coverageBounds(coverageOf(s.source.manifest));
+      const b = s.bounds;
       const w = Math.max(tileViewBounds[0], b[0]),
         north = Math.max(tileViewBounds[1], b[1]),
         e = Math.min(tileViewBounds[2], b[2]),
