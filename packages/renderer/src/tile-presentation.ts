@@ -29,15 +29,20 @@ export class TilePresentation {
       );
     };
     const target = view.blocks.filter(visible);
+    const targetKeys = new Set(target.map((b) => b.key));
     const previous = this.shown.filter(
       (b) => visible(b) && resident.has(b.key),
     );
     if (view.complete && target.every((b) => resident.has(b.key))) {
       // Known-empty coverage is also ready: don't retain buildings below their minimum zoom.
       this.shown = target;
-    } else if (previous.some((b) => b.z !== view.zoom)) {
+    } else if (
+      previous.some((b) => b.z !== view.zoom && !targetKeys.has(b.key))
+    ) {
       // Keep one consistent detail level while the new catalog/meshes are incomplete.
       // Drawing both would double roads and let low-detail fills cover new geometry.
+      // Adaptive solid-ocean ancestor leaves (b.z < view.zoom) that belong to the
+      // current target view are NOT stale-zoom fallbacks and must not lock progress.
       this.shown = previous;
     } else {
       // First load and same-level panning can fill uncovered ground progressively.

@@ -85,6 +85,19 @@ const colors = [
 ];
 export const STARTUP_RELAY_TIMEOUT_MS = 4_000;
 export const STARTUP_RELAY_GRACE_MS = 350;
+
+/** Default composer startup priority tier when no recipe specifies explicit ordering:
+ *  0 = detailed regional/z5 shards (`maxZoom > 6`, not `ocean-basemap`)
+ *  1 = standalone `ocean-basemap` archives
+ *  2 = low-zoom world overviews (`maxZoom <= 6`) */
+export function defaultSourcePriority(manifest: {
+  maxZoom: number;
+  capabilities: readonly string[];
+}): number {
+  if (manifest.capabilities.includes("ocean-basemap")) return 1;
+  if (manifest.maxZoom <= 6) return 2;
+  return 0;
+}
 const SAVE_DEBOUNCE_MS = 250;
 const COMMUNITY_BOUNDS_DEBOUNCE_MS = 600;
 const COMMUNITY_MAX_EVENTS = 100;
@@ -1738,13 +1751,14 @@ export async function createComposer(
       entries[0]
     )
       entries[0].enabled = true;
-    // Place detailed regional/z5 shards ahead of low-zoom world overview basemaps (maxZoom <= 6)
-    // so the overview acts as the global base layer beneath detailed shards.
+    // Place detailed regional/z5 shards first (preserving focused tool scope),
+    // standalone ocean-basemap archives second (supplying blue ocean beneath
+    // ocean-less shards), and low-zoom world overview basemaps (maxZoom <= 6) last.
     entries.sort(
       (a, b) =>
         Number(b.enabled) - Number(a.enabled) ||
-        Number(a.offer.manifest.maxZoom <= 6) -
-          Number(b.offer.manifest.maxZoom <= 6),
+        defaultSourcePriority(a.offer.manifest) -
+          defaultSourcePriority(b.offer.manifest),
     );
   }
   if (recipe)

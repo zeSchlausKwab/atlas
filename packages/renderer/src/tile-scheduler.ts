@@ -8,6 +8,12 @@ import {
 } from "../../format/src/index";
 import { TilePresentation, type TileView } from "./tile-presentation";
 import { unpackDisplayTilePack } from "./til3-decoder";
+import {
+  OCEAN_SOLID_LEAVES_KEY,
+  OceanSolidLeafIndex,
+  decodeOceanSolidLeaves,
+  type OceanSolidLeaf,
+} from "./ocean-leaves";
 
 export interface TileBackend {
   /** Optional off-main-thread preparation (e.g. Web Worker meshing). */
@@ -147,9 +153,17 @@ export class TileScheduler {
   private failed = new Set<string>();
   private wanted = new Set<string>();
   private lastPresented: string[] = [];
-  private catalog?: { key: string; blocks: Block[] };
+  private catalog?: {
+    key: string;
+    blocks: Block[];
+    ancestorKeys: ReadonlySet<string>;
+  };
   private catalogPending?: string;
   private catalogFailed?: string;
+  private oceanLeaves?: OceanSolidLeafIndex;
+  private oceanLeavesState: "idle" | "loading" | "ready" | "absent" | "failed" =
+    "idle";
+  private oceanLeavesPromise?: Promise<void>;
   private unpackedPacks = new Map<
     string,
     { blocks: Block[]; payloads: Map<string, Uint8Array> }
@@ -166,6 +180,9 @@ export class TileScheduler {
     private reader: Pick<AtlasReader, "tiles" | "tilesCached" | "block"> & {
       coversBlock?: (block: Block) => boolean;
       tilePackSize?: (layer: MapLayer) => 4 | 8;
+      hasBlock?: (key: string) => boolean;
+      blockDescriptor?: (key: string) => Block | undefined;
+      index?: { blocks: ReadonlyArray<{ key: string }> };
     },
     private backend: TileBackend,
     private invalidate: () => void,
@@ -234,6 +251,86 @@ export class TileScheduler {
     this.failed.clear();
     this.packFailed.clear();
     this.catalogFailed = undefined;
+    if (this.oceanLeavesState === "failed") {
+      this.oceanLeavesState = "idle";
+      this.catalog = undefined;
+    }
+  }
+
+  /** Lazily begin loading `"ocean/solid-leaves"` (`OSL1`) once if the archive provides it. */
+  preloadOceanLeaves() {
+    this.ensureOceanLeaves();
+  }
+
+  /** Provide a pre-decoded `OceanSolidLeafIndex` (e.g. from a shared reader or test fixture). */
+  setOceanSolidLeaves(index: OceanSolidLeafIndex | null) {
+    this.oceanLeaves = index ?? undefined;
+    this.oceanLeavesState = index ? "ready" : "absent";
+    this.oceanLeavesPromise = undefined;
+    this.catalog = undefined;
+  }
+
+  private hasSolidLeavesBlock(): boolean {
+    if (this.reader.hasBlock) {
+      return this.reader.hasBlock(OCEAN_SOLID_LEAVES_KEY);
+    }
+    if (this.reader.blockDescriptor) {
+      return this.reader.blockDescriptor(OCEAN_SOLID_LEAVES_KEY) !== undefined;
+    }
+    return Boolean(
+      this.reader.index?.blocks.some((b) => b.key === OCEAN_SOLID_LEAVES_KEY),
+    );
+  }
+
+  private ensureOceanLeaves(): Promise<void> | undefined {
+    if (this.oceanLeavesState !== "idle") return this.oceanLeavesPromise;
+    if (!this.hasSolidLeavesBlock()) {
+      this.oceanLeavesState = "absent";
+      return undefined;
+    }
+    this.oceanLeavesState = "loading";
+    const task = (async () => {
+      try {
+        const raw = await this.reader.block(OCEAN_SOLID_LEAVES_KEY);
+        if (this.dead) return;
+        this.oceanLeaves = new OceanSolidLeafIndex(decodeOceanSolidLeaves(raw));
+        this.oceanLeavesState = "ready";
+        this.catalog = undefined;
+      } catch (e) {
+        if (this.dead) return;
+        this.oceanLeavesState = "failed";
+        this.error(String(e));
+      } finally {
+        this.oceanLeavesPromise = undefined;
+        if (!this.dead) this.invalidate();
+      }
+    })();
+    this.oceanLeavesPromise = task;
+    return task;
+  }
+
+  private wantedAncestors(
+    z: number,
+    xmin: number,
+    xmax: number,
+    ymin: number,
+    ymax: number,
+  ): OceanSolidLeaf[] {
+    if (!this.oceanLeaves || this.oceanLeaves.size === 0) return [];
+    const raw = this.oceanLeaves.ancestorsForRange(z, xmin, xmax, ymin, ymax);
+    if (!this.reader.coversBlock || !raw.length) return raw;
+    return raw.filter((a) =>
+      this.reader.coversBlock!({
+        key: `tile/water/${a.z}/${a.x}/${a.y}`,
+        z: a.z,
+        x: a.x,
+        y: a.y,
+        offset: 0,
+        length: 0,
+        hash: "",
+        features: 0,
+      }),
+    );
   }
 
   /** Resets GPU residency state after WebGL context loss/restoration so live tiles re-upload cleanly. */
@@ -260,19 +357,114 @@ export class TileScheduler {
 
   update(request: TileRequest) {
     const { range, layers, bounds } = request;
+    const [z, xmin, xmax, ymin, ymax] = range;
+    const wantWater = layers.includes("water");
+    if (wantWater && this.oceanLeavesState === "idle") {
+      this.ensureOceanLeaves();
+    }
+    const leavesLoading = wantWater && this.oceanLeavesState === "loading";
     const key = `${request.revision ?? 0}/${range.join("/")}/${layers.join(",")}`;
     this.current = key;
-    const known =
-      this.catalog?.key === key
-        ? { complete: true, blocks: this.catalog.blocks }
-        : this.reader.tilesCached(...range, layers);
+    let known: {
+      complete: boolean;
+      blocks: Block[];
+      ancestorKeys: ReadonlySet<string>;
+    };
+    if (this.catalog?.key === key) {
+      known = {
+        complete: true,
+        blocks: this.catalog.blocks,
+        ancestorKeys: this.catalog.ancestorKeys,
+      };
+    } else {
+      const baseKnown = this.reader.tilesCached(...range, layers);
+      let complete = baseKnown.complete && !leavesLoading;
+      const blocks = [...baseKnown.blocks];
+      const ancestorKeys = new Set<string>();
+      if (
+        wantWater &&
+        this.oceanLeavesState === "ready" &&
+        this.oceanLeaves &&
+        this.oceanLeaves.size > 0
+      ) {
+        const ancestors = this.wantedAncestors(z, xmin, xmax, ymin, ymax);
+        if (ancestors.length) {
+          const seen = new Set(blocks.map((b) => b.key));
+          for (const a of ancestors) {
+            const expectedKey = `tile/water/${a.z}/${a.x}/${a.y}`;
+            ancestorKeys.add(expectedKey);
+            const r = this.reader.tilesCached(a.z, a.x, a.x, a.y, a.y, [
+              "water",
+            ]);
+            if (!r.complete) complete = false;
+            for (const b of r.blocks) {
+              const addr = spatialAddress(b.key);
+              if (
+                (b.key === expectedKey ||
+                  (addr?.packed && addr.z === a.z)) &&
+                !seen.has(b.key)
+              ) {
+                seen.add(b.key);
+                blocks.push(b);
+              }
+            }
+          }
+        }
+      }
+      known = { complete, blocks, ancestorKeys };
+    }
     if (!known.complete && !this.catalogPending && this.catalogFailed !== key) {
       this.catalogPending = key;
-      this.reader
-        .tiles(...range, layers)
-        .then((blocks) => {
-          if (!this.dead && this.current === key) this.catalog = { key, blocks };
-        })
+      void (async () => {
+        const [baseBlocks] = await Promise.all([
+          this.reader.tiles(...range, layers),
+          wantWater && this.oceanLeavesPromise
+            ? this.oceanLeavesPromise
+            : Promise.resolve(),
+        ]);
+        if (this.dead || this.current !== key) return;
+        const combined: Block[] = [...baseBlocks];
+        const seen = new Set(combined.map((b) => b.key));
+        const ancestorKeys = new Set<string>();
+        if (
+          wantWater &&
+          this.oceanLeavesState === "ready" &&
+          this.oceanLeaves &&
+          this.oceanLeaves.size > 0
+        ) {
+          const ancestors = this.wantedAncestors(z, xmin, xmax, ymin, ymax);
+          for (const a of ancestors) {
+            ancestorKeys.add(`tile/water/${a.z}/${a.x}/${a.y}`);
+          }
+          for (let i = 0; i < ancestors.length; i += 8) {
+            const batch = ancestors.slice(i, i + 8);
+            const results = await Promise.all(
+              batch.map((a) =>
+                this.reader.tiles(a.z, a.x, a.x, a.y, a.y, ["water"]),
+              ),
+            );
+            if (this.dead || this.current !== key) return;
+            for (let j = 0; j < batch.length; j++) {
+              const a = batch[j]!;
+              const expectedKey = `tile/water/${a.z}/${a.x}/${a.y}`;
+              for (const b of results[j]!) {
+                const addr = spatialAddress(b.key);
+                if (
+                  (b.key === expectedKey ||
+                    (addr?.packed && addr.z === a.z)) &&
+                  !seen.has(b.key)
+                ) {
+                  seen.add(b.key);
+                  combined.push(b);
+                }
+              }
+            }
+          }
+        }
+        if (!this.dead && this.current === key) {
+          this.catalog = { key, blocks: combined, ancestorKeys };
+        }
+      })()
         .catch((e) => {
           if (!this.dead && this.current === key) {
             this.catalogFailed = key;
@@ -286,11 +478,10 @@ export class TileScheduler {
     }
     // Expand any TPK1 spatial tile-packs (`tile/<layer>/<z>/p/<px>/<py>`) into their
     // present individual `(z, x, y)` tiles, fetching each pack at most once.
-    const [, xmin, xmax, ymin, ymax] = range;
-    const n = 2 ** range[0];
-    const centerX = ((bounds[0] + bounds[2]) / 2) * n;
-    const centerY = ((bounds[1] + bounds[3]) / 2) * n;
+    const worldCenterX = (bounds[0] + bounds[2]) / 2;
+    const worldCenterY = (bounds[1] + bounds[3]) / 2;
     const expandedBlocks: Block[] = [];
+    const seenExpanded = new Set<string>();
     const wantedPacks = new Set<string>();
     const packPayloads = new Map<string, Uint8Array>();
     const missingPacks: Array<{
@@ -305,7 +496,10 @@ export class TileScheduler {
     for (const b of known.blocks) {
       const addr = spatialAddress(b.key);
       if (!addr?.packed) {
-        expandedBlocks.push(b);
+        if (!seenExpanded.has(b.key)) {
+          seenExpanded.add(b.key);
+          expandedBlocks.push(b);
+        }
         continue;
       }
       wantedPacks.add(b.key);
@@ -315,13 +509,19 @@ export class TileScheduler {
         this.unpackedPacks.delete(b.key);
         this.unpackedPacks.set(b.key, unpacked);
         for (const child of unpacked.blocks) {
+          const inTargetRange =
+            child.z === z
+              ? child.x! >= xmin &&
+                child.x! <= xmax &&
+                child.y! >= ymin &&
+                child.y! <= ymax
+              : known.ancestorKeys.has(child.key);
           if (
-            child.x! >= xmin &&
-            child.x! <= xmax &&
-            child.y! >= ymin &&
-            child.y! <= ymax &&
+            inTargetRange &&
+            !seenExpanded.has(child.key) &&
             (!this.reader.coversBlock || this.reader.coversBlock(child))
           ) {
+            seenExpanded.add(child.key);
             expandedBlocks.push(child);
             const payload = unpacked.payloads.get(child.key);
             if (payload) packPayloads.set(child.key, payload);
@@ -334,8 +534,9 @@ export class TileScheduler {
         const layer = tileLayer(b.key);
         if (layer) {
           const s = this.reader.tilePackSize?.(layer) ?? 4;
-          const dx = (addr.x + 0.5) * s - centerX;
-          const dy = (addr.y + 0.5) * s - centerY;
+          const packN = 2 ** addr.z;
+          const dx = ((addr.x + 0.5) * s) / packN - worldCenterX;
+          const dy = ((addr.y + 0.5) * s) / packN - worldCenterY;
           missingPacks.push({
             block: b,
             layer,
@@ -469,9 +670,16 @@ export class TileScheduler {
     this.backend.show(this.lastPresented);
 
     // Prioritize center-of-viewport tiles first so the user's focal area loads fastest.
+    // Compare in normalized world space so adaptive ancestor leaves (a.z < z) rank accurately.
     const prioritized = [...expandedBlocks].sort((a, b) => {
-      const da = ((a.x ?? 0) + 0.5 - centerX) ** 2 + ((a.y ?? 0) + 0.5 - centerY) ** 2;
-      const db = ((b.x ?? 0) + 0.5 - centerX) ** 2 + ((b.y ?? 0) + 0.5 - centerY) ** 2;
+      const an = 2 ** (a.z ?? z);
+      const bn = 2 ** (b.z ?? z);
+      const da =
+        (((a.x ?? 0) + 0.5) / an - worldCenterX) ** 2 +
+        (((a.y ?? 0) + 0.5) / an - worldCenterY) ** 2;
+      const db =
+        (((b.x ?? 0) + 0.5) / bn - worldCenterX) ** 2 +
+        (((b.y ?? 0) + 0.5) / bn - worldCenterY) ** 2;
       return da - db;
     });
 
@@ -521,7 +729,8 @@ export class TileScheduler {
         this.loading.size +
         this.packing.size +
         this.ready.size +
-        (this.catalogPending ? 1 : 0),
+        (this.catalogPending ? 1 : 0) +
+        (leavesLoading ? 1 : 0),
     };
   }
 
@@ -537,6 +746,8 @@ export class TileScheduler {
     this.ready.clear();
     this.lastPresented = [];
     this.catalog = undefined;
+    this.oceanLeaves = undefined;
+    this.oceanLeavesPromise = undefined;
     if (this.ownedCache) this.ownedCache.clear();
     else this.shared?.cache.releaseOwner(this.ownerToken, this.shared.prefix);
   }

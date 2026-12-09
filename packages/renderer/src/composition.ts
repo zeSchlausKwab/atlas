@@ -33,6 +33,7 @@ import {
   coverageBounds,
   coverageOf,
   CoveredTiles,
+  isOceanBasemap,
   planComposition,
   polygonsOf,
   type Channel,
@@ -262,10 +263,19 @@ export class CompositionMap extends BaseMap implements WorkspaceMap {
   }
 
   fit(ids?: string[]) {
-    const sources = this.sources.filter(
+    const enabled = this.sources.filter(
       (s) => s.enabled && (!ids || ids.includes(s.id)),
     );
-    if (!sources.length) return;
+    if (!enabled.length) return;
+    // When fitting the whole composition (no explicit ids), prefer detailed
+    // non-ocean sources over global ocean basemaps / low-zoom world overviews
+    // so startup frames the regional shards instead of zooming out to the globe.
+    const detailed = !ids
+      ? enabled.filter(
+          (s) => !isOceanBasemap(s.manifest) && s.manifest.maxZoom > 6,
+        )
+      : [];
+    const sources = detailed.length ? detailed : enabled;
     this.cancelAnimation();
     const boxes = sources.map((s) => coverageBounds(coverageOf(s.manifest)));
     const b: [number, number, number, number] = [
@@ -366,6 +376,9 @@ export class CompositionMap extends BaseMap implements WorkspaceMap {
         (e) => this.onError(source.id, e),
         { cache: this.sharedMeshes, prefix },
       );
+      if (isOceanBasemap(source.manifest)) {
+        session.scheduler.preloadOceanLeaves();
+      }
       this.sessions.set(source.id, session);
     }
     this.revision++;
@@ -394,7 +407,14 @@ export class CompositionMap extends BaseMap implements WorkspaceMap {
     )) {
       const s = this.sessions.get(part.source)!;
       s.tiles.parts.set(part.channel, part.coverage);
-      if (part.channel !== "labels" && part.channel !== "boundaries") {
+      if (part.channel === "ocean") {
+        // Standalone ocean-basemap tiles live under `tile/water/...`, so bind
+        // both CoveredTiles water coverage and the WebGL "water" clip to "ocean".
+        s.tiles.parts.set("water", part.coverage);
+        const a = clipArrays(part.coverage);
+        this.renderer.set_clip(++id, a.coordinates, a.rings, a.polygons);
+        s.clips.set("water", id);
+      } else if (part.channel !== "labels" && part.channel !== "boundaries") {
         const a = clipArrays(part.coverage);
         this.renderer.set_clip(++id, a.coordinates, a.rings, a.polygons);
         s.clips.set(part.channel, id);
@@ -438,7 +458,8 @@ export class CompositionMap extends BaseMap implements WorkspaceMap {
     const view = cameraBounds(camera);
     const tileViewBounds =
       heightPadding > 0 ? cameraBounds(camera, heightPadding) : view;
-    const visibleIds: number[] = [];
+    const oceanVisibleIds: number[] = [];
+    const otherVisibleIds: number[] = [];
     const stats: CompositionStats = {
       zoom: this.zoom,
       tiles: 0,
@@ -494,12 +515,15 @@ export class CompositionMap extends BaseMap implements WorkspaceMap {
         layers,
         bounds: tileViewBounds,
       });
+      const targetVisibleIds = isOceanBasemap(s.source.manifest)
+        ? oceanVisibleIds
+        : otherVisibleIds;
       for (const k of s.shown) {
         const clip = s.clips.get(tileLayer(k)!);
         const tileId = this.getTileId(s.prefix + k);
         if (clip !== undefined && tileId !== undefined) {
           this.renderer.set_tile_clip_id(tileId, clip);
-          visibleIds.push(tileId);
+          targetVisibleIds.push(tileId);
         }
       }
       frames.push({
@@ -532,8 +556,9 @@ export class CompositionMap extends BaseMap implements WorkspaceMap {
         labelStats: { roads: 0, pois: 0, loading: 0, missing: 0 },
       });
       stats.wanted += result.wanted + s.raster.stats.wanted;
+      const targetKeys = new Set(result.view.blocks.map((b) => b.key));
       stats.fallbackTiles += result.presented.filter(
-        (b) => b.z !== result.view.zoom,
+        (b) => b.z !== result.view.zoom && !targetKeys.has(b.key),
       ).length;
       stats.tiles += result.tiles + s.raster.stats.tiles;
       stats.missing += result.missing + s.raster.stats.missing;
@@ -548,6 +573,11 @@ export class CompositionMap extends BaseMap implements WorkspaceMap {
         stats.sources++;
     }
 
+    // Draw standalone ocean-basemap tiles BEFORE non-ocean shard tiles so
+    // PASS_WATER_AREA places WATER_OCEAN underneath inland rivers, lakes, and harbors.
+    const visibleIds = oceanVisibleIds.length
+      ? [...oceanVisibleIds, ...otherVisibleIds]
+      : otherVisibleIds;
     this.renderer.set_visible_ids(new Uint32Array(visibleIds));
     const drawStart = performance.now();
     stats.triangles = this.renderer.render(
