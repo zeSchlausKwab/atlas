@@ -835,17 +835,39 @@ describe("TilePresentation & TileScheduler adaptive OSL1 solid-ocean leaves", ()
 
 describe("CompositionMap ocean draw order, clip binding, global gate, and startup priority", () => {
   test("visibleIds draws ocean-basemap tiles (including OSL1 leaf) BEFORE non-ocean z5 shard tiles, honors global Water toggle, and fits detailed shards", async () => {
-    // Location straddling z6/32/21 (east edge x = 0.5 -> lon = 0°) and z14/8448/5376 (lon ≈ 5.625°):
-    // Actually x = 32/64 = 0.5 -> lon = 0°; x = 33/64 = 8448/16384 -> lon = 5.625°.
-    // y = 21/64 = 5376/16384 -> lat ≈ 52.4828°.
-    // So at lon = 5.625°, lat = 52.47° (Dutch coast!):
-    //   - West side (lon < 5.625°) is in z6/32/21 (solid ocean leaf!)
-    //   - East side (lon >= 5.625°) is in z14/8448/5376 (coastal ocean tile + z5 shard inland water!)
-    const shardBounds: [number, number, number, number] = [0.0, 48.92, 11.25, 55.78];
+    // Location straddling z6/32/21 (lon [0°, 5.625°]) and z14/8448/5376 (lon >= 5.625°):
+    //   - West side (lon < 5.625°) is outside the z5 shard: covered by z6/32/21 in both
+    //     Natural Earth World Overview (z0-6) and Global Ocean (OSL1 solid leaf).
+    //   - East side (lon >= 5.625°) is inside the z5 shard: z14/8448/5376 coastal ocean
+    //     + z5 shard inland water!
+    const shardBounds: [number, number, number, number] = [
+      5.625, 48.92, 11.25, 55.78,
+    ];
 
     const leafTil3 = makeOceanTil3();
     const coast14Til3 = makeCoastalOceanTil3();
     const osl1 = encodeOceanSolidLeaves([{ z: 6, x: 32, y: 21 }]);
+
+    const overviewPkg = await encodePackage(
+      {
+        ...baseManifest,
+        name: "Compact World Overview (z0–6)",
+        bounds: [-180, -85, 180, 85],
+        minZoom: 0,
+        maxZoom: 6,
+        tileLayers: ["land", "water"],
+        capabilities: ["vector-rendering"],
+      },
+      [
+        {
+          key: "tile/water/6/32/21",
+          bytes: zstdCompress(leafTil3, 6),
+          codec: "zstd",
+          rawLength: leafTil3.byteLength,
+          features: 1,
+        },
+      ],
+    );
 
     const oceanPkg = await encodePackage(
       {
@@ -898,6 +920,9 @@ describe("CompositionMap ocean draw order, clip binding, global gate, and startu
       ],
     );
 
+    const overviewReader = await new AtlasReader(
+      new FileSource(new Blob([overviewPkg])),
+    ).open();
     const oceanReader = await new AtlasReader(
       new FileSource(new Blob([oceanPkg])),
     ).open();
@@ -1020,7 +1045,8 @@ describe("CompositionMap ocean draw order, clip binding, global gate, and startu
         free() {},
       } as any;
 
-      // Put the z5 shard FIRST (higher priority) and globalOcean SECOND — matching web composer order!
+      // Put z5 shard FIRST, Natural Earth overview SECOND, and globalOcean LAST to prove
+      // draw ordering enforces overview < ocean < detailed independent of insertion order!
       map.setSources([
         {
           id: "z5-shard",
@@ -1030,6 +1056,15 @@ describe("CompositionMap ocean draw order, clip binding, global gate, and startu
           layers: ["land", "water", "buildings", "roads"],
           labels: false,
           color: "#cc603d",
+        },
+        {
+          id: "world-overview",
+          manifest: overviewReader.index.manifest,
+          reader: overviewReader,
+          enabled: true,
+          layers: ["land", "water"],
+          labels: false,
+          color: "#76569b",
         },
         {
           id: "global-ocean",
@@ -1056,7 +1091,7 @@ describe("CompositionMap ocean draw order, clip binding, global gate, and startu
       let last: CompositionStats | undefined;
       for (let tick = 0; tick < 40; tick++) {
         last = (map as any).renderFrame();
-        if (last && last.loading === 0 && last.missing === 0 && last.tiles >= 3) {
+        if (last && last.loading === 0 && last.missing === 0 && last.tiles >= 4) {
           break;
         }
         await Bun.sleep(2);
@@ -1067,14 +1102,18 @@ describe("CompositionMap ocean draw order, clip binding, global gate, and startu
       expect(last!.loading).toBe(0);
       expect(last!.missing).toBe(0);
       expect(last!.fallbackTiles).toBe(0);
-      // 2 ocean tiles (z6/32/21 + z14/8448/5376) + 1 z5 shard water tile (z14/8448/5376)
-      expect(visibleIds).toHaveLength(3);
+      // 1 overview z6 tile + 2 ocean tiles (z6/32/21 + z14/8448/5376) + 1 z5 shard water tile
+      expect(visibleIds).toHaveLength(4);
 
       const tileIdsMap = (map as any).tileIds as Map<string, number>;
       const sessions = (map as any).sessions as Map<string, { prefix: string }>;
+      const overviewPrefix = sessions.get("world-overview")!.prefix;
       const oceanPrefix = sessions.get("global-ocean")!.prefix;
       const shardPrefix = sessions.get("z5-shard")!.prefix;
 
+      const overviewTileId = tileIdsMap.get(
+        `${overviewPrefix}tile/water/6/32/21`,
+      )!;
       const oceanLeafId = tileIdsMap.get(`${oceanPrefix}tile/water/6/32/21`)!;
       const oceanCoastId = tileIdsMap.get(
         `${oceanPrefix}tile/water/14/8448/5376`,
@@ -1083,29 +1122,35 @@ describe("CompositionMap ocean draw order, clip binding, global gate, and startu
         `${shardPrefix}tile/water/14/8448/5376`,
       )!;
 
+      expect(overviewTileId).toBeDefined();
       expect(oceanLeafId).toBeDefined();
       expect(oceanCoastId).toBeDefined();
       expect(shardWaterId).toBeDefined();
 
-      // CRITICAL: Both ocean tiles MUST precede the non-ocean shard tile in visibleIds!
+      // CRITICAL: Strict 3-tier order: overview < ocean < z5-shard!
+      const overviewPos = visibleIds.indexOf(overviewTileId);
+      const oceanLeafPos = visibleIds.indexOf(oceanLeafId);
+      const oceanCoastPos = visibleIds.indexOf(oceanCoastId);
       const shardPos = visibleIds.indexOf(shardWaterId);
-      expect(visibleIds.indexOf(oceanLeafId)).toBeGreaterThanOrEqual(0);
-      expect(visibleIds.indexOf(oceanCoastId)).toBeGreaterThanOrEqual(0);
-      expect(visibleIds.indexOf(oceanLeafId)).toBeLessThan(shardPos);
-      expect(visibleIds.indexOf(oceanCoastId)).toBeLessThan(shardPos);
+      expect(overviewPos).toBe(0);
+      expect(oceanLeafPos).toBeGreaterThan(overviewPos);
+      expect(oceanCoastPos).toBeGreaterThan(overviewPos);
+      expect(oceanLeafPos).toBeLessThan(shardPos);
+      expect(oceanCoastPos).toBeLessThan(shardPos);
 
       // Every visible tile has a valid uploaded clip polygon bound.
       for (const id of visibleIds) {
         expect(clips.has(gpuTiles.get(id)!.clip!)).toBe(true);
       }
 
-      // Toggling global Water OFF hides both ocean and shard water tiles!
+      // Toggling global Water OFF hides overview water, ocean, and shard water tiles!
       map.setLayers(["land", "buildings", "roads"] as MapLayer[]);
       const afterOff = (map as any).renderFrame() as CompositionStats;
       expect(afterOff.tiles).toBe(0);
       expect(visibleIds).toHaveLength(0);
     } finally {
       map?.destroy();
+      overviewReader.dispose();
       oceanReader.dispose();
       shardReader.dispose();
       if (origDocument === undefined) delete (globalThis as any).document;

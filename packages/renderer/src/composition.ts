@@ -458,8 +458,9 @@ export class CompositionMap extends BaseMap implements WorkspaceMap {
     const view = cameraBounds(camera);
     const tileViewBounds =
       heightPadding > 0 ? cameraBounds(camera, heightPadding) : view;
+    const overviewVisibleIds: number[] = [];
     const oceanVisibleIds: number[] = [];
-    const otherVisibleIds: number[] = [];
+    const detailedVisibleIds: number[] = [];
     const stats: CompositionStats = {
       zoom: this.zoom,
       tiles: 0,
@@ -517,7 +518,9 @@ export class CompositionMap extends BaseMap implements WorkspaceMap {
       });
       const targetVisibleIds = isOceanBasemap(s.source.manifest)
         ? oceanVisibleIds
-        : otherVisibleIds;
+        : s.source.manifest.maxZoom <= 6
+          ? overviewVisibleIds
+          : detailedVisibleIds;
       for (const k of s.shown) {
         const clip = s.clips.get(tileLayer(k)!);
         const tileId = this.getTileId(s.prefix + k);
@@ -573,11 +576,14 @@ export class CompositionMap extends BaseMap implements WorkspaceMap {
         stats.sources++;
     }
 
-    // Draw standalone ocean-basemap tiles BEFORE non-ocean shard tiles so
-    // PASS_WATER_AREA places WATER_OCEAN underneath inland rivers, lakes, and harbors.
-    const visibleIds = oceanVisibleIds.length
-      ? [...oceanVisibleIds, ...otherVisibleIds]
-      : otherVisibleIds;
+    // Draw in strict 3-tier order so PASS_WATER_AREA composites cleanly without
+    // seams: low-zoom overviews (maxZoom <= 6) first, standalone ocean-basemap
+    // archives second (crisp z14 coastlines over coarse z6 overview ocean), and
+    // detailed regional/z5 shards last (inland rivers, lakes, harbors on top).
+    const visibleIds =
+      overviewVisibleIds.length || oceanVisibleIds.length
+        ? [...overviewVisibleIds, ...oceanVisibleIds, ...detailedVisibleIds]
+        : detailedVisibleIds;
     this.renderer.set_visible_ids(new Uint32Array(visibleIds));
     const drawStart = performance.now();
     stats.triangles = this.renderer.render(
