@@ -420,8 +420,9 @@ const json = (data: unknown, status = 200) =>
 export class Federation {
   onChange?: (reason: string, immediate?: boolean) => void;
   private peers: Peer[] = [];
-  private community: CommunityRelayConfig = { enabled: false, relays: [] };
+  private community: CommunityRelayConfig = { enabled: true, relays: [] };
   private communityEntries = new Map<string, CommunityEntry>();
+  private hasScannedCommunity = false;
   private freeDiskBytes?: number;
   private acquisitions!: Acquisitions;
   private entries = new Map<string, Entry>();
@@ -474,7 +475,7 @@ export class Federation {
           join(directory, "community-relays.json"),
         ).json()) as Partial<CommunityRelayConfig>;
         f.community = {
-          enabled: saved?.enabled === true,
+          enabled: saved?.enabled !== false,
           relays: Array.isArray(saved?.relays)
             ? saved.relays
                 .filter((r): r is string => typeof r === "string")
@@ -482,7 +483,7 @@ export class Federation {
             : [],
         };
       } catch {
-        f.community = { enabled: false, relays: [] };
+        f.community = { enabled: true, relays: [] };
       }
     }
     f.freeDiskBytes = (
@@ -972,6 +973,7 @@ export class Federation {
       this.entries = nextEntries;
       this.readers = nextReaders;
       this.communityEntries = this.community.enabled ? nextCommunity : new Map();
+      if (this.community.enabled) this.hasScannedCommunity = true;
       this.freeDiskBytes = (
         await readStorage(this.options.storageDir ?? this.directory).catch(
           () => undefined,
@@ -1863,7 +1865,11 @@ export class Federation {
         const netAction = url.pathname.slice("/admin/network".length);
         if (request.method === "GET" && netAction === "/coverage") {
           const family = url.searchParams.get("family") ?? "all";
-          if (url.searchParams.get("refresh") === "1") {
+          const needsInitialScan =
+            this.community.enabled &&
+            !this.hasScannedCommunity &&
+            this.effectiveCommunityRelays().length > 0;
+          if (url.searchParams.get("refresh") === "1" || needsInitialScan) {
             if (!this.inspecting) this.refresh();
             await this.settled();
           }

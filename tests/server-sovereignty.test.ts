@@ -989,10 +989,10 @@ test("POST /admin/federation/contribute plans a 90 GB volunteer budget with free
     );
 
   try {
-    // Initial view exposes community defaults & freeDiskBytes.
+    // Initial view exposes community defaults (always-on by default) & freeDiskBytes.
     const initialView = await (await call("")).json();
     expect(initialView.community).toEqual({
-      enabled: false,
+      enabled: true,
       relays: [relay.url],
       count: 0,
     });

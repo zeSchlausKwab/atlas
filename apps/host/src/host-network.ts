@@ -276,9 +276,6 @@ export function createNetworkController(options: {
   const planStatusEl = document.getElementById("net-plan-status");
 
   const communityPillEl = document.getElementById("net-community-pill");
-  const communityToggleEl = document.getElementById(
-    "net-community-toggle",
-  ) as HTMLInputElement | null;
   const communityStatusEl = document.getElementById("net-community-status");
   const peersForm = document.getElementById(
     "net-peers-form",
@@ -297,26 +294,24 @@ export function createNetworkController(options: {
 
   function renderFederationDiscovery(fed: FederationSummaryResponse) {
     const comm = fed.community;
-    const enabled = Boolean(comm?.enabled);
+    const enabled = comm?.enabled !== false;
     const relays = comm?.relays ?? [];
     const count = comm?.count ?? 0;
-    if (communityToggleEl) {
-      communityToggleEl.checked = enabled;
-    }
+    const active = enabled && relays.length > 0;
     if (communityPillEl) {
-      communityPillEl.className = enabled ? "hc-pill hc-pill-ok" : "hc-pill";
+      communityPillEl.className = active ? "hc-pill hc-pill-ok" : "hc-pill";
       setText(
         communityPillEl,
-        enabled
-          ? `Nostr scan: On (${count})`
-          : "Nostr scan: Off",
+        active
+          ? `Nostr: ${count} ${count === 1 ? "offer" : "offers"} (${relays.length} ${relays.length === 1 ? "relay" : "relays"})`
+          : "Nostr: No relays configured",
       );
     }
     setText(
       communityStatusEl,
-      enabled
-        ? `Scanning ${relays.length} ${relays.length === 1 ? "relay" : "relays"}${relays.length ? ` (${relays.map((r) => r.replace(/^wss?:\/\//, "").replace(/\/$/, "")).join(", ")})` : ""} · ${count} community ${count === 1 ? "offer" : "offers"} discovered.`
-        : `Off · Turn on to scan ${relays.length || "configured"} Nostr ${relays.length === 1 ? "relay" : "relays"} for remote Atlas shard announcements.`,
+      active
+        ? `Always-on discovery across ${relays.length} ${relays.length === 1 ? "relay" : "relays"} (${relays.map((r) => r.replace(/^wss?:\/\//, "").replace(/\/$/, "")).join(", ")}) · ${count} remote ${count === 1 ? "offer" : "offers"} found. Edit relays in Server & Delivery.`
+        : "No external Nostr discovery relays configured. Add relays in Server & Delivery to discover remote Atlas hosts.",
     );
 
     if (!peersListEl) return;
@@ -584,37 +579,6 @@ export function createNetworkController(options: {
   }
 
   refreshBtn?.addEventListener("click", () => void refresh(true));
-
-  communityToggleEl?.addEventListener("change", async () => {
-    const enabled = communityToggleEl.checked;
-    communityToggleEl.disabled = true;
-    setText(
-      communityStatusEl,
-      enabled
-        ? "Enabling Nostr community relay scanning and refreshing coverage…"
-        : "Disabling community Nostr relay scanning…",
-    );
-    try {
-      const fed = await apiPost<FederationSummaryResponse>(
-        "/admin/federation/community-relays",
-        { enabled },
-      );
-      renderFederationDiscovery(fed);
-      await refresh(enabled);
-      reportHostNotice(
-        enabled
-          ? "Community Nostr relay scanning enabled."
-          : "Community Nostr relay scanning disabled.",
-        "Network Discovery",
-      );
-    } catch (err) {
-      communityToggleEl.checked = !enabled;
-      setText(communityStatusEl, String(err));
-      reportHostError(err, "Community relay scan");
-    } finally {
-      communityToggleEl.disabled = false;
-    }
-  });
 
   peersForm?.addEventListener("submit", async (event) => {
     event.preventDefault();

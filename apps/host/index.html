@@ -1109,13 +1109,12 @@
                 <small class="hc-muted">Inhabited z5 land cells</small>
               </div>
               <div class="hc-impact-actions">
-                <a
-                  href="#net-discovery-card"
+                <span
                   id="net-community-pill"
                   class="hc-pill"
                 >
-                  Nostr scan: Off
-                </a>
+                  Nostr relays: Scanning…
+                </span>
                 <button
                   id="net-refresh-btn"
                   class="hc-btn hc-btn-secondary hc-btn-sm"
@@ -1307,7 +1306,7 @@
               <p id="net-plan-status" class="hc-muted hc-text-sm" role="status"></p>
             </section>
 
-            <!-- Network Discovery: Community Nostr Relay Scanning & Trusted Peers -->
+            <!-- Network Discovery: Nostr Relays Status & Trusted Peers -->
             <section
               id="net-discovery-card"
               class="hc-card"
@@ -1316,21 +1315,11 @@
               <div class="hc-card-head">
                 <div>
                   <p class="hc-eyebrow">NETWORK DISCOVERY · NOSTR &amp; PEERS</p>
-                  <h2 id="net-discovery-heading">Community Relay Scan &amp; Trusted Peers</h2>
-                  <p class="hc-muted hc-text-sm">
-                    Discover remote Atlas hosts publishing <code>kind:30064</code> / <code>kind:30065</code> offers on shared Nostr relays or connect directly to trusted peer URLs.
+                  <h2 id="net-discovery-heading">Nostr Discovery &amp; Trusted Peers</h2>
+                  <p id="net-community-status" class="hc-muted hc-text-sm" role="status">
+                    Scanning configured Nostr relays for Atlas shard announcements…
                   </p>
                 </div>
-              </div>
-
-              <div class="hc-stack-sm">
-                <label class="hc-check-compact">
-                  <input id="net-community-toggle" type="checkbox" />
-                  <span>Scan configured Nostr relays for community Atlas shards</span>
-                </label>
-                <p id="net-community-status" class="hc-muted hc-text-sm" role="status">
-                  Checking community relay scan status…
-                </p>
               </div>
 
               <form id="net-peers-form" class="hc-stack-sm" novalidate>
