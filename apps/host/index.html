@@ -1109,6 +1109,13 @@
                 <small class="hc-muted">Inhabited z5 land cells</small>
               </div>
               <div class="hc-impact-actions">
+                <a
+                  href="#net-discovery-card"
+                  id="net-community-pill"
+                  class="hc-pill"
+                >
+                  Nostr scan: Off
+                </a>
                 <button
                   id="net-refresh-btn"
                   class="hc-btn hc-btn-secondary hc-btn-sm"
@@ -1298,6 +1305,91 @@
                 <ul id="net-plan-list" class="hc-plan-list"></ul>
               </div>
               <p id="net-plan-status" class="hc-muted hc-text-sm" role="status"></p>
+            </section>
+
+            <!-- Network Discovery: Community Nostr Relay Scanning & Trusted Peers -->
+            <section
+              id="net-discovery-card"
+              class="hc-card"
+              aria-labelledby="net-discovery-heading"
+            >
+              <div class="hc-card-head">
+                <div>
+                  <p class="hc-eyebrow">NETWORK DISCOVERY · NOSTR &amp; PEERS</p>
+                  <h2 id="net-discovery-heading">Community Relay Scan &amp; Trusted Peers</h2>
+                  <p class="hc-muted hc-text-sm">
+                    Discover remote Atlas hosts publishing <code>kind:30064</code> / <code>kind:30065</code> offers on shared Nostr relays or connect directly to trusted peer URLs.
+                  </p>
+                </div>
+              </div>
+
+              <div class="hc-stack-sm">
+                <label class="hc-check-compact">
+                  <input id="net-community-toggle" type="checkbox" />
+                  <span>Scan configured Nostr relays for community Atlas shards</span>
+                </label>
+                <p id="net-community-status" class="hc-muted hc-text-sm" role="status">
+                  Checking community relay scan status…
+                </p>
+              </div>
+
+              <form id="net-peers-form" class="hc-stack-sm" novalidate>
+                <div class="hc-grid-2">
+                  <div class="hc-field">
+                    <label for="net-peer-url">Trusted peer URL</label>
+                    <span id="net-peer-url-hint" class="hc-hint">
+                      Public <code>https://</code> Atlas host or <code>wss://</code> relay URL.
+                    </span>
+                    <input
+                      id="net-peer-url"
+                      name="url"
+                      type="url"
+                      required
+                      placeholder="https://atlas.example.com"
+                      aria-invalid="false"
+                      aria-describedby="net-peer-url-hint"
+                      data-error="net-peer-url-error"
+                    />
+                    <div id="net-peer-url-error" class="error-msg">
+                      <span role="img" aria-label="Error">⚠</span> Enter a valid <code>https://</code>, <code>http://</code>, or <code>wss://</code> peer URL.
+                    </div>
+                  </div>
+
+                  <div class="hc-field">
+                    <label for="net-peer-pubkey">Pinned publisher pubkey (optional)</label>
+                    <span id="net-peer-pubkey-hint" class="hc-hint">
+                      Optional 64-character hex pubkey to verify peer identity.
+                    </span>
+                    <input
+                      id="net-peer-pubkey"
+                      name="pubkey"
+                      type="text"
+                      pattern="^$|^[a-fA-F0-9]{64}$"
+                      placeholder="64-hex pubkey (optional)"
+                      autocomplete="off"
+                      aria-invalid="false"
+                      aria-describedby="net-peer-pubkey-hint"
+                      data-error="net-peer-pubkey-error"
+                    />
+                    <div id="net-peer-pubkey-error" class="error-msg">
+                      <span role="img" aria-label="Error">⚠</span> Leave blank or enter a 64-character hexadecimal pubkey.
+                    </div>
+                  </div>
+                </div>
+
+                <div class="hc-row">
+                  <button
+                    id="net-peer-add-btn"
+                    class="hc-btn hc-btn-secondary hc-btn-sm"
+                    type="submit"
+                  >
+                    Add Trusted Peer
+                  </button>
+                  <span id="net-peers-status" class="hc-muted hc-text-sm" role="status"></span>
+                </div>
+              </form>
+
+              <div id="net-peers-list" class="hc-stack-sm"></div>
             </section>
           </div>
         </section>

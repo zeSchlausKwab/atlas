@@ -214,6 +214,23 @@ export interface UpdateRelaysResponse {
   announcements?: AnnouncementsResponse;
 }
 
+export interface FederationPeerRecord {
+  url: string;
+  pubkey?: string;
+  addedAt?: string;
+  error?: string;
+}
+
+export interface FederationSummaryResponse {
+  peers: FederationPeerRecord[];
+  community?: {
+    enabled: boolean;
+    relays: string[];
+    count: number;
+  };
+  status?: string;
+}
+
 export interface CoverageHoster {
   pubkeyHex: string;
   npub: string;

@@ -1,10 +1,12 @@
 import {
   apiJson,
+  apiPost,
   createEl,
   safeHttpUrl,
   truncateNpub,
   type ContributePlanResponse,
   type CoverageCell,
+  type FederationSummaryResponse,
   type NetworkCoverageResponse,
 } from "./host-api";
 import { storageSize } from "./host-budget";
@@ -273,6 +275,100 @@ export function createNetworkController(options: {
   ) as HTMLButtonElement | null;
   const planStatusEl = document.getElementById("net-plan-status");
 
+  const communityPillEl = document.getElementById("net-community-pill");
+  const communityToggleEl = document.getElementById(
+    "net-community-toggle",
+  ) as HTMLInputElement | null;
+  const communityStatusEl = document.getElementById("net-community-status");
+  const peersForm = document.getElementById(
+    "net-peers-form",
+  ) as HTMLFormElement | null;
+  const peerUrlInput = document.getElementById(
+    "net-peer-url",
+  ) as HTMLInputElement | null;
+  const peerPubkeyInput = document.getElementById(
+    "net-peer-pubkey",
+  ) as HTMLInputElement | null;
+  const peerAddBtn = document.getElementById(
+    "net-peer-add-btn",
+  ) as HTMLButtonElement | null;
+  const peersStatusEl = document.getElementById("net-peers-status");
+  const peersListEl = document.getElementById("net-peers-list");
+
+  function renderFederationDiscovery(fed: FederationSummaryResponse) {
+    const comm = fed.community;
+    const enabled = Boolean(comm?.enabled);
+    const relays = comm?.relays ?? [];
+    const count = comm?.count ?? 0;
+    if (communityToggleEl) {
+      communityToggleEl.checked = enabled;
+    }
+    if (communityPillEl) {
+      communityPillEl.className = enabled ? "hc-pill hc-pill-ok" : "hc-pill";
+      setText(
+        communityPillEl,
+        enabled
+          ? `Nostr scan: On (${count})`
+          : "Nostr scan: Off",
+      );
+    }
+    setText(
+      communityStatusEl,
+      enabled
+        ? `Scanning ${relays.length} ${relays.length === 1 ? "relay" : "relays"}${relays.length ? ` (${relays.map((r) => r.replace(/^wss?:\/\//, "").replace(/\/$/, "")).join(", ")})` : ""} · ${count} community ${count === 1 ? "offer" : "offers"} discovered.`
+        : `Off · Turn on to scan ${relays.length || "configured"} Nostr ${relays.length === 1 ? "relay" : "relays"} for remote Atlas shard announcements.`,
+    );
+
+    if (!peersListEl) return;
+    peersListEl.replaceChildren();
+    const peers = fed.peers ?? [];
+    if (!peers.length) {
+      peersListEl.append(
+        createEl(
+          "p",
+          "No pinned trusted peers yet. Add a public Atlas host URL above to mirror shards directly.",
+          "hc-muted hc-text-sm",
+        ),
+      );
+      return;
+    }
+    for (const p of peers) {
+      const row = createEl("div", undefined, "hc-hoster-row");
+      const info = createEl("div", undefined, "hc-hoster-info");
+      info.append(createEl("strong", p.url));
+      const meta = [
+        p.pubkey ? `pubkey ${p.pubkey.slice(0, 12)}…` : "auto-verified pubkey",
+        p.error ? `Error: ${p.error}` : "Connected",
+      ].join(" · ");
+      info.append(createEl("span", meta, "hc-muted hc-text-sm"));
+      const removeBtn = createEl(
+        "button",
+        "Remove",
+        "hc-btn hc-btn-ghost hc-btn-sm",
+      );
+      removeBtn.type = "button";
+      removeBtn.onclick = async () => {
+        removeBtn.disabled = true;
+        setText(peersStatusEl, `Removing ${p.url}…`);
+        try {
+          const updated = await apiPost<FederationSummaryResponse>(
+            "/admin/federation/remove-peer",
+            { url: p.url, ...(p.pubkey ? { pubkey: p.pubkey } : {}) },
+          );
+          renderFederationDiscovery(updated);
+          setText(peersStatusEl, `Removed ${p.url}.`);
+          await refresh(true);
+        } catch (err) {
+          setText(peersStatusEl, String(err));
+          reportHostError(err, "Remove peer");
+          removeBtn.disabled = false;
+        }
+      };
+      row.append(info, removeBtn);
+      peersListEl.append(row);
+    }
+  }
+
   function renderImpact(data: NetworkCoverageResponse) {
     const s = data.summary;
     setText(
@@ -438,16 +534,19 @@ export function createNetworkController(options: {
     heatmapContainer.replaceChildren(svg);
   }
 
-  async function refresh() {
+  async function refresh(forceScan = false) {
     if (loading) return;
     loading = true;
     if (refreshBtn) refreshBtn.disabled = true;
     try {
-      const data = await apiJson<NetworkCoverageResponse>(
-        `/admin/network/coverage?family=${encodeURIComponent(activeFamily)}`,
-      );
+      const coverageUrl = `/admin/network/coverage?family=${encodeURIComponent(activeFamily)}${forceScan ? "&refresh=1" : ""}`;
+      const [data, fed] = await Promise.all([
+        apiJson<NetworkCoverageResponse>(coverageUrl),
+        apiJson<FederationSummaryResponse>("/admin/federation").catch(() => null),
+      ]);
       coverage = data;
       renderImpact(data);
+      if (fed) renderFederationDiscovery(fed);
       if (selectedShard) {
         const updated =
           data.cells.find((c) => c.shard === selectedShard) ?? null;
@@ -480,11 +579,74 @@ export function createNetworkController(options: {
       for (const other of familyButtons) {
         other.setAttribute("aria-pressed", String(other === btn));
       }
-      void refresh();
+      void refresh(false);
     });
   }
 
-  refreshBtn?.addEventListener("click", () => void refresh());
+  refreshBtn?.addEventListener("click", () => void refresh(true));
+
+  communityToggleEl?.addEventListener("change", async () => {
+    const enabled = communityToggleEl.checked;
+    communityToggleEl.disabled = true;
+    setText(
+      communityStatusEl,
+      enabled
+        ? "Enabling Nostr community relay scanning and refreshing coverage…"
+        : "Disabling community Nostr relay scanning…",
+    );
+    try {
+      const fed = await apiPost<FederationSummaryResponse>(
+        "/admin/federation/community-relays",
+        { enabled },
+      );
+      renderFederationDiscovery(fed);
+      await refresh(enabled);
+      reportHostNotice(
+        enabled
+          ? "Community Nostr relay scanning enabled."
+          : "Community Nostr relay scanning disabled.",
+        "Network Discovery",
+      );
+    } catch (err) {
+      communityToggleEl.checked = !enabled;
+      setText(communityStatusEl, String(err));
+      reportHostError(err, "Community relay scan");
+    } finally {
+      communityToggleEl.disabled = false;
+    }
+  });
+
+  peersForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!options.validation.validateForm(peersForm)) return;
+    const url = peerUrlInput?.value.trim() ?? "";
+    const pubkey = peerPubkeyInput?.value.trim() ?? "";
+    if (peerAddBtn) peerAddBtn.disabled = true;
+    setText(peersStatusEl, `Connecting to ${url}…`);
+    try {
+      const fed = await apiPost<FederationSummaryResponse>(
+        "/admin/federation/peer",
+        { url, ...(pubkey ? { pubkey } : {}) },
+      );
+      if (peerUrlInput) {
+        peerUrlInput.value = "";
+        options.validation.syncControl(peerUrlInput, false);
+      }
+      if (peerPubkeyInput) {
+        peerPubkeyInput.value = "";
+        options.validation.syncControl(peerPubkeyInput, false);
+      }
+      renderFederationDiscovery(fed);
+      setText(peersStatusEl, `Added trusted peer ${url}.`);
+      reportHostNotice(`Added trusted peer ${url}.`, "Trusted Peers");
+      await refresh(true);
+    } catch (err) {
+      setText(peersStatusEl, String(err));
+      reportHostError(err, "Add trusted peer");
+    } finally {
+      if (peerAddBtn) peerAddBtn.disabled = false;
+    }
+  });
 
   // Budget preset chips
   for (const chip of budgetChips) {

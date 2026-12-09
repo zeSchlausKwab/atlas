@@ -1000,4 +1000,16 @@ describe("Security sanitization, helpers, and clean host bundle", () => {
     expect(css).toContain("100svh");
     expect(css).toContain("light-dark(");
   });
+
+  test("Network & Contribute discovery card and Server relays form expose accessible controls", async () => {
+    const html = await readFile(join(REPO_ROOT, "apps/host/index.html"), "utf8");
+    expect(html).toContain('id="net-discovery-card"');
+    expect(html).toContain('id="net-community-toggle"');
+    expect(html).toContain('id="net-peers-form"');
+    expect(html).toContain('id="net-peer-url"');
+    expect(html).toContain('data-error="net-peer-url-error"');
+    expect(html).toContain('id="srv-relays-form"');
+    expect(html).toContain('id="srv-relays-input"');
+    expect(html).toContain('data-error="srv-relays-error"');
+  });
 });

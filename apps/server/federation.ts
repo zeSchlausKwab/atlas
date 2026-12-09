@@ -1863,6 +1863,10 @@ export class Federation {
         const netAction = url.pathname.slice("/admin/network".length);
         if (request.method === "GET" && netAction === "/coverage") {
           const family = url.searchParams.get("family") ?? "all";
+          if (url.searchParams.get("refresh") === "1") {
+            if (!this.inspecting) this.refresh();
+            await this.settled();
+          }
           return json(await this.networkCoverage(family));
         }
         if (request.method === "POST" && netAction === "/contribute-plan") {
