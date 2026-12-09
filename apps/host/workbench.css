@@ -576,6 +576,10 @@ code {
   color: var(--muted);
 }
 
+.hc-eyebrow-inline {
+  margin: 0;
+}
+
 .hc-muted {
   color: var(--muted);
   margin: 0;
@@ -1149,6 +1153,51 @@ code {
   gap: 12px;
 }
 
+/* Monthly Canonical PBF Basecase status strip (Create tab) */
+.hc-canonical-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 11px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+}
+
+.hc-canonical-strip[data-state="cached"] {
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+}
+
+.hc-canonical-strip[data-state="missing"] {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+
+.hc-canonical-strip[data-state="regional"] {
+  border-color: var(--info-border);
+  background: var(--info-bg);
+}
+
+.hc-canonical-strip-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 300px;
+}
+
+.hc-canonical-strip-main .hc-pill {
+  white-space: normal;
+  line-height: 1.35;
+}
+
+.hc-canonical-strip-actions {
+  flex: none;
+}
+
 .hc-map-canvas {
   width: 100%;
   height: 360px;
@@ -1678,6 +1727,45 @@ code {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.hc-canonical-active {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hc-canonical-active[data-pinned="true"] {
+  border-color: var(--ok-border);
+}
+
+.hc-canonical-meta-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px 14px;
+  font-size: 12.5px;
+}
+
+.hc-canonical-meta-grid > div {
+  min-width: 0;
+}
+
+.hc-canonical-meta-grid dt {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.hc-canonical-meta-grid dd {
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
 }
 
 .hc-disk-gauge {

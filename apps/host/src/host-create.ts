@@ -16,6 +16,12 @@ import {
   apiJson,
   copyToClipboard,
   createEl,
+  fetchCanonicalSnapshot,
+  getCanonicalSnapshotCache,
+  onCanonicalSnapshotChange,
+  publishLocalSources,
+  type CachedSourceSummary,
+  type CanonicalSnapshotAdminResponse,
   type CoverageCell,
   type NetworkCoverageResponse,
   type PreparationsPayload,
@@ -37,6 +43,7 @@ import {
   buildGtfsImportCommand,
   buildPoiImportCommand,
   describeCanonicalZ5Shard,
+  shortHash,
 } from "./host-v4-helpers";
 import type { ValidationController } from "./host-validation";
 
@@ -108,6 +115,154 @@ const OCEAN_SCOPE_META: Record<
 
 export type SourceMode = "compile" | "mirror";
 type AreaPickMode = "shard" | "rect" | "polygon";
+
+export interface CreateCanonicalBannerState {
+  visible: boolean;
+  state: "unpinned" | "cached" | "missing" | "regional";
+  pillText: string;
+  pillClass: string;
+  pillHidden: boolean;
+  regionalBadgeText?: string;
+  note: string;
+  showDownloadButton: boolean;
+  showUseBasecaseButton: boolean;
+  showConfigureLink: boolean;
+  canonicalSourceId?: string;
+  revision?: string;
+}
+
+export function resolveCreateCanonicalState(args: {
+  activeTemplate: CreateTemplateId;
+  sourceMode: SourceMode;
+  snapshot: CanonicalSnapshotAdminResponse | null;
+  selectedSourceValue: string;
+  cachedSources: readonly CachedSourceSummary[];
+  userExplicitlyPickedSource: boolean;
+}): CreateCanonicalBannerState {
+  const visible =
+    args.sourceMode === "compile" &&
+    args.activeTemplate !== "optional-upload" &&
+    args.activeTemplate !== "world-ocean";
+
+  if (!visible) {
+    return {
+      visible: false,
+      state: "unpinned",
+      pillText: "",
+      pillClass: "hc-pill",
+      pillHidden: true,
+      note: "",
+      showDownloadButton: false,
+      showUseBasecaseButton: false,
+      showConfigureLink: false,
+    };
+  }
+
+  const active = args.snapshot?.active ?? null;
+  if (!active) {
+    return {
+      visible: true,
+      state: "unpinned",
+      pillText: "No monthly basecase pinned",
+      pillClass: "hc-pill",
+      pillHidden: false,
+      note: "Pin or publish a kind:30066 monthly PBF snapshot in Server & Delivery so independent builders produce compatible z5 Merkle roots.",
+      showDownloadButton: false,
+      showUseBasecaseButton: false,
+      showConfigureLink: true,
+    };
+  }
+
+  const revision = active.content.revision;
+  const expectedSha = active.content.planet.sha256.toLowerCase();
+  const matchedBySha = args.cachedSources.find(
+    (s) => s.sha256?.toLowerCase() === expectedSha,
+  );
+  const canonicalSourceId =
+    (args.snapshot?.canonicalCached ? args.snapshot.cachedSourceId : undefined) ??
+    matchedBySha?.id;
+  const isCanonicalCached = Boolean(
+    args.snapshot?.canonicalCached || canonicalSourceId,
+  );
+
+  const selectedCachedId = args.selectedSourceValue.startsWith("cached:")
+    ? args.selectedSourceValue.slice("cached:".length)
+    : undefined;
+  const selectedSource = selectedCachedId
+    ? args.cachedSources.find((s) => s.id === selectedCachedId)
+    : undefined;
+  const selectedMatchesCanonical = Boolean(
+    isCanonicalCached &&
+      ((canonicalSourceId && selectedCachedId === canonicalSourceId) ||
+        (selectedSource?.sha256 &&
+          selectedSource.sha256.toLowerCase() === expectedSha)),
+  );
+
+  if (isCanonicalCached && selectedMatchesCanonical) {
+    const labelSuffix = active.content.planet.sourceLabel
+      ? ` · ${active.content.planet.sourceLabel}`
+      : "";
+    return {
+      visible: true,
+      state: "cached",
+      pillText: `Monthly Basecase ${revision} · Cached locally (compatible Merkle roots)`,
+      pillClass: "hc-pill hc-pill-ok",
+      pillHidden: false,
+      note: `Using verified canonical PBF (SHA-256 ${shortHash(expectedSha, 10, 6)}${labelSuffix}) as default build source.`,
+      showDownloadButton: false,
+      showUseBasecaseButton: false,
+      showConfigureLink: false,
+      canonicalSourceId,
+      revision,
+    };
+  }
+
+  if (isCanonicalCached && !selectedMatchesCanonical) {
+    return {
+      visible: true,
+      state: "regional",
+      pillText: `Monthly Basecase ${revision} · Cached locally (compatible Merkle roots)`,
+      pillClass: "hc-pill hc-pill-ok",
+      pillHidden: true,
+      regionalBadgeText: `Regional extract — visually composable; Merkle roots & border seams differ from ${revision} basecase`,
+      note: `Cached ${revision} canonical PBF is ready locally whenever you want cross-builder identical Merkle roots.`,
+      showDownloadButton: false,
+      showUseBasecaseButton: Boolean(canonicalSourceId),
+      showConfigureLink: false,
+      canonicalSourceId,
+      revision,
+    };
+  }
+
+  if (args.userExplicitlyPickedSource || Boolean(selectedCachedId)) {
+    return {
+      visible: true,
+      state: "regional",
+      pillText: `Monthly Basecase ${revision} not cached locally`,
+      pillClass: "hc-pill hc-pill-warn",
+      pillHidden: false,
+      regionalBadgeText: `Regional extract — visually composable; Merkle roots & border seams differ from ${revision} basecase`,
+      note: `Download the ${revision} canonical PBF (SHA-256 ${shortHash(expectedSha, 10, 6)}) to match cross-builder Merkle roots.`,
+      showDownloadButton: true,
+      showUseBasecaseButton: false,
+      showConfigureLink: false,
+      revision,
+    };
+  }
+
+  return {
+    visible: true,
+    state: "missing",
+    pillText: `Monthly Basecase ${revision} not cached locally`,
+    pillClass: "hc-pill hc-pill-warn",
+    pillHidden: false,
+    note: "Selecting a regional Geofabrik PBF is still visually composable over the same basemap; Merkle roots will differ from the monthly basecase.",
+    showDownloadButton: true,
+    showUseBasecaseButton: false,
+    showConfigureLink: false,
+    revision,
+  };
+}
 
 const LAND_SUMMARY = z5LandMaskSummary();
 const CONTINENT_LABELS: Record<string, string> = {
@@ -372,7 +527,11 @@ export function createBuilderController(options: {
   let preview: HostPreview | undefined;
   let previewInitialized = false;
   let coverageData: NetworkCoverageResponse | null = null;
-  let cachedSources: NonNullable<PreparationsPayload["cachedSources"]> = [];
+  let cachedSources: CachedSourceSummary[] = [];
+  let canonicalSnapshot: CanonicalSnapshotAdminResponse | null =
+    getCanonicalSnapshotCache();
+  let userExplicitlyPickedSource = false;
+  let lastCachedSourceSignature = "";
   let sourcePlanInspect: { id: string; name: string; bytes: number } | null =
     null;
 
@@ -415,6 +574,15 @@ export function createBuilderController(options: {
   );
   const mirrorCountEl = document.getElementById("create-mirror-count");
   const mirrorPeersEl = document.getElementById("create-mirror-peers");
+  const canonicalStripEl = document.getElementById("create-canonical-strip");
+  const canonicalPillEl = document.getElementById("create-canonical-pill");
+  const canonicalRegionalBadgeEl = document.getElementById(
+    "create-canonical-regional-badge",
+  );
+  const canonicalNoteEl = document.getElementById("create-canonical-note");
+  const canonicalActionsEl = document.getElementById(
+    "create-canonical-actions",
+  );
 
   const mapNameInput = document.getElementById(
     "create-map-name",
@@ -527,6 +695,187 @@ export function createBuilderController(options: {
     }
   }
 
+  function resolveCanonicalSourceId(): string | undefined {
+    const active = canonicalSnapshot?.active;
+    if (!active) return undefined;
+    if (canonicalSnapshot?.canonicalCached && canonicalSnapshot.cachedSourceId) {
+      return canonicalSnapshot.cachedSourceId;
+    }
+    const expectedSha = active.content.planet.sha256.toLowerCase();
+    return cachedSources.find((s) => s.sha256?.toLowerCase() === expectedSha)
+      ?.id;
+  }
+
+  function rebuildSourceSelectOptions() {
+    if (!sourceSelect) return;
+    const prev = sourceSelect.value;
+    const active = canonicalSnapshot?.active ?? null;
+    const canonicalId = resolveCanonicalSourceId();
+    const revision = active?.content.revision;
+
+    sourceSelect.replaceChildren();
+    const sorted = [...cachedSources].sort((a, b) => {
+      if (canonicalId) {
+        const aCanon = Number(a.id === canonicalId);
+        const bCanon = Number(b.id === canonicalId);
+        if (aCanon !== bCanon) return bCanon - aCanon;
+      }
+      return Number(b.kind === "planet") - Number(a.kind === "planet");
+    });
+
+    const addedIds = new Set<string>();
+    for (const s of sorted) {
+      addedIds.add(s.id);
+      const isCanon = Boolean(canonicalId && s.id === canonicalId);
+      const tag = isCanon && revision ? `canonical ${revision}` : "cached PBF";
+      sourceSelect.add(
+        new Option(`${s.name} · ${storageSize(s.bytes)} (${tag})`, `cached:${s.id}`),
+      );
+    }
+
+    if (canonicalId && !addedIds.has(canonicalId)) {
+      const label = active?.content.planet.sourceLabel || "Canonical Planet PBF";
+      sourceSelect.add(
+        new Option(
+          `${label} (canonical ${revision ?? "monthly"})`,
+          `cached:${canonicalId}`,
+        ),
+      );
+    }
+
+    sourceSelect.add(
+      new Option("Auto-select covering Geofabrik PBF", "geofabrik"),
+    );
+
+    const canonicalOptionValue = canonicalId ? `cached:${canonicalId}` : null;
+    if (
+      canonicalOptionValue &&
+      !userExplicitlyPickedSource &&
+      [...sourceSelect.options].some((o) => o.value === canonicalOptionValue)
+    ) {
+      sourceSelect.value = canonicalOptionValue;
+    } else if ([...sourceSelect.options].some((o) => o.value === prev)) {
+      sourceSelect.value = prev;
+    }
+  }
+
+  function renderCanonicalStrip() {
+    if (!canonicalStripEl) return;
+    const state = resolveCreateCanonicalState({
+      activeTemplate,
+      sourceMode,
+      snapshot: canonicalSnapshot,
+      selectedSourceValue: sourceSelect?.value ?? "geofabrik",
+      cachedSources,
+      userExplicitlyPickedSource,
+    });
+
+    canonicalStripEl.hidden = !state.visible;
+    if (!state.visible) return;
+
+    canonicalStripEl.dataset.state = state.state;
+    if (canonicalPillEl) {
+      canonicalPillEl.hidden = state.pillHidden;
+      canonicalPillEl.className = state.pillClass;
+      setText(canonicalPillEl, state.pillText);
+    }
+    if (canonicalRegionalBadgeEl) {
+      canonicalRegionalBadgeEl.hidden = !state.regionalBadgeText;
+      setText(canonicalRegionalBadgeEl, state.regionalBadgeText ?? "");
+    }
+    setText(canonicalNoteEl, state.note);
+
+    if (canonicalActionsEl) {
+      canonicalActionsEl.replaceChildren();
+      if (state.showDownloadButton) {
+        const dlBtn = createEl(
+          "button",
+          "Download Canonical PBF",
+          "hc-btn hc-btn-primary hc-btn-sm",
+        );
+        dlBtn.id = "create-canonical-download-btn";
+        dlBtn.type = "button";
+        dlBtn.onclick = async () => {
+          const planet = canonicalSnapshot?.active?.content.planet;
+          if (!planet) return;
+          dlBtn.disabled = true;
+          dlBtn.textContent = "Starting download…";
+          try {
+            const inspected = await storageRequest("/admin/sources/inspect", {
+              kind: "planet",
+              url: planet.url,
+              sha256: planet.sha256,
+            });
+            await storageRequest("/admin/sources/start", {
+              id: inspected.id,
+              url: planet.url,
+              sha256: planet.sha256,
+            });
+            reportHostNotice(
+              `Started downloading canonical PBF (${state.revision ?? "monthly"}).`,
+              "Canonical Basecase",
+            );
+            setText(
+              canonicalNoteEl,
+              "Canonical PBF download started. Track progress in Source Files or Activity.",
+            );
+            void refreshSourcesDrawer();
+          } catch (err) {
+            reportHostError(err, "Download Canonical PBF");
+            setText(canonicalNoteEl, String(err));
+          } finally {
+            dlBtn.disabled = false;
+            dlBtn.textContent = "Download Canonical PBF";
+          }
+        };
+        canonicalActionsEl.append(dlBtn);
+      }
+
+      if (state.showUseBasecaseButton && state.canonicalSourceId) {
+        const useBaseBtn = createEl(
+          "button",
+          `Use ${state.revision ?? "Monthly"} Basecase`,
+          "hc-btn hc-btn-secondary hc-btn-sm",
+        );
+        useBaseBtn.id = "create-canonical-use-btn";
+        useBaseBtn.type = "button";
+        useBaseBtn.onclick = () => {
+          userExplicitlyPickedSource = false;
+          if (sourceSelect) {
+            sourceSelect.value = `cached:${state.canonicalSourceId}`;
+          }
+          renderCanonicalStrip();
+        };
+        canonicalActionsEl.append(useBaseBtn);
+      }
+
+      if (state.showConfigureLink) {
+        const cfgBtn = createEl(
+          "button",
+          "Pin or Publish in Server & Delivery",
+          "hc-btn hc-btn-secondary hc-btn-sm",
+        );
+        cfgBtn.id = "create-canonical-configure-btn";
+        cfgBtn.type = "button";
+        cfgBtn.onclick = () => {
+          switchTab("server", "srv-canonical-card");
+        };
+        canonicalActionsEl.append(cfgBtn);
+      }
+    }
+  }
+
+  function applyCanonicalSnapshot(next: CanonicalSnapshotAdminResponse | null) {
+    const prevEventId = canonicalSnapshot?.active?.eventId ?? null;
+    const nextEventId = next?.active?.eventId ?? null;
+    if (prevEventId !== nextEventId) {
+      userExplicitlyPickedSource = false;
+    }
+    canonicalSnapshot = next;
+    rebuildSourceSelectOptions();
+    renderCanonicalStrip();
+  }
+
   function updateOceanSourceStatus() {
     if (!oceanSourceStatusEl) return;
     if (!oceanSourceLoaded) {
@@ -630,6 +979,7 @@ export function createBuilderController(options: {
     }
 
     updateMirrorSummary();
+    renderCanonicalStrip();
     if (isRegional && previewInitialized) {
       requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
     }
@@ -873,6 +1223,15 @@ export function createBuilderController(options: {
   });
   previewProvider?.addEventListener("change", () => {
     void initMapPreview();
+  });
+
+  sourceSelect?.addEventListener("change", () => {
+    const canonicalId = resolveCanonicalSourceId();
+    const isCanonicalSelected = Boolean(
+      canonicalId && sourceSelect.value === `cached:${canonicalId}`,
+    );
+    userExplicitlyPickedSource = !isCanonicalSelected;
+    renderCanonicalStrip();
   });
 
   // Main build/mirror submission
@@ -1345,6 +1704,9 @@ export function createBuilderController(options: {
               useBtn.type = "button";
               useBtn.onclick = () => {
                 if (sourceSelect) sourceSelect.value = `cached:${job.id}`;
+                const canonicalId = resolveCanonicalSourceId();
+                userExplicitlyPickedSource = !(canonicalId && job.id === canonicalId);
+                renderCanonicalStrip();
                 options.sourcesDrawer.close();
               };
               actions.append(useBtn);
@@ -1491,24 +1853,18 @@ export function createBuilderController(options: {
     cachedSources = data.cachedSources ?? [];
     oceanSourceInfo = data.oceanSource ?? null;
     oceanSourceLoaded = true;
+    publishLocalSources({
+      cachedSources,
+      oceanSource: oceanSourceInfo,
+    });
     updateOceanSourceStatus();
-    if (sourceSelect) {
-      const prev = sourceSelect.value;
-      sourceSelect.replaceChildren();
-      const sorted = [...cachedSources].sort(
-        (a, b) => Number(b.kind === "planet") - Number(a.kind === "planet"),
-      );
-      for (const s of sorted) {
-        sourceSelect.add(
-          new Option(`${s.name} · ${storageSize(s.bytes)} (cached PBF)`, `cached:${s.id}`),
-        );
-      }
-      sourceSelect.add(
-        new Option("Auto-select covering Geofabrik PBF", "geofabrik"),
-      );
-      if ([...sourceSelect.options].some((o) => o.value === prev)) {
-        sourceSelect.value = prev;
-      }
+    rebuildSourceSelectOptions();
+    renderCanonicalStrip();
+    const sig = cachedSources.map((s) => `${s.id}:${s.sha256 ?? ""}`).join("|");
+    const sourcesChanged = sig !== lastCachedSourceSignature;
+    lastCachedSourceSignature = sig;
+    if (!canonicalSnapshot || sourcesChanged) {
+      void fetchCanonicalSnapshot({ force: sourcesChanged }).catch(() => null);
     }
     if (data.storage) {
       setText(
@@ -1534,12 +1890,17 @@ export function createBuilderController(options: {
   }
 
   async function ensurePreview() {
+    void fetchCanonicalSnapshot().catch(() => null);
     if (!previewInitialized) {
       await initMapPreview();
     } else {
       requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
     }
   }
+
+  onCanonicalSnapshotChange((next) => {
+    applyCanonicalSnapshot(next);
+  });
 
   initOptionalUploadsAndImporters();
   wireSourcesDrawer();
@@ -1550,6 +1911,7 @@ export function createBuilderController(options: {
   return {
     updateFromPreparations,
     updateFromCoverage,
+    applyCanonicalSnapshot,
     refreshSourcesDrawer,
     preloadShardForCompile,
     ensurePreview,

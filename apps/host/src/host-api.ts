@@ -323,15 +323,19 @@ export interface ScratchStorageResponse {
   }>;
 }
 
+export interface CachedSourceSummary {
+  id: string;
+  name: string;
+  kind: string;
+  bytes: number;
+  sha256?: string;
+  url?: string;
+  lastModified?: string;
+}
+
 export interface PreparationsPayload {
   jobs: PreparationJob[];
-  cachedSources?: Array<{
-    id: string;
-    name: string;
-    kind: string;
-    bytes: number;
-    sha256?: string;
-  }>;
+  cachedSources?: CachedSourceSummary[];
   atlasSources?: Array<{
     id: string;
     manifest: any;
@@ -342,6 +346,115 @@ export interface PreparationsPayload {
   globalSource?: { ready: boolean };
   storage?: { availableBytes: number; totalBytes: number };
   workStorage?: { policy: string; location?: { label: string; kind: string } };
+}
+
+export interface CanonicalPbfSource {
+  url: string;
+  sha256: string;
+  bytes?: number;
+  mirrors?: string[];
+  osmTimestamp?: string;
+  sourceLabel?: string;
+}
+
+export interface CanonicalOceanSource {
+  url: string;
+  sha256: string;
+  bytes?: number;
+}
+
+export interface CanonicalCompilerPin {
+  formatVersion: 4;
+  tileCodec: "TIL3";
+  tilePackMinZoom: 14;
+  tilePackSize: 4 | 8;
+  zstdLevel: 6;
+}
+
+export interface SnapshotAnnouncementContent {
+  version: 4;
+  collection: string;
+  revision: string;
+  publishedAt: string;
+  planet: CanonicalPbfSource;
+  ocean?: CanonicalOceanSource;
+  compiler: CanonicalCompilerPin;
+  notes?: string;
+}
+
+export interface VerifiedSnapshotAnnouncement {
+  eventId: string;
+  pubkey: string;
+  npub: string;
+  dTag: string;
+  createdAt: number;
+  content: SnapshotAnnouncementContent;
+  rawEvent: unknown;
+}
+
+export type CanonicalCompatibilityTier =
+  | "canonical-monthly"
+  | "regional-extract"
+  | "unpinned";
+
+export interface CanonicalCompatibilityReport {
+  tier: CanonicalCompatibilityTier;
+  revision?: string;
+  expectedSha256?: string;
+  actualSha256?: string;
+  reason: string;
+  crossBuilderDeterministic: boolean;
+  visualComposable: boolean;
+}
+
+export interface CanonicalSnapshotAdminResponse {
+  active: VerifiedSnapshotAnnouncement | null;
+  discovered: VerifiedSnapshotAnnouncement[];
+  canonicalCached: boolean;
+  cachedSourceId?: string;
+  mapCompatibility: Record<string, CanonicalCompatibilityReport>;
+}
+
+export interface PublishCanonicalSnapshotRequest {
+  collection?: string;
+  revision: string;
+  planet: {
+    url: string;
+    sha256: string;
+    bytes?: number;
+    sourceLabel?: string;
+  };
+  ocean?: {
+    url: string;
+    sha256: string;
+    bytes?: number;
+  };
+  notes?: string;
+  pinAsActive?: boolean;
+}
+
+export interface PublishCanonicalSnapshotResponse {
+  announcement: VerifiedSnapshotAnnouncement;
+  relays: {
+    published: string[];
+    failed: string[];
+  };
+}
+
+export interface PinCanonicalSnapshotRequest {
+  eventId?: string;
+  unpin?: boolean;
+}
+
+export interface PinCanonicalSnapshotResponse {
+  active: VerifiedSnapshotAnnouncement | null;
+  canonicalCached: boolean;
+  cachedSourceId?: string;
+}
+
+export interface LocalSourcesSnapshot {
+  cachedSources: CachedSourceSummary[];
+  oceanSource: PreparationsPayload["oceanSource"];
 }
 
 export interface HostConfigPayload {
@@ -455,4 +568,144 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   } finally {
     ta.remove();
   }
+}
+
+// =========================================================================
+// Shared Monthly Canonical PBF Basecase (kind:30066) Client Store
+// =========================================================================
+let canonicalSnapshotCache: CanonicalSnapshotAdminResponse | null = null;
+let canonicalSnapshotInFlight: Promise<CanonicalSnapshotAdminResponse> | null =
+  null;
+const canonicalListeners = new Set<
+  (snapshot: CanonicalSnapshotAdminResponse | null) => void
+>();
+
+let localSourcesCache: LocalSourcesSnapshot | null = null;
+const localSourcesListeners = new Set<
+  (sources: LocalSourcesSnapshot) => void
+>();
+
+export function getCanonicalSnapshotCache(): CanonicalSnapshotAdminResponse | null {
+  return canonicalSnapshotCache;
+}
+
+export function setCanonicalSnapshotCache(
+  next: CanonicalSnapshotAdminResponse | null,
+): void {
+  canonicalSnapshotCache = next;
+  for (const listener of canonicalListeners) {
+    listener(next);
+  }
+}
+
+export function onCanonicalSnapshotChange(
+  listener: (snapshot: CanonicalSnapshotAdminResponse | null) => void,
+): () => void {
+  canonicalListeners.add(listener);
+  return () => {
+    canonicalListeners.delete(listener);
+  };
+}
+
+export async function fetchCanonicalSnapshot(options?: {
+  force?: boolean;
+}): Promise<CanonicalSnapshotAdminResponse> {
+  if (!options?.force && canonicalSnapshotInFlight) {
+    return canonicalSnapshotInFlight;
+  }
+  const req = apiJson<CanonicalSnapshotAdminResponse>(
+    "/admin/canonical-snapshot",
+  ).then((data) => {
+    setCanonicalSnapshotCache(data);
+    return data;
+  });
+  canonicalSnapshotInFlight = req;
+  try {
+    return await req;
+  } finally {
+    if (canonicalSnapshotInFlight === req) {
+      canonicalSnapshotInFlight = null;
+    }
+  }
+}
+
+export async function publishCanonicalSnapshot(
+  payload: PublishCanonicalSnapshotRequest,
+): Promise<PublishCanonicalSnapshotResponse> {
+  const res = await apiPost<PublishCanonicalSnapshotResponse>(
+    "/admin/canonical-snapshot/publish",
+    payload,
+  );
+  try {
+    await fetchCanonicalSnapshot({ force: true });
+  } catch {
+    // Fallback optimistic update if follow-up refresh fails transiently
+    const prev = canonicalSnapshotCache;
+    const discovered = [
+      res.announcement,
+      ...(prev?.discovered ?? []).filter(
+        (d) => d.eventId !== res.announcement.eventId,
+      ),
+    ];
+    setCanonicalSnapshotCache({
+      active:
+        payload.pinAsActive === false ? (prev?.active ?? null) : res.announcement,
+      discovered,
+      canonicalCached: prev?.canonicalCached ?? false,
+      cachedSourceId: prev?.cachedSourceId,
+      mapCompatibility: prev?.mapCompatibility ?? {},
+    });
+  }
+  return res;
+}
+
+export async function pinCanonicalSnapshot(
+  payload: PinCanonicalSnapshotRequest,
+): Promise<PinCanonicalSnapshotResponse> {
+  const res = await apiPost<PinCanonicalSnapshotResponse>(
+    "/admin/canonical-snapshot/pin",
+    payload,
+  );
+  const prev = canonicalSnapshotCache;
+  setCanonicalSnapshotCache({
+    active: res.active,
+    discovered: prev?.discovered ?? [],
+    canonicalCached: res.canonicalCached,
+    cachedSourceId: res.cachedSourceId,
+    mapCompatibility: prev?.mapCompatibility ?? {},
+  });
+  try {
+    await fetchCanonicalSnapshot({ force: true });
+  } catch {
+    // Keep optimistic pin state if follow-up refresh fails
+  }
+  return res;
+}
+
+export function publishLocalSources(sources: LocalSourcesSnapshot): void {
+  localSourcesCache = sources;
+  for (const listener of localSourcesListeners) {
+    listener(sources);
+  }
+}
+
+export function getLocalSources(): LocalSourcesSnapshot | null {
+  return localSourcesCache;
+}
+
+export function onLocalSourcesChange(
+  listener: (sources: LocalSourcesSnapshot) => void,
+): () => void {
+  localSourcesListeners.add(listener);
+  return () => {
+    localSourcesListeners.delete(listener);
+  };
+}
+
+export function resetCanonicalSnapshotStoreForTests(): void {
+  canonicalSnapshotCache = null;
+  canonicalSnapshotInFlight = null;
+  canonicalListeners.clear();
+  localSourcesCache = null;
+  localSourcesListeners.clear();
 }

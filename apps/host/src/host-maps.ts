@@ -5,6 +5,10 @@ import {
   apiPost,
   copyToClipboard,
   createEl,
+  fetchCanonicalSnapshot,
+  getCanonicalSnapshotCache,
+  onCanonicalSnapshotChange,
+  type CanonicalCompatibilityReport,
   type MapExposure,
 } from "./host-api";
 import { openAmendment } from "./host-amend";
@@ -120,6 +124,49 @@ export function mergeMapAccessPolicies(data?: {
   return merged;
 }
 
+export interface CanonicalMapBadge {
+  text: string;
+  className: string;
+  tier: "canonical-monthly" | "regional-extract";
+  title: string;
+}
+
+export function resolveCanonicalMapBadge(
+  job: Pick<PreparationJob, "archiveMeta" | "manifest">,
+  compat?: CanonicalCompatibilityReport | null,
+): CanonicalMapBadge | null {
+  if (!compat || compat.tier === "unpinned") return null;
+  const formatBadge = formatArchiveBadge(job.archiveMeta, job.manifest);
+  if (!formatBadge.isV4) return null;
+
+  const manifest = job.manifest;
+  if (manifest) {
+    const caps = new Set(manifest.capabilities ?? []);
+    if (caps.has("ocean-basemap")) return null;
+    if (manifest.minZoom === 0 && manifest.maxZoom <= 6) return null;
+  }
+
+  if (compat.tier === "canonical-monthly") {
+    return {
+      text: compat.revision ? `Monthly ${compat.revision}` : "Monthly",
+      className: "hc-pill hc-pill-ok",
+      tier: "canonical-monthly",
+      title: compat.reason || "Built from pinned monthly canonical PBF",
+    };
+  }
+
+  if (compat.tier === "regional-extract") {
+    return {
+      text: "Regional PBF",
+      className: "hc-pill",
+      tier: "regional-extract",
+      title: compat.reason || "Built from a regional extract PBF",
+    };
+  }
+
+  return null;
+}
+
 export type ClientLinksProvider = (selection?: {
   map?: string;
   maps?: string[];
@@ -137,6 +184,8 @@ export function createMapsController(options: {
   const policies = new Map<string, MapPolicyRecord>();
   let readyJobs: PreparationJob[] = [];
   let cachedSources: Array<{ name: string; sha256?: string }> = [];
+  let mapCompatibility: Record<string, CanonicalCompatibilityReport> =
+    getCanonicalSnapshotCache()?.mapCompatibility ?? {};
   let activeConfigMapId: string | null = null;
 
   const gridEl = document.getElementById("maps-grid");
@@ -275,13 +324,16 @@ export function createMapsController(options: {
   });
 
   async function loadPolicies() {
-    try {
-      const data = await apiJson<{
+    const [policyResult] = await Promise.allSettled([
+      apiJson<{
         policies?: Record<string, MapPolicyRecord>;
         exposures?: Record<string, MapExposure>;
-      }>("/admin/maps/access");
+      }>("/admin/maps/access"),
+      fetchCanonicalSnapshot().catch(() => null),
+    ]);
+    if (policyResult.status === "fulfilled") {
       policies.clear();
-      for (const [id, policy] of mergeMapAccessPolicies(data)) {
+      for (const [id, policy] of mergeMapAccessPolicies(policyResult.value)) {
         policies.set(id, policy);
       }
       renderCards();
@@ -289,10 +341,17 @@ export function createMapsController(options: {
         const job = readyJobs.find((j) => j.id === activeConfigMapId);
         if (job) renderConfigureDrawer(job);
       }
-    } catch {
-      // Non-fatal if policies endpoint is unavailable before auth
     }
   }
+
+  onCanonicalSnapshotChange((snapshot) => {
+    mapCompatibility = snapshot?.mapCompatibility ?? {};
+    renderCards();
+    if (activeConfigMapId && options.configureDrawer.isOpen()) {
+      const job = readyJobs.find((j) => j.id === activeConfigMapId);
+      if (job) renderConfigureDrawer(job);
+    }
+  });
 
   function renderConfigureDrawer(job: PreparationJob) {
     activeConfigMapId = job.id;
@@ -550,6 +609,11 @@ export function createMapsController(options: {
       lines.push(`Zoom range: z${manifest.minZoom}–${manifest.maxZoom}`);
       lines.push(`Snapshot: ${shortHash(manifest.snapshot, 14, 10)}`);
     }
+    const compat = mapCompatibility[job.id];
+    const compatBadge = resolveCanonicalMapBadge(job, compat);
+    if (compatBadge && compat) {
+      lines.push(`Basecase: ${compatBadge.text} — ${compat.reason}`);
+    }
     if (job.size) lines.push(`File size: ${storageSize(job.size)}`);
     for (const line of lines) {
       metaCard.append(createEl("p", line, "hc-muted hc-text-sm"));
@@ -705,6 +769,14 @@ export function createMapsController(options: {
     if (shard) {
       metaStrip.append(createEl("span", shard, "hc-pill hc-pill-info"));
     }
+    const compatBadge = resolveCanonicalMapBadge(job, mapCompatibility[job.id]);
+    if (compatBadge) {
+      const compatPill = createEl("span", compatBadge.text, compatBadge.className);
+      compatPill.dataset.role = "canonical-compat";
+      compatPill.dataset.tier = compatBadge.tier;
+      compatPill.title = compatBadge.title;
+      metaStrip.append(compatPill);
+    }
     const parts: string[] = [];
     if (job.size) parts.push(storageSize(job.size));
     if (manifest) parts.push(`z${manifest.minZoom}–${manifest.maxZoom}`);
@@ -803,9 +875,17 @@ export function createMapsController(options: {
     updateCombineBar();
   }
 
+  function setMapCompatibility(
+    next: Record<string, CanonicalCompatibilityReport>,
+  ) {
+    mapCompatibility = next ?? {};
+    renderCards();
+  }
+
   return {
     update,
     loadPolicies,
     updateTopLinks,
+    setMapCompatibility,
   };
 }
