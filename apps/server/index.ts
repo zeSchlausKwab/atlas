@@ -359,6 +359,7 @@ if (httpsDelivery.config.enabled !== fips.httpEnabled) {
     httpsDelivery.effectivePublicUrl,
   );
 }
+discovery.getPublicBaseUrl = () => httpsDelivery.effectivePublicUrl;
 
 identity.onProfileChange = async () => {
   await discovery.refreshAnnouncements(true);

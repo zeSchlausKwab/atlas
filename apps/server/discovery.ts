@@ -400,6 +400,24 @@ function buildTreeIndexOffThread(
   });
 }
 
+export function resolveLocalRelayUrl(
+  requestUrl: URL,
+  publicBaseUrl?: string,
+): string {
+  const trimmed = publicBaseUrl?.trim();
+  if (trimmed) {
+    try {
+      const pub = new URL(trimmed);
+      if (pub.protocol === "https:" || pub.protocol === "http:") {
+        return `${pub.protocol === "https:" ? "wss:" : "ws:"}//${pub.host}/nostr`;
+      }
+    } catch {
+      // Fall back to request URL below.
+    }
+  }
+  return `${requestUrl.protocol === "https:" ? "wss:" : "ws:"}//${requestUrl.host}/nostr`;
+}
+
 /** This host's read-only Nostr relay. It never accepts or forwards third-party events. */
 export class MapDiscovery {
   readonly jobs = new Map<string, Publication>();
@@ -408,6 +426,7 @@ export class MapDiscovery {
   readonly snapshotAnnouncements = new Map<string, Event>();
   onChange?: (reason: string, immediate?: boolean) => void;
   getActiveCanonicalSnapshot?: () => VerifiedSnapshotAnnouncement | null;
+  getPublicBaseUrl?: () => string | undefined;
   private viewRevisions = new Map<string, Event>();
   private defaultView?: string;
   private viewWrites: Promise<unknown> = Promise.resolve();
@@ -2443,7 +2462,7 @@ export class MapDiscovery {
     }
     if (u.pathname === "/discovery")
       return Response.json({
-        relay: `${u.protocol === "https:" ? "wss:" : "ws:"}//${u.host}/nostr`,
+        relay: resolveLocalRelayUrl(u, this.getPublicBaseUrl?.()),
         profile: "atlas-map-v1",
         relays: this.relayUrls,
         ...this.viewCatalog(),

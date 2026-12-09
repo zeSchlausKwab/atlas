@@ -1988,6 +1988,53 @@
                 </div>
               </div>
 
+              <form id="srv-relays-form" class="hc-stack-sm" novalidate>
+                <div class="hc-field">
+                  <label for="srv-relays-input">Nostr Discovery Relays</label>
+                  <span id="srv-relays-hint" class="hc-hint">
+                    One <code>wss://</code> (or <code>ws://</code>) relay URL per line (up to 8). Independent hosts must share at least one relay to discover <code>kind:30066</code> basecases and <code>kind:30065</code> root manifests.
+                  </span>
+                  <textarea
+                    id="srv-relays-input"
+                    name="relays"
+                    rows="3"
+                    spellcheck="false"
+                    aria-invalid="false"
+                    aria-describedby="srv-relays-hint"
+                    data-error="srv-relays-error"
+                    placeholder="wss://relay.primal.net/&#10;wss://relay.snort.social/&#10;wss://nos.lol/"
+                  ></textarea>
+                  <div id="srv-relays-error" class="error-msg">
+                    <span role="img" aria-label="Error">⚠</span>
+                    <span id="srv-relays-error-text">Enter up to 8 valid wss:// or ws:// relay URLs (one per line).</span>
+                  </div>
+                </div>
+
+                <div class="hc-row" aria-label="Add common Nostr relays">
+                  <span class="hc-muted hc-text-sm">Quick add:</span>
+                  <button type="button" class="hc-btn hc-btn-ghost hc-btn-sm" data-relay-preset="wss://relay.primal.net/">+ relay.primal.net</button>
+                  <button type="button" class="hc-btn hc-btn-ghost hc-btn-sm" data-relay-preset="wss://relay.snort.social/">+ relay.snort.social</button>
+                  <button type="button" class="hc-btn hc-btn-ghost hc-btn-sm" data-relay-preset="wss://nos.lol/">+ nos.lol</button>
+                  <button type="button" class="hc-btn hc-btn-ghost hc-btn-sm" data-relay-preset="wss://relay.damus.io/">+ relay.damus.io</button>
+                </div>
+
+                <label class="hc-check-compact">
+                  <input id="srv-relays-republish" type="checkbox" checked />
+                  <span>Republish signed announcements (kind:0, 30064, 30065, 30066) after saving</span>
+                </label>
+
+                <div class="hc-row">
+                  <button
+                    id="srv-relays-save"
+                    class="hc-btn hc-btn-secondary hc-btn-sm"
+                    type="submit"
+                  >
+                    Save Relays
+                  </button>
+                  <span id="srv-relays-status" class="hc-muted hc-text-sm" role="status"></span>
+                </div>
+              </form>
+
               <div id="srv-announcements-list" class="hc-stack"></div>
             </section>
 

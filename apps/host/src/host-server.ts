@@ -29,6 +29,7 @@ import {
   type PreparationsPayload,
   type PublishCanonicalSnapshotRequest,
   type ScratchStorageResponse,
+  type UpdateRelaysResponse,
   type VerifiedSnapshotAnnouncement,
 } from "./host-api";
 import { storageSize } from "./host-budget";
@@ -1347,7 +1348,7 @@ export function createServerController(options: {
   }
 
   // =========================================================================
-  // 5. Signed Announcement Inspector
+  // 5. Signed Announcement Inspector & Nostr Discovery Relays
   // =========================================================================
   const annMetaEl = document.getElementById("srv-announcements-meta");
   const annListEl = document.getElementById("srv-announcements-list");
@@ -1357,6 +1358,159 @@ export function createServerController(options: {
   const publishManifestBtn = document.getElementById(
     "srv-publish-manifest-btn",
   ) as HTMLButtonElement | null;
+  const relaysForm = document.getElementById(
+    "srv-relays-form",
+  ) as HTMLFormElement | null;
+  const relaysInput = document.getElementById(
+    "srv-relays-input",
+  ) as HTMLTextAreaElement | null;
+  const relaysErrorTextEl = document.getElementById("srv-relays-error-text");
+  const relaysRepublishCheck = document.getElementById(
+    "srv-relays-republish",
+  ) as HTMLInputElement | null;
+  const relaysSaveBtn = document.getElementById(
+    "srv-relays-save",
+  ) as HTMLButtonElement | null;
+  const relaysStatusEl = document.getElementById("srv-relays-status");
+  let relaysDirty = false;
+
+  function parseRelayLines(raw: string): { relays: string[]; error: string | null } {
+    const lines = raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const seen = new Set<string>();
+    const relays: string[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      let parsed: URL;
+      try {
+        parsed = new URL(line);
+      } catch {
+        return {
+          relays: [],
+          error: `Line ${i + 1} ("${line}") is not a valid URL. Enter a full wss:// or ws:// relay address.`,
+        };
+      }
+      if (
+        (parsed.protocol !== "wss:" && parsed.protocol !== "ws:") ||
+        parsed.username ||
+        parsed.password ||
+        parsed.hash
+      ) {
+        return {
+          relays: [],
+          error: `Line ${i + 1} ("${line}") must start with wss:// or ws:// without credentials or #fragment.`,
+        };
+      }
+      if (!seen.has(parsed.href)) {
+        seen.add(parsed.href);
+        relays.push(parsed.href);
+      }
+    }
+    if (relays.length > 8) {
+      return {
+        relays: [],
+        error: `Enter at most 8 unique discovery relays (currently ${relays.length}).`,
+      };
+    }
+    return { relays, error: null };
+  }
+
+  function validateRelaysInput(): string[] | null {
+    if (!relaysInput) return null;
+    const { relays, error } = parseRelayLines(relaysInput.value);
+    if (error) {
+      relaysInput.setCustomValidity(error);
+      setText(relaysErrorTextEl, error);
+      return null;
+    }
+    relaysInput.setCustomValidity("");
+    setText(
+      relaysErrorTextEl,
+      "Enter up to 8 valid wss:// or ws:// relay URLs (one per line).",
+    );
+    return relays;
+  }
+
+  relaysInput?.addEventListener("input", () => {
+    relaysDirty = true;
+    validateRelaysInput();
+    options.validation.syncControl(relaysInput, false);
+  });
+
+  relaysInput?.addEventListener("blur", () => {
+    validateRelaysInput();
+    options.validation.syncControl(relaysInput, true);
+  });
+
+  relaysForm
+    ?.querySelectorAll<HTMLButtonElement>("[data-relay-preset]")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!relaysInput) return;
+        const preset = btn.dataset.relayPreset?.trim();
+        if (!preset) return;
+        const currentLines = relaysInput.value
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const normalized = new Set(
+          currentLines.map((l) => {
+            try {
+              return new URL(l).href;
+            } catch {
+              return l;
+            }
+          }),
+        );
+        if (normalized.has(preset)) {
+          setText(relaysStatusEl, `${preset.replace(/^wss?:\/\//, "")} is already listed.`);
+          return;
+        }
+        relaysInput.value = [...currentLines, preset].join("\n");
+        relaysDirty = true;
+        validateRelaysInput();
+        options.validation.syncControl(relaysInput, false);
+        setText(relaysStatusEl, `Added ${preset.replace(/^wss?:\/\//, "")} — click Save Relays to apply.`);
+      });
+    });
+
+  function renderAnnouncementsData(data: AnnouncementsResponse) {
+    if (
+      relaysInput &&
+      !relaysDirty &&
+      document.activeElement !== relaysInput
+    ) {
+      relaysInput.value = (data.relays ?? []).join("\n");
+      validateRelaysInput();
+    }
+    if (!annListEl) return;
+    const all: AnnouncementRecord[] = [
+      ...(data.kind0 ? [data.kind0] : []),
+      ...(data.canonicalSnapshots ?? []),
+      ...(data.rootManifests ?? []),
+      ...(data.maps ?? []),
+    ];
+    setText(
+      annMetaEl,
+      `${all.length} signed ${all.length === 1 ? "event" : "events"} · ${data.relays?.length ?? 0} configured relays${data.lastPublishedAt ? ` · last published ${new Date(data.lastPublishedAt).toLocaleString()}` : ""}`,
+    );
+    annListEl.replaceChildren();
+    if (!all.length) {
+      annListEl.append(
+        createEl(
+          "p",
+          "No signed Nostr announcements yet. Save your Server Profile or publish a map to generate signed events.",
+          "hc-muted hc-text-sm",
+        ),
+      );
+      return;
+    }
+    for (const rec of all) {
+      annListEl.append(renderAnnouncementCard(rec));
+    }
+  }
 
   function renderAnnouncementCard(rec: AnnouncementRecord): HTMLElement {
     const card = createEl("article", undefined, "hc-announcement-card");
@@ -1438,34 +1592,57 @@ export function createServerController(options: {
     if (!annListEl) return;
     try {
       const data = await apiJson<AnnouncementsResponse>("/admin/announcements");
-      const all: AnnouncementRecord[] = [
-        ...(data.kind0 ? [data.kind0] : []),
-        ...(data.canonicalSnapshots ?? []),
-        ...(data.rootManifests ?? []),
-        ...(data.maps ?? []),
-      ];
-      setText(
-        annMetaEl,
-        `${all.length} signed ${all.length === 1 ? "event" : "events"} · ${data.relays?.length ?? 0} configured relays${data.lastPublishedAt ? ` · last published ${new Date(data.lastPublishedAt).toLocaleString()}` : ""}`,
-      );
-      annListEl.replaceChildren();
-      if (!all.length) {
-        annListEl.append(
-          createEl(
-            "p",
-            "No signed Nostr announcements yet. Save your Server Profile or publish a map to generate signed events.",
-            "hc-muted hc-text-sm",
-          ),
-        );
-        return;
-      }
-      for (const rec of all) {
-        annListEl.append(renderAnnouncementCard(rec));
-      }
+      renderAnnouncementsData(data);
     } catch (err) {
       setText(annMetaEl, String(err));
     }
   }
+
+  relaysForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const relays = validateRelaysInput();
+    if (!options.validation.validateForm(relaysForm) || relays === null) {
+      return;
+    }
+    const republish = relaysRepublishCheck?.checked ?? true;
+    if (relaysSaveBtn) relaysSaveBtn.disabled = true;
+    setText(
+      relaysStatusEl,
+      republish
+        ? "Saving relays and republishing signed events…"
+        : "Saving discovery relays…",
+    );
+    try {
+      const res = await apiPost<UpdateRelaysResponse>(
+        "/admin/announcements/relays",
+        { relays, republish },
+      );
+      relaysDirty = false;
+      if (relaysInput) {
+        relaysInput.value = (res.relays ?? []).join("\n");
+        validateRelaysInput();
+        options.validation.syncControl(relaysInput, false);
+      }
+      if (res.announcements) {
+        renderAnnouncementsData(res.announcements);
+      } else {
+        await refreshAnnouncements();
+      }
+      void refreshCanonicalSnapshot({ force: true, refresh: true });
+      const count = res.relays?.length ?? 0;
+      const msg =
+        count === 0
+          ? "External discovery relays cleared (local host relay only)."
+          : `Saved ${count} discovery ${count === 1 ? "relay" : "relays"}${res.republished ? " and republished events" : ""}.`;
+      setText(relaysStatusEl, msg);
+      reportHostNotice(msg, "Nostr Relays");
+    } catch (err) {
+      setText(relaysStatusEl, String(err));
+      reportHostError(err, "Save Nostr relays");
+    } finally {
+      if (relaysSaveBtn) relaysSaveBtn.disabled = false;
+    }
+  });
 
   republishAllBtn?.addEventListener("click", async () => {
     republishAllBtn.disabled = true;

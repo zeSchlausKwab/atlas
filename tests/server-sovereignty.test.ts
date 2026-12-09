@@ -30,7 +30,11 @@ import type { LocalPbfInfo } from "../packages/coverage/src/contribute";
 import { adminAccess } from "../apps/server/admin-access";
 import { corsPolicy, publicCors } from "../apps/server/cors";
 import { MapAccessStore } from "../apps/server/map-access";
-import { MapDiscovery, type DiscoveryPeerData } from "../apps/server/discovery";
+import {
+  MapDiscovery,
+  resolveLocalRelayUrl,
+  type DiscoveryPeerData,
+} from "../apps/server/discovery";
 import {
   FipsHosting,
   mapRpcHandler,
@@ -1596,4 +1600,135 @@ test("publicCors and adminAccess allow loopback TLS-terminating proxy Origin for
     trustedCheck(evilOriginReq, "127.0.0.1"),
   );
   expect(evilOriginRes.status).toBe(403);
+});
+
+test("POST /admin/announcements/relays updates discovery relays without clobbering FIPS/Blossom settings and /discovery derives wss:// from publicBaseUrl", async () => {
+  const f = await createDiscoveryFixture();
+  const fipsDir = join(f.dir, "fips");
+  const access = adminAccess("https://atlas.earthly.city", "127.0.0.1/32,::1/128");
+  const fips = await FipsHosting.open({
+    directory: fipsDir,
+    access,
+    discovery: f.discovery,
+    rpc: mapRpcHandler(f.discovery, async () => undefined),
+    origin: "https://atlas.earthly.city",
+    defaults: {
+      enabled: false,
+      httpEnabled: true,
+      seedUrls: ["wss://fips1.iris.to/fips"],
+      relayUrls: ["wss://nos.lol/"],
+      blossomUrls: ["https://blossom.earthly.city/"],
+    },
+  });
+  f.discovery.getPublicBaseUrl = () => "https://atlas.earthly.city";
+
+  try {
+    // 1. /discovery derives wss:// from configured HTTPS publicBaseUrl even on loopback HTTP request
+    expect(
+      resolveLocalRelayUrl(
+        new URL("http://atlas.earthly.city/discovery"),
+        "https://atlas.earthly.city",
+      ),
+    ).toBe("wss://atlas.earthly.city/nostr");
+    expect(
+      resolveLocalRelayUrl(
+        new URL("http://192.168.0.179:3100/discovery"),
+        "http://192.168.0.179:3100",
+      ),
+    ).toBe("ws://192.168.0.179:3100/nostr");
+
+    const discRes = await f.discovery.handle(
+      new Request("http://atlas.earthly.city/discovery"),
+      "127.0.0.1",
+    );
+    expect(discRes?.status).toBe(200);
+    const discBody = (await discRes!.json()) as { relay: string; relays: string[] };
+    expect(discBody.relay).toBe("wss://atlas.earthly.city/nostr");
+
+    // 2. POST /admin/announcements/relays persists updated relayUrls while keeping blossomUrls & seedUrls intact
+    const postRelays = (
+      body: unknown,
+      origin = "https://atlas.earthly.city",
+    ) =>
+      fips.handle(
+        new Request("http://atlas.earthly.city/admin/announcements/relays", {
+          method: "POST",
+          headers: {
+            Origin: origin,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+        }),
+        "127.0.0.1",
+      );
+
+    // Cross-origin rejected with 403
+    const crossRes = await postRelays(
+      { relays: ["wss://relay.primal.net/"], republish: false },
+      "https://evil.example",
+    );
+    expect(crossRes?.status).toBe(403);
+
+    // Invalid scheme rejected with 400
+    const badSchemeRes = await postRelays({
+      relays: ["https://not-a-ws-relay.example"],
+      republish: false,
+    });
+    expect(badSchemeRes?.status).toBe(400);
+
+    // >8 relays rejected with 400
+    const tooManyRes = await postRelays({
+      relays: Array.from({ length: 9 }, (_, i) => `wss://relay${i}.example/`),
+      republish: false,
+    });
+    expect(tooManyRes?.status).toBe(400);
+
+    // Valid relays deduplicated, normalized, persisted to settings.json, and applied to discovery
+    const okRes = await postRelays({
+      relays: [
+        "wss://relay.primal.net",
+        "wss://nos.lol/",
+        "wss://relay.primal.net/",
+      ],
+      republish: false,
+    });
+    expect(okRes?.status).toBe(200);
+    const okBody = (await okRes!.json()) as {
+      relays: string[];
+      republished: boolean;
+      announcements: { relays: string[] };
+    };
+    expect(okBody.relays).toEqual([
+      "wss://relay.primal.net/",
+      "wss://nos.lol/",
+    ]);
+    expect(okBody.republished).toBe(false);
+    expect(okBody.announcements.relays).toEqual([
+      "wss://relay.primal.net/",
+      "wss://nos.lol/",
+    ]);
+    expect(f.discovery.relayUrls).toEqual([
+      "wss://relay.primal.net/",
+      "wss://nos.lol/",
+    ]);
+
+    const saved = JSON.parse(
+      await readFile(join(fipsDir, "settings.json"), "utf8"),
+    ) as {
+      httpEnabled: boolean;
+      blossomUrls: string[];
+      relayUrls: string[];
+      seedUrls: string[];
+    };
+    expect(saved.httpEnabled).toBe(true);
+    expect(saved.blossomUrls).toEqual(["https://blossom.earthly.city"]);
+    expect(saved.relayUrls).toEqual([
+      "wss://relay.primal.net/",
+      "wss://nos.lol/",
+    ]);
+    expect(saved.seedUrls.length).toBeGreaterThan(0);
+  } finally {
+    await fips.close();
+    await f.close();
+  }
 });

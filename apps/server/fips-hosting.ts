@@ -267,6 +267,25 @@ export class FipsHosting {
       blossomUrls: settings.blossomUrls ?? [],
     });
   }
+  /** Persist updated Nostr discovery relays while preserving all other FIPS/HTTP/Blossom settings. */
+  async updateRelayUrls(relayUrls: string[]): Promise<FipsHostingSettings> {
+    if (this.closed) throw new Error("FIPS hosting is closed");
+    const next = parseHostingSettings({
+      ...this.settings,
+      relayUrls,
+    });
+    const change = this.writes.then(async () => {
+      const filePath = join(this.directory, "settings.json");
+      await writeFile(filePath + ".tmp", JSON.stringify(next, null, 2) + "\n", {
+        mode: 0o600,
+      });
+      await rename(filePath + ".tmp", filePath);
+      await this.apply(next);
+    });
+    this.writes = change.catch(() => {});
+    await change;
+    return this.settings;
+  }
   /** Publish a signed `kind:30065` v4 Snapshot Root Manifest for served shards via discovery. */
   async publishRootManifest(options: PublishRootManifestOptions) {
     if (this.closed) throw new Error("FIPS hosting is closed");
@@ -548,6 +567,47 @@ export class FipsHosting {
         });
       } catch (error) {
         return Response.json({ error: String(error) }, { status: 400 });
+      }
+    }
+    if (path === "/admin/announcements/relays") {
+      const json = (body: unknown, status = 200) =>
+        Response.json(body, {
+          status,
+          headers: { "Cache-Control": "no-store" },
+        });
+      if (!this.access(request, peer))
+        return unauthorizedResponse(this.access, request, peer, ADMIN_DENIED, true);
+      if (request.method !== "POST")
+        return json({ error: "Method not allowed" }, 405);
+      if (
+        !isSameOriginMutation(this.access, request) ||
+        request.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !==
+          "application/json"
+      )
+        return json({ error: "Same-origin JSON request required" }, 403);
+      try {
+        const body = (await request.json()) as {
+          relays?: unknown;
+          republish?: unknown;
+        };
+        if (!Array.isArray(body?.relays)) {
+          throw new Error("Provide a relays array of wss:// or ws:// URLs");
+        }
+        const updated = await this.updateRelayUrls(body.relays as string[]);
+        const shouldRepublish = body.republish !== false;
+        const announcements = shouldRepublish
+          ? await this.discovery.republishAll()
+          : this.discovery.announcementsView();
+        return json({
+          relays: updated.relayUrls,
+          republished: shouldRepublish,
+          announcements,
+        });
+      } catch (error) {
+        return json(
+          { error: error instanceof Error ? error.message : String(error) },
+          400,
+        );
       }
     }
     if (path !== "/admin/fips") return;

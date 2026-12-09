@@ -208,6 +208,12 @@ export interface AnnouncementsResponse {
   lastPublishedAt?: string | null;
 }
 
+export interface UpdateRelaysResponse {
+  relays: string[];
+  republished: boolean;
+  announcements?: AnnouncementsResponse;
+}
+
 export interface CoverageHoster {
   pubkeyHex: string;
   npub: string;
