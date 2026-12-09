@@ -1076,3 +1076,24 @@ export function unproject(x: number, y: number): [number, number] {
     (Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) * 180) / Math.PI,
   ];
 }
+
+export {
+  DEFAULT_CANONICAL_COMPILER_PIN,
+  MAX_SNAPSHOT_ANNOUNCEMENT_EVENT_BYTES,
+  SNAPSHOT_ANNOUNCEMENT_D_PREFIX,
+  SNAPSHOT_ANNOUNCEMENT_KIND,
+  SNAPSHOT_ANNOUNCEMENT_TAG_T,
+  SNAPSHOT_ANNOUNCEMENT_V4_TAG_T,
+  SNAPSHOT_ANNOUNCEMENT_VERSION,
+  canonicalSnapshotDTag,
+  normalizeSnapshotAnnouncement,
+  serializeSnapshotAnnouncement,
+  signSnapshotAnnouncement,
+  verifySnapshotAnnouncement,
+  type CanonicalCompilerPin,
+  type CanonicalOceanSource,
+  type CanonicalPbfSource,
+  type SnapshotAnnouncementContent,
+  type VerifiedSnapshotAnnouncement,
+  type VerifySnapshotAnnouncementOptions,
+} from "./snapshot-announcement";
