@@ -117,9 +117,11 @@ describe("bare-metal Ubuntu/Debian installer & templates", () => {
     expect(script).toContain("build:wasm");
     expect(script).toContain("build:host");
     expect(script).toContain("build:client");
-    // Non-AVX2 x86_64 VPS CPUs (e.g. QEMU Virtual CPU) must use Bun's x64-baseline build
+    // Non-AVX2 / non-SSE4.2 x86_64 VPS CPUs (e.g. QEMU Virtual CPU) must use compatible Bun baseline build
     expect(script).toContain("x64-baseline");
     expect(script).toContain("avx2");
+    expect(script).toContain("sse4_2");
+    expect(script).toContain("ATLAS_BUN_LEGACY_SSE_VERSION");
     // sudo -> run_as_atlas must never leak HOME=/root into bun install or wasm-pack
     expect(script).toContain('HOME="$ATLAS_DATA_DIR"');
     expect(script).toContain("BUN_INSTALL_CACHE_DIR=");

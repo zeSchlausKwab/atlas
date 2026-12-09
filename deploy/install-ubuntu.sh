@@ -75,7 +75,12 @@ ATLAS_SOURCE_DIR="${ATLAS_SOURCE_DIR:-}"
 ATLAS_SKIP_BUILD="${ATLAS_SKIP_BUILD:-0}"
 ATLAS_PRUNE_BUILD_CACHE="${ATLAS_PRUNE_BUILD_CACHE:-0}"
 ATLAS_COMPILER_WORKERS="${ATLAS_COMPILER_WORKERS:-}"
+ATLAS_BUN_VERSION_EXPLICIT=0
+if [[ -n "${ATLAS_BUN_VERSION:-}" ]]; then
+  ATLAS_BUN_VERSION_EXPLICIT=1
+fi
 ATLAS_BUN_VERSION="${ATLAS_BUN_VERSION:-1.3.11}"
+ATLAS_BUN_LEGACY_SSE_VERSION="${ATLAS_BUN_LEGACY_SSE_VERSION:-1.3.8}"
 ATLAS_MEMORY_HIGH="${ATLAS_MEMORY_HIGH:-80%}"
 ATLAS_PEER_MEMORY_HIGH="${ATLAS_PEER_MEMORY_HIGH:-1G}"
 
@@ -1293,6 +1298,27 @@ install_bun_archive() {
 }
 
 install_pinned_bun() {
+  local bun_arch
+  case "$(uname -m)" in
+    x86_64|amd64)
+      if [[ -r /proc/cpuinfo ]] && grep -qE '(^|[[:space:]])avx2([[:space:]]|$)' /proc/cpuinfo; then
+        bun_arch="x64"
+      else
+        bun_arch="x64-baseline"
+        # Bun 1.3.10+ has a Bun.build() segfault/loop on x86_64 CPUs lacking SSE4.2
+        # (common on QEMU Virtual CPU 2.5+ VPS hosts) and Bun 1.4+ dropped non-SSE4.2.
+        if [[ -r /proc/cpuinfo ]] && ! grep -qE '(^|[[:space:]])sse4_2([[:space:]]|$)' /proc/cpuinfo; then
+          if (( ATLAS_BUN_VERSION_EXPLICIT == 0 )) && [[ "$ATLAS_BUN_VERSION" != "$ATLAS_BUN_LEGACY_SSE_VERSION" ]]; then
+            warn "CPU lacks sse4_2 (e.g. QEMU Virtual CPU); pinning Bun to v${ATLAS_BUN_LEGACY_SSE_VERSION} (${bun_arch}) for Bun.build() stability."
+            ATLAS_BUN_VERSION="$ATLAS_BUN_LEGACY_SSE_VERSION"
+          fi
+        fi
+      fi
+      ;;
+    aarch64|arm64) bun_arch="aarch64" ;;
+    *) die "Unsupported CPU architecture for Bun: $(uname -m)" ;;
+  esac
+
   if [[ -x "$ATLAS_BUN_BIN" ]]; then
     local current_ver
     current_ver="$("$ATLAS_BUN_BIN" --version 2>/dev/null || true)"
@@ -1301,19 +1327,6 @@ install_pinned_bun() {
       return 0
     fi
   fi
-
-  local bun_arch
-  case "$(uname -m)" in
-    x86_64|amd64)
-      if [[ -r /proc/cpuinfo ]] && grep -qE '(^|[[:space:]])avx2([[:space:]]|$)' /proc/cpuinfo; then
-        bun_arch="x64"
-      else
-        bun_arch="x64-baseline"
-      fi
-      ;;
-    aarch64|arm64) bun_arch="aarch64" ;;
-    *) die "Unsupported CPU architecture for Bun: $(uname -m)" ;;
-  esac
 
   install_bun_archive "$bun_arch"
   if ! "$ATLAS_BUN_BIN" --version >/dev/null 2>&1; then
