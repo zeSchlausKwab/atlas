@@ -1327,6 +1327,7 @@ sync_source_tree() {
     chown "${ATLAS_USER}:${ATLAS_GROUP}" "$tmp_clone"
     run_as_atlas git clone --depth 1 --branch "$ATLAS_REPO_REF" "$ATLAS_REPO_URL" "$tmp_clone"
     cp -a "${tmp_clone}/." "$ATLAS_INSTALL_DIR"/
+    chmod 0755 "$ATLAS_INSTALL_DIR"
     rm -rf "$tmp_clone"
     chown -R "${ATLAS_USER}:${ATLAS_GROUP}" "$ATLAS_INSTALL_DIR"
   fi

@@ -786,7 +786,9 @@ export class MapDiscovery {
   ): VerifiedSnapshotAnnouncement | null {
     let verified: VerifiedSnapshotAnnouncement;
     try {
-      verified = verifySnapshotAnnouncement(event);
+      verified = verifySnapshotAnnouncement(event, {
+        maxFutureSkewSeconds: 300,
+      });
     } catch {
       return null;
     }
