@@ -338,7 +338,7 @@ export interface PreparationsPayload {
     available: any;
     bytes?: number;
   }>;
-  oceanSource?: { url: string; sha256: string } | null;
+  oceanSource?: { url: string; sha256: string; bytes?: number } | null;
   globalSource?: { ready: boolean };
   storage?: { availableBytes: number; totalBytes: number };
   workStorage?: { policy: string; location?: { label: string; kind: string } };

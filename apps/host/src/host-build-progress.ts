@@ -243,6 +243,25 @@ function inferredStages(job: PreparationJob): Stage[] {
     return stagesWithActive(names, active);
   }
 
+  if (job.oceanBasemap) {
+    const names = [
+      "Clipping ocean polygons",
+      "Adaptive coastline tiling",
+      "Packing v4 archive",
+      "Verifying archive",
+    ];
+    if (isQueued) return stagesWithActive(names, -1);
+    const active =
+      p.stage === "ocean-clip" || p.phase === "extracting" || p.phase === "planning"
+        ? 0
+        : p.stage === "ocean-tiles" || p.phase === "compiling"
+          ? 1
+          : p.stage === "ocean-pack" || p.phase === "packing" || p.phase === "indexing"
+            ? 2
+            : 3;
+    return stagesWithActive(names, active);
+  }
+
   return [];
 }
 
@@ -265,6 +284,9 @@ const STAGE_LABELS: Record<string, string> = {
   payload: "Writing Atlas archive",
   blocks: "Verifying block checksums",
   "opening-members": "Opening member maps",
+  "ocean-clip": "Clipping ocean polygons",
+  "ocean-tiles": "Adaptive coastline tiling",
+  "ocean-pack": "Packing v4 archive",
   "publish-copy": "Copying & verifying on map disk",
   finalizing: "Finalizing archive footer",
   packing: "Packing archive",

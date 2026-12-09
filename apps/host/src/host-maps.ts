@@ -66,6 +66,9 @@ export function summarizeMapProfile(manifest?: Manifest): string {
   if (manifest.transit || [...caps].some((c) => c.startsWith("transit:"))) {
     return "Transit GTF1";
   }
+  if (caps.has("ocean-basemap")) {
+    return `Ocean z${manifest.minZoom}–${manifest.maxZoom}`;
+  }
   if (manifest.rasters?.length && !caps.has("vector-rendering")) {
     return "Imagery";
   }

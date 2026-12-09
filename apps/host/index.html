@@ -346,6 +346,24 @@
                 <button
                   type="button"
                   class="hc-template-card"
+                  data-template="world-ocean"
+                  aria-pressed="false"
+                >
+                  <div class="hc-template-top">
+                    <strong>Ocean &amp; Coastlines (z0–14)</strong>
+                    <span class="hc-pill hc-pill-info">~250 MiB–1.2 GiB</span>
+                  </div>
+                  <p>
+                    Standalone adaptive sea-fill &amp; crisp coastlines
+                    (<code>TIL3</code> + <code>TPK1</code> + <code>OSL1</code>)
+                    directly from <code>ATLAS_OCEAN_SOURCE</code> — zero OSM PBF
+                    compilation required.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  class="hc-template-card"
                   data-template="world-geometry"
                   aria-pressed="false"
                 >
@@ -479,6 +497,144 @@
                     between 1 and 80 characters.
                   </div>
                 </div>
+              </section>
+
+              <!-- Standalone Ocean & Coastlines Basemap Panel -->
+              <section id="create-ocean-basemap-box" class="hc-card" hidden>
+                <div class="hc-card-head">
+                  <div>
+                    <h3>2. Ocean &amp; Coastlines Basemap (z0–14)</h3>
+                    <p class="hc-muted">
+                      Builds a standalone adaptive Ocean &amp; Coastlines
+                      <code>.atlas</code> v4 archive directly from
+                      <code>ATLAS_OCEAN_SOURCE</code>
+                      (<code>water-polygons-split-4326.zip</code>) with zero PBF
+                      compilation. Composes additively beneath ocean-less
+                      <code>z5</code> shards.
+                    </p>
+                  </div>
+                  <span id="create-ocean-estimate" class="hc-pill hc-pill-info">
+                    All World · z0–14 · ~1.2 GiB
+                  </span>
+                </div>
+
+                <p
+                  id="create-ocean-source-status"
+                  class="hc-inline-alert"
+                  role="status"
+                >
+                  Checking server ATLAS_OCEAN_SOURCE availability…
+                </p>
+
+                <fieldset class="hc-fieldset">
+                  <legend>Ocean coverage scope</legend>
+                  <div
+                    id="create-ocean-scope-chips"
+                    class="hc-chip-row"
+                    role="radiogroup"
+                    aria-label="Ocean coverage scope"
+                  >
+                    <button
+                      type="button"
+                      class="hc-chip"
+                      data-ocean-scope="world"
+                      aria-pressed="true"
+                    >
+                      All World (~1.2 GiB)
+                    </button>
+                    <button
+                      type="button"
+                      class="hc-chip"
+                      data-ocean-scope="europe"
+                      aria-pressed="false"
+                    >
+                      Europe (~250 MiB)
+                    </button>
+                    <button
+                      type="button"
+                      class="hc-chip"
+                      data-ocean-scope="emea"
+                      aria-pressed="false"
+                    >
+                      EMEA (~420 MiB)
+                    </button>
+                    <button
+                      type="button"
+                      class="hc-chip"
+                      data-ocean-scope="north-america"
+                      aria-pressed="false"
+                    >
+                      North America (~380 MiB)
+                    </button>
+                    <button
+                      type="button"
+                      class="hc-chip"
+                      data-ocean-scope="asia"
+                      aria-pressed="false"
+                    >
+                      Asia (~420 MiB)
+                    </button>
+                    <button
+                      type="button"
+                      class="hc-chip"
+                      data-ocean-scope="south-america"
+                      aria-pressed="false"
+                    >
+                      South America (~180 MiB)
+                    </button>
+                    <button
+                      type="button"
+                      class="hc-chip"
+                      data-ocean-scope="africa"
+                      aria-pressed="false"
+                    >
+                      Africa (~140 MiB)
+                    </button>
+                    <button
+                      type="button"
+                      class="hc-chip"
+                      data-ocean-scope="oceania"
+                      aria-pressed="false"
+                    >
+                      Oceania (~240 MiB)
+                    </button>
+                  </div>
+                </fieldset>
+
+                <div class="hc-field">
+                  <label for="create-ocean-name">Archive title</label>
+                  <span id="create-ocean-name-hint" class="hc-hint">
+                    Shown in the library and client layer picker (1–80 chars).
+                  </span>
+                  <input
+                    id="create-ocean-name"
+                    name="oceanName"
+                    type="text"
+                    required
+                    maxlength="80"
+                    value="Global Ocean &amp; Coastlines (z0–14)"
+                    aria-invalid="false"
+                    aria-describedby="create-ocean-name-hint"
+                    data-error="create-ocean-name-error"
+                  />
+                  <div id="create-ocean-name-error" class="error-msg">
+                    <span role="img" aria-label="Error">⚠</span> Enter a title
+                    between 1 and 80 characters.
+                  </div>
+                </div>
+
+                <label class="hc-check">
+                  <input
+                    id="create-ocean-auto-prune"
+                    name="oceanAutoPrune"
+                    type="checkbox"
+                    checked
+                  />
+                  <span>
+                    <strong>Auto-prune build scratch on completion</strong>
+                    <small>Frees temporary clipped GeoJSON chunks from <code>.work</code> after archive verification.</small>
+                  </span>
+                </label>
               </section>
 
               <!-- World / Continent Full Geometry Batch Panel -->
