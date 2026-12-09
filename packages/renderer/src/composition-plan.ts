@@ -12,7 +12,26 @@ import {
 import type { AtlasReader } from "../../format/src/reader";
 import { inside } from "../../offline/src/geometry";
 export type Coverage = Feature<Polygon | MultiPolygon>;
-export type Channel = MapLayer | "labels" | "boundaries";
+export type Channel = MapLayer | "ocean" | "labels" | "boundaries";
+
+export function isOceanBasemap(manifest: Manifest): boolean {
+  return manifest.capabilities.includes("ocean-basemap");
+}
+
+/** True when a source already embeds ocean fill polygons in its `water` tiles
+ * (standalone ocean basemap, explicit `ocean-fill` capability, or legacy
+ * `atlas:clipped-ocean:` input provenance). */
+export function hasOceanFill(manifest: Manifest): boolean {
+  return (
+    manifest.capabilities.includes("ocean-basemap") ||
+    manifest.capabilities.includes("ocean-fill") ||
+    Boolean(
+      manifest.source?.inputs?.some((s) =>
+        s.url.startsWith("atlas:clipped-ocean:"),
+      ),
+    )
+  );
+}
 export interface CompositionSource {
   id: string;
   manifest: Manifest;
@@ -122,7 +141,12 @@ export function planComposition(
       ]
     : prepared;
 
-  for (const channel of [...MAP_LAYERS, "labels", "boundaries"] as Channel[]) {
+  for (const channel of [
+    ...MAP_LAYERS,
+    "ocean",
+    "labels",
+    "boundaries",
+  ] as Channel[]) {
     const claimed: Array<{
       coverage: Coverage;
       bounds: [number, number, number, number];
@@ -130,6 +154,25 @@ export function planComposition(
     for (const item of ordered) {
       const { source, whole, bounds } = item;
       if (!source.enabled || zoom < source.manifest.minZoom) continue;
+      const oceanBasemap = isOceanBasemap(source.manifest);
+      if (channel === "ocean") {
+        const waterActive =
+          source.layers.includes("water") &&
+          (source.manifest.tileLayers ?? MAP_LAYERS).includes("water");
+        if (!waterActive || !hasOceanFill(source.manifest)) continue;
+        if (oceanBasemap) {
+          const overlapping = claimed.filter((c) =>
+            boundsOverlap(bounds, c.bounds),
+          );
+          const coverage = overlapping.length
+            ? geomDifference(whole, ...overlapping.map((c) => c.coverage))
+            : whole;
+          if (coverage) result.push({ source: source.id, channel, coverage });
+        }
+        claimed.push({ coverage: whole, bounds });
+        continue;
+      }
+      if (channel === "water" && oceanBasemap) continue;
       const has =
         channel === "boundaries"
           ? source.boundaries &&
@@ -166,6 +209,18 @@ export class CoveredTiles {
   tilePackSize(layer: MapLayer): 4 | 8 {
     return this.reader.tilePackSize?.(layer) ?? 4;
   }
+  hasBlock(key: string): boolean {
+    if (this.reader.blockDescriptor) {
+      return this.reader.blockDescriptor(key) !== undefined;
+    }
+    return Boolean(this.reader.index?.blocks.some((b) => b.key === key));
+  }
+  private layerPart(layer: MapLayer): Coverage | undefined {
+    return (
+      this.parts.get(layer) ??
+      (layer === "water" ? this.parts.get("ocean") : undefined)
+    );
+  }
   coversBlock(b: Block): boolean {
     const layer = tileLayer(b.key);
     const addr = spatialAddress(b.key);
@@ -181,7 +236,7 @@ export class CoveredTiles {
       Math.min(n, (x + 1) * scale) / n,
       Math.min(n, (y + 1) * scale) / n,
     );
-    return (layer ? [this.parts.get(layer)] : [...this.parts.values()]).some(
+    return (layer ? [this.layerPart(layer)] : [...this.parts.values()]).some(
       (p) => p && geomIntersects(p, cell),
     );
   }
@@ -205,8 +260,8 @@ export class CoveredTiles {
         const layer = tileLayer(key);
         return (
           layer
-            ? [this.parts.get(layer)]
-            : args[5].map((l) => this.parts.get(l))
+            ? [this.layerPart(layer)]
+            : args[5].map((l) => this.layerPart(l))
         ).some((mask) => mask && geomIntersects(mask, cell));
       },
     };
