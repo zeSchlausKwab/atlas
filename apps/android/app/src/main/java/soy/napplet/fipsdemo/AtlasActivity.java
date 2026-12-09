@@ -11,10 +11,11 @@ import android.webkit.*;
 import android.widget.*;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.*;
 import java.util.concurrent.*;
 import org.json.*;
 
-/** Native owns trust and sockets. Only bundled renderer code runs in the WebView. */
+/** Native owns trust and sockets. Only bundled ATLAS v4 renderer code runs in the WebView. */
 public final class AtlasActivity extends Activity {
   static {
     System.loadLibrary("soy_fips_demo");
@@ -36,13 +37,15 @@ public final class AtlasActivity extends Activity {
       };
   private final ExecutorService worker = Executors.newSingleThreadExecutor();
   private LinearLayout root, settings, maps;
-  private EditText address, peer, catalog, publisher, bootstrapPeer;
-  private LinearLayout advanced, legacy;
+  private EditText address, peer, bootstrapPeer;
+  private LinearLayout advanced;
   private RadioGroup transport;
   private TextView status, diagnostics;
   private Button connect, toggle, mapPicker, layerPicker;
-  private JSONArray offers = new JSONArray(), profiles = new JSONArray();
-  private String pendingRoot = "";
+  private JSONArray offers = new JSONArray(),
+      selectedOffers = new JSONArray(),
+      profiles = new JSONArray();
+  private Set<String> pendingRoots = Collections.emptySet();
   private WebView web;
   private volatile boolean active = false;
   private boolean busy = false,
@@ -50,7 +53,6 @@ public final class AtlasActivity extends Activity {
       pageReady = false,
       autoConnect = true,
       hasSettings = false;
-  private JSONObject selected;
   private ConnectivityManager connectivity;
   private Network network;
   private ConnectivityManager.NetworkCallback networkCallback;
@@ -73,7 +75,7 @@ public final class AtlasActivity extends Activity {
     LinearLayout bar = new LinearLayout(this);
     bar.setGravity(Gravity.CENTER_VERTICAL);
     bar.setPadding(dp(12), 0, dp(8), 0);
-    TextView title = text("atlas. / Native FIPS", 21);
+    TextView title = text("atlas. / Native FIPS v4", 21);
     bar.addView(title, new LinearLayout.LayoutParams(0, dp(52), 1));
     toggle = button("Connection");
     bar.addView(toggle);
@@ -82,7 +84,7 @@ public final class AtlasActivity extends Activity {
     settings = column();
     settings.setPadding(dp(16), 0, dp(16), dp(12));
     scroll.addView(settings);
-    root.addView(scroll, new LinearLayout.LayoutParams(-1, dp(300)));
+    root.addView(scroll, new LinearLayout.LayoutParams(-1, dp(280)));
     toggle.setOnClickListener(
         v ->
             scroll.setVisibility(
@@ -109,17 +111,14 @@ public final class AtlasActivity extends Activity {
                 advanced.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
     bootstrapPeer = field("Entry peer · npub", "", advanced);
     address = field("Entry endpoint · numeric IP:port", "", advanced);
-    legacy = column();
-    advanced.addView(legacy);
-    catalog = field("Legacy pinned catalog · SHA-256", "", legacy);
-    publisher = field("Legacy catalog publisher · hex", "", legacy);
     Button paste = button("Paste connection JSON");
     settings.addView(paste);
     paste.setOnClickListener(v -> paste());
     TextView note =
         text(
-            "Choose a map host by npub. Native FIPS finds it through the configured entry peer. "
-                + "Reconnect to refresh its signed map catalog. No DNS, HTTP, WebSocket or VPN.",
+            "Choose a map host by npub. Native FIPS verifies its signed ATLAS v4 catalog and "
+                + "composes selected maps directly with Merkle verification. No DNS, HTTP, "
+                + "WebSocket or VPN.",
             12);
     settings.addView(note);
     connect = button("Connect & discover");
@@ -155,8 +154,17 @@ public final class AtlasActivity extends Activity {
     setContentView(root);
     String saved =
         state == null
-            ? getPreferences(0).getString("connection-v3", null)
+            ? getPreferences(0).getString("connection-v4", null)
             : state.getString("connection");
+    if (saved == null && state == null) {
+      String previous = getPreferences(0).getString("connection-v3", null);
+      if (previous != null) {
+        try {
+          if (new JSONObject(previous).optJSONObject("bootstrap") != null) saved = previous;
+        } catch (JSONException ignored) {
+        }
+      }
+    }
     if (saved != null) apply(saved);
     else
       try {
@@ -258,7 +266,7 @@ public final class AtlasActivity extends Activity {
     input.setMinLines(4);
     new AlertDialog.Builder(this)
         .setTitle("Public connection details")
-        .setMessage("Paste the JSON from atlas-peer. No secret keys are needed.")
+        .setMessage("Paste the FIPS npub connection JSON from atlas-peer. No secret keys needed.")
         .setView(input)
         .setPositiveButton("Use details", (d, w) -> apply(input.getText().toString()))
         .setNegativeButton("Cancel", null)
@@ -271,14 +279,12 @@ public final class AtlasActivity extends Activity {
       JSONObject c = new JSONObject(value);
       String t = c.getString("transport");
       if (!t.equals("tcp") && !t.equals("udp")) throw new Exception("Choose TCP or UDP");
-      transport.check(t.equals("tcp") ? R.id.tcp : R.id.udp);
       JSONObject seed = c.optJSONObject("bootstrap");
-      address.setText(seed == null ? c.optString("address") : seed.getString("address"));
-      bootstrapPeer.setText(seed == null ? "" : seed.getString("peer"));
+      if (seed == null) throw new Exception("Expected FIPS npub connection JSON with bootstrap");
+      transport.check(t.equals("tcp") ? R.id.tcp : R.id.udp);
+      bootstrapPeer.setText(seed.getString("peer"));
+      address.setText(seed.getString("address"));
       peer.setText(c.getString("peer"));
-      catalog.setText(c.optString("catalog"));
-      publisher.setText(c.optString("publisher"));
-      legacy.setVisibility(seed == null ? View.VISIBLE : View.GONE);
       hasSettings = true;
       status.setText("Details loaded · automatic native connection");
     } catch (Exception e) {
@@ -301,17 +307,10 @@ public final class AtlasActivity extends Activity {
     JSONObject c = new JSONObject();
     c.put("transport", transport.getCheckedRadioButtonId() == R.id.tcp ? "tcp" : "udp");
     c.put("peer", peer.getText().toString().trim());
-    String entry = bootstrapPeer.getText().toString().trim();
-    if (!entry.isEmpty()) {
-      JSONObject seed = new JSONObject();
-      seed.put("peer", entry);
-      seed.put("address", address.getText().toString().trim());
-      c.put("bootstrap", seed);
-    } else {
-      c.put("address", address.getText().toString().trim());
-      c.put("catalog", catalog.getText().toString().trim());
-      c.put("publisher", publisher.getText().toString().trim());
-    }
+    JSONObject seed = new JSONObject();
+    seed.put("peer", bootstrapPeer.getText().toString().trim());
+    seed.put("address", address.getText().toString().trim());
+    c.put("bootstrap", seed);
     return c.toString();
   }
 
@@ -329,11 +328,13 @@ public final class AtlasActivity extends Activity {
       active = true;
       bytes = 0;
       blobs = 0;
-      selected = null;
+      offers = new JSONArray();
+      selectedOffers = new JSONArray();
+      pendingRoots = Collections.emptySet();
       mapPicker.setEnabled(false);
       layerPicker.setEnabled(false);
       carrier = transport.getCheckedRadioButtonId() == R.id.tcp ? "tcp" : "udp";
-      getPreferences(0).edit().putString("connection-v3", c).apply();
+      getPreferences(0).edit().putString("connection-v4", c).apply();
       connect.setText("Cancel / disconnect");
       status.setText("Starting native FIPS…");
       setInputs(false);
@@ -347,15 +348,14 @@ public final class AtlasActivity extends Activity {
     address.setEnabled(enabled);
     bootstrapPeer.setEnabled(enabled);
     peer.setEnabled(enabled);
-    catalog.setEnabled(enabled);
-    publisher.setEnabled(enabled);
     for (int n = 0; n < transport.getChildCount(); n++) transport.getChildAt(n).setEnabled(enabled);
   }
 
   private void disconnect(String reason) {
     lifecycleHandler.removeCallbacks(retryStart);
     active = false;
-    selected = null;
+    selectedOffers = new JSONArray();
+    pendingRoots = Collections.emptySet();
     nativeClose();
     mapPicker.setEnabled(false);
     layerPicker.setEnabled(false);
@@ -376,7 +376,8 @@ public final class AtlasActivity extends Activity {
             if (stage.equals("closed") || stage.equals("error")) {
               active = false;
               busy = false;
-              selected = null;
+              selectedOffers = new JSONArray();
+              pendingRoots = Collections.emptySet();
               mapPicker.setEnabled(false);
               layerPicker.setEnabled(false);
               setInputs(true);
@@ -398,12 +399,12 @@ public final class AtlasActivity extends Activity {
               bytes = e.getLong("bytes");
               blobs = e.optLong("blobs");
               diagnostics.setText(
-                  carrier.toUpperCase(java.util.Locale.ROOT)
+                  carrier.toUpperCase(Locale.ROOT)
                       + " · "
-                      + String.format(java.util.Locale.ROOT, "%,d", bytes)
+                      + String.format(Locale.ROOT, "%,d", bytes)
                       + " verified bytes · "
                       + blobs
-                      + " blobs · verified host");
+                      + " blobs · verified v4 host");
             }
             if (stage.equals("blob")) {
               if (pageReady)
@@ -422,23 +423,52 @@ public final class AtlasActivity extends Activity {
             status.setText(e.optString("message"));
             Log.i("AtlasNative", stage + " carrier=" + carrier);
             if (stage.equals("catalog")) {
-              offers = e.getJSONArray("offers");
+              JSONArray raw = e.getJSONArray("offers");
+              JSONArray v4 = new JSONArray();
+              for (int n = 0; n < raw.length(); n++) {
+                JSONObject offer = raw.optJSONObject(n);
+                if (!rootOf(offer).isEmpty()) v4.put(offer);
+              }
+              offers = v4;
               mapPicker.setEnabled(offers.length() > 0);
-              String preferred = getPreferences(0).getString("map:" + peer.getText(), "");
-              int choice = 0;
-              for (int n = 0; n < offers.length(); n++)
-                if (preferred.equals(rootOf(offers.getJSONObject(n)))) choice = n;
-              if (offers.length() > 0) selectMap(offers.getJSONObject(choice));
+              if (offers.length() == 0) {
+                status.setText("No ATLAS v4 maps offered by this host");
+                return;
+              }
+              Set<String> disabled = disabledRoots();
+              ArrayList<JSONObject> initial = new ArrayList<>();
+              for (int n = 0; n < offers.length(); n++) {
+                JSONObject offer = offers.optJSONObject(n);
+                if (!disabled.contains(rootOf(offer))) initial.add(offer);
+              }
+              if (initial.isEmpty()) {
+                for (int n = 0; n < offers.length(); n++) initial.add(offers.optJSONObject(n));
+              }
+              selectMaps(initial);
             }
             if (stage.equals("selected")) {
-              JSONObject offer = e.getJSONObject("offer");
-              if (!rootOf(offer).equals(pendingRoot)) return;
-              selected = offer;
-              getPreferences(0).edit().putString("map:" + peer.getText(), pendingRoot).apply();
-              mapPicker.setText(mapName(offer));
+              JSONArray granted = e.optJSONArray("offers");
+              if (granted == null) {
+                granted = new JSONArray();
+                JSONObject single = e.optJSONObject("offer");
+                if (single != null) granted.put(single);
+              }
+              Set<String> grantedRoots = new HashSet<>();
+              for (int n = 0; n < granted.length(); n++) {
+                String r = rootOf(granted.optJSONObject(n));
+                if (!r.isEmpty()) grantedRoots.add(r);
+              }
+              if (grantedRoots.isEmpty() || !grantedRoots.equals(pendingRoots)) return;
+              selectedOffers = granted;
+              if (selectedOffers.length() == 1) {
+                mapPicker.setText(mapName(selectedOffers.optJSONObject(0)));
+              } else {
+                mapPicker.setText(
+                    "Maps (" + selectedOffers.length() + "/" + offers.length() + ")");
+              }
               layerPicker.setEnabled(true);
               ((View) settings.getParent()).setVisibility(View.GONE);
-              Log.i("AtlasNative", "selected root=" + pendingRoot + " name=" + mapName(offer));
+              Log.i("AtlasNative", "selected count=" + selectedOffers.length());
               openSelected();
             }
           } catch (Exception e) {
@@ -448,11 +478,15 @@ public final class AtlasActivity extends Activity {
   }
 
   private String rootOf(JSONObject offer) {
-    return offer.optJSONObject("hashtree").optString("root");
+    if (offer == null || offer.optInt("formatVersion") != 4) return "";
+    JSONObject manifest = offer.optJSONObject("manifest");
+    return manifest == null ? "" : manifest.optString("snapshot", "");
   }
 
   private String mapName(JSONObject offer) {
+    if (offer == null) return "Atlas map";
     JSONObject m = offer.optJSONObject("manifest");
+    if (m == null) return "Atlas map";
     String name = m.optString("name", "Atlas map");
     JSONArray rasters = m.optJSONArray("rasters");
     if (rasters != null && rasters.length() > 0) {
@@ -465,100 +499,142 @@ public final class AtlasActivity extends Activity {
     return name;
   }
 
-  private void selectMap(JSONObject offer) {
-    if (!active) return;
-    selected = null;
+  private String formatArchiveSize(double bytesValue) {
+    double mib = bytesValue / (1024.0 * 1024.0);
+    if (mib < 1024.0) return String.format(Locale.ROOT, "%.0f MiB", mib);
+    return String.format(Locale.ROOT, "%.2f GiB", mib / 1024.0);
+  }
+
+  private Set<String> disabledRoots() {
+    Set<String> stored =
+        getPreferences(0).getStringSet("disabled-maps:" + peer.getText().toString().trim(), null);
+    return stored == null ? Collections.emptySet() : new HashSet<>(stored);
+  }
+
+  private void saveDisabledRoots(Set<String> disabled) {
+    getPreferences(0)
+        .edit()
+        .putStringSet("disabled-maps:" + peer.getText().toString().trim(), disabled)
+        .apply();
+  }
+
+  private void selectMaps(List<JSONObject> chosen) {
+    if (!active || chosen.isEmpty()) return;
+    selectedOffers = new JSONArray();
     layerPicker.setEnabled(false);
-    web.evaluateJavascript("window.closeAtlas && window.closeAtlas()", null);
-    pendingRoot = rootOf(offer);
-    status.setText("Opening " + mapName(offer) + "…");
-    if (!nativeSubmit(pendingRoot, true)) disconnect("Native queue unavailable · reconnect");
+    if (web != null)
+      web.evaluateJavascript("window.prepareComposition && window.prepareComposition()", null);
+    JSONArray rootsJson = new JSONArray();
+    Set<String> nextPending = new HashSet<>();
+    for (JSONObject offer : chosen) {
+      String r = rootOf(offer);
+      if (!r.isEmpty() && nextPending.add(r)) rootsJson.put(r);
+    }
+    if (nextPending.isEmpty()) return;
+    pendingRoots = nextPending;
+    status.setText(
+        chosen.size() == 1
+            ? "Opening " + mapName(chosen.get(0)) + "…"
+            : "Composing " + chosen.size() + " ATLAS v4 maps…");
+    if (!nativeSubmit(rootsJson.toString(), true))
+      disconnect("Native queue unavailable · reconnect");
   }
 
   private void chooseMap() {
     if (!active || offers.length() == 0) return;
     String[] names = new String[offers.length()];
-    int current = -1;
+    boolean[] checked = new boolean[offers.length()];
+    Set<String> current = new HashSet<>(pendingRoots);
     for (int n = 0; n < offers.length(); n++) {
       JSONObject offer = offers.optJSONObject(n);
-      names[n] =
-          mapName(offer)
-              + String.format(
-                  java.util.Locale.ROOT,
-                  " · %.2f GiB archive",
-                  offer.optDouble("bytes") / (1024 * 1024 * 1024));
-      if (rootOf(offer).equals(pendingRoot)) current = n;
+      names[n] = mapName(offer) + " · " + formatArchiveSize(offer.optDouble("bytes"));
+      checked[n] = current.contains(rootOf(offer));
     }
     new AlertDialog.Builder(this)
-        .setTitle("Hosted maps · " + peer.getText())
-        .setSingleChoiceItems(
-            names,
-            current,
-            (dialog, n) -> {
-              selectMap(offers.optJSONObject(n));
-              dialog.dismiss();
+        .setTitle("ATLAS v4 maps (" + offers.length() + ") · " + peer.getText())
+        .setMultiChoiceItems(names, checked, (dialog, which, isChecked) -> checked[which] = isChecked)
+        .setPositiveButton(
+            "Apply",
+            (dialog, which) -> {
+              ArrayList<JSONObject> chosen = new ArrayList<>();
+              Set<String> disabled = new HashSet<>();
+              for (int n = 0; n < offers.length(); n++) {
+                JSONObject offer = offers.optJSONObject(n);
+                if (checked[n]) chosen.add(offer);
+                else disabled.add(rootOf(offer));
+              }
+              if (chosen.isEmpty()) {
+                status.setText("Keep at least one map enabled");
+                return;
+              }
+              saveDisabledRoots(disabled);
+              selectMaps(chosen);
             })
-        .setNegativeButton("Close", null)
+        .setNeutralButton(
+            "Select all",
+            (dialog, which) -> {
+              ArrayList<JSONObject> all = new ArrayList<>();
+              for (int n = 0; n < offers.length(); n++) all.add(offers.optJSONObject(n));
+              saveDisabledRoots(Collections.emptySet());
+              selectMaps(all);
+            })
+        .setNegativeButton("Cancel", null)
         .show();
   }
 
-  private JSONObject displaySettings(JSONObject offer) {
+  private JSONObject displaySettings() {
     try {
-      return new JSONObject(getPreferences(0).getString("display:" + rootOf(offer), "{}"));
+      return new JSONObject(getPreferences(0).getString("display-v4", "{}"));
     } catch (JSONException e) {
       return new JSONObject();
     }
   }
 
   private void chooseLayers() {
-    if (selected == null) return;
-    JSONObject offer = selected,
-        m = offer.optJSONObject("manifest"),
-        values = displaySettings(offer);
-    java.util.ArrayList<String> keys = new java.util.ArrayList<>(),
-        labels = new java.util.ArrayList<>();
-    JSONArray geometry = m.optJSONArray("tileLayers"), rasters = m.optJSONArray("rasters");
-    if (geometry == null)
-      geometry =
-          new JSONArray(
-              java.util.Arrays.asList("land", "water", "buildings", "roads", "railways", "peaks"));
-    if (geometry != null)
-      for (int n = 0; n < geometry.length(); n++) {
-        String key = geometry.optString(n);
-        keys.add(key);
-        switch (key) {
-          case "land":
-            labels.add("Landscape");
-            break;
-          case "water":
-            labels.add("Water & sea");
-            break;
-          case "roads":
-            labels.add("Roads & paths");
-            break;
-          case "buildings":
-            labels.add("Buildings");
-            break;
-          case "railways":
-            labels.add("Railways");
-            break;
-          case "peaks":
-            labels.add("Mountain geometry");
-            break;
-          default:
-            labels.add(key);
-        }
-      }
-    if (rasters != null)
+    if (selectedOffers.length() == 0) return;
+    JSONObject values = displaySettings();
+    ArrayList<String> keys = new ArrayList<>(), labels = new ArrayList<>();
+    ArrayList<Boolean> defaults = new ArrayList<>();
+
+    String[][] builtin = {
+      {"land", "Landscape", "true"},
+      {"water", "Water & ocean", "true"},
+      {"buildings", "Buildings", "true"},
+      {"roads", "Roads & paths", "true"},
+      {"railways", "Railways", "true"},
+      {"peaks", "Mountain peaks", "true"},
+      {"placeNames", "City & place names", "true"},
+      {"streetNames", "Street names", "true"},
+      {"pois", "Points of interest", "true"},
+      {"boundaries", "Administrative borders", "true"},
+      {"coverage", "Shard coverage outlines", "false"},
+    };
+    for (String[] row : builtin) {
+      keys.add(row[0]);
+      labels.add(row[1]);
+      defaults.add(Boolean.parseBoolean(row[2]));
+    }
+    Set<String> seenRasters = new HashSet<>();
+    for (int i = 0; i < selectedOffers.length(); i++) {
+      JSONObject m = selectedOffers.optJSONObject(i).optJSONObject("manifest");
+      JSONArray rasters = m == null ? null : m.optJSONArray("rasters");
+      if (rasters == null) continue;
       for (int n = 0; n < rasters.length(); n++) {
         JSONObject raster = rasters.optJSONObject(n);
-        keys.add("raster:" + raster.optString("id"));
-        labels.add(raster.optString("name", "Imagery"));
+        String rid = raster == null ? "" : raster.optString("id");
+        if (!rid.isEmpty() && seenRasters.add(rid)) {
+          keys.add("raster:" + rid);
+          labels.add(raster.optString("name", "Imagery"));
+          defaults.add(true);
+        }
       }
+    }
+
     boolean[] checked = new boolean[keys.size()];
-    for (int n = 0; n < checked.length; n++) checked[n] = values.optBoolean(keys.get(n), true);
+    for (int n = 0; n < checked.length; n++)
+      checked[n] = values.optBoolean(keys.get(n), defaults.get(n));
     new AlertDialog.Builder(this)
-        .setTitle("Display layers · " + mapName(offer))
+        .setTitle("Display layers & labels")
         .setMultiChoiceItems(
             labels.toArray(new String[0]), checked, (d, n, value) -> checked[n] = value)
         .setPositiveButton(
@@ -566,13 +642,10 @@ public final class AtlasActivity extends Activity {
             (d, w) -> {
               try {
                 for (int n = 0; n < keys.size(); n++) values.put(keys.get(n), checked[n]);
-                getPreferences(0)
-                    .edit()
-                    .putString("display:" + rootOf(offer), values.toString())
-                    .apply();
-                if (selected != null && rootOf(selected).equals(rootOf(offer)))
+                getPreferences(0).edit().putString("display-v4", values.toString()).apply();
+                if (selectedOffers.length() > 0)
                   web.evaluateJavascript("window.setAtlasDisplay(" + values + ")", null);
-                Log.i("AtlasNative", "display root=" + rootOf(offer) + " layers=" + values);
+                Log.i("AtlasNative", "display layers=" + values);
               } catch (JSONException e) {
                 status.setText("Could not update layers");
               }
@@ -582,9 +655,10 @@ public final class AtlasActivity extends Activity {
   }
 
   private void openSelected() {
-    if (pageReady && active && selected != null)
+    if (pageReady && active && selectedOffers.length() > 0)
       web.evaluateJavascript(
-          "window.openAtlas(" + selected.toString() + "," + displaySettings(selected) + ")", null);
+          "window.openComposition(" + selectedOffers.toString() + "," + displaySettings() + ")",
+          null);
   }
 
   @android.annotation.SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
@@ -679,7 +753,7 @@ public final class AtlasActivity extends Activity {
         "UTF-8",
         403,
         "Blocked",
-        java.util.Collections.emptyMap(),
+        Collections.emptyMap(),
         new ByteArrayInputStream(new byte[0]));
   }
 
@@ -697,14 +771,14 @@ public final class AtlasActivity extends Activity {
             if (!active) return;
             try {
               JSONObject e = new JSONObject(value);
-              if (e.has("root")
-                  && (selected == null || !e.optString("root").equals(rootOf(selected)))) return;
               if (e.has("error")) status.setText(e.getString("error"));
               else
                 status.setText(
                     "Map · z"
-                        + String.format(java.util.Locale.ROOT, "%.1f", e.optDouble("zoom"))
+                        + String.format(Locale.ROOT, "%.1f", e.optDouble("zoom"))
                         + " · "
+                        + e.optInt("sources", selectedOffers.length())
+                        + " maps · "
                         + e.optInt("tiles")
                         + "/"
                         + e.optInt("wanted")

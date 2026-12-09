@@ -1,35 +1,109 @@
-import { AtlasReader } from "../../../packages/format/src/reader";
-import { HashtreeSource } from "../../../packages/hashtree/src/source";
-import { AtlasMap } from "../../../packages/renderer/src/map";
-import init from "../../../packages/renderer/pkg/atlas_renderer";
-import wasm from "atlas-renderer-wasm";
-import { MAP_LAYERS } from "../../../packages/format/src/index";
-let activeOffer: any;
-function displayOptions(offer: any, settings: any = {}) {
-  // Older Atlas manifests omit tileLayers; retain their existing geometry behavior.
-  const available = offer.manifest.tileLayers ?? MAP_LAYERS;
-  return {
-    layers: MAP_LAYERS.filter(
-      (l) => available.includes(l) && settings[l] !== false,
-    ),
-    rasterLayers: Object.fromEntries(
-      (offer.manifest.rasters ?? []).map((r: any) => [
-        r.id,
-        { enabled: settings[`raster:${r.id}`] !== false, opacity: 1 },
-      ]),
-    ),
-  };
-}
+import { DecodedCache } from "../../../packages/format/src/cache";
+import { MAP_LAYERS, type MapLayer } from "../../../packages/format/src/index";
+import {
+  CompositionMap,
+  type CompositionMapSource,
+} from "../../../packages/renderer/src/composition";
+import type { RasterLayerViews } from "../../../packages/renderer/src/raster";
+import initRenderer from "../../../packages/renderer/pkg/atlas_renderer";
+import { initSpatialWasm } from "../../../packages/spatial/src/wasm";
+import rendererWasmBase64 from "atlas-renderer-wasm";
+import spatialWasmBase64 from "atlas-spatial-wasm";
+import { V4CatalogReader, type V4CatalogOffer } from "./v4-reader";
 
 declare const AtlasResources: {
   blob(json: string): boolean;
   report(json: string): void;
 };
-const host = window as any;
-let sequence = 0,
-  generation = 0,
-  map: AtlasMap | undefined,
-  reader: AtlasReader | undefined;
+
+interface DisplaySettings {
+  land?: boolean;
+  water?: boolean;
+  buildings?: boolean;
+  roads?: boolean;
+  railways?: boolean;
+  peaks?: boolean;
+  placeNames?: boolean;
+  streetNames?: boolean;
+  pois?: boolean;
+  boundaries?: boolean;
+  coverage?: boolean;
+  [key: string]: boolean | undefined;
+}
+
+const SOURCE_COLORS = [
+  "#2f6f62",
+  "#4c6d92",
+  "#8a5b3b",
+  "#6e558a",
+  "#3e7b4f",
+  "#9a4f5e",
+];
+
+function decodeBase64(value: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(value);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+function defaultSourcePriority(offer: V4CatalogOffer): number {
+  const caps = offer.manifest.capabilities ?? [];
+  if (caps.includes("ocean-basemap")) return 1;
+  if (offer.manifest.maxZoom <= 6) return 2;
+  return 0;
+}
+
+function sortOffers(offers: readonly V4CatalogOffer[]): V4CatalogOffer[] {
+  return [...offers]
+    .filter((o) => o && o.formatVersion === 4 && o.manifest?.snapshot)
+    .sort((a, b) => {
+      const pa = defaultSourcePriority(a);
+      const pb = defaultSourcePriority(b);
+      if (pa !== pb) return pa - pb;
+      return a.manifest.name.localeCompare(b.manifest.name);
+    });
+}
+
+function globalVectorLayers(settings: DisplaySettings): MapLayer[] {
+  return MAP_LAYERS.filter((layer) => settings[layer] !== false);
+}
+
+function rasterViewsFor(
+  offer: V4CatalogOffer,
+  settings: DisplaySettings,
+): RasterLayerViews {
+  return Object.fromEntries(
+    (offer.manifest.rasters ?? []).map((r) => [
+      r.id,
+      { enabled: settings[`raster:${r.id}`] !== false, opacity: 1 },
+    ]),
+  );
+}
+
+function updateAttribution(offers: readonly V4CatalogOffer[]) {
+  const items = new Set<string>(["© OpenStreetMap contributors · ODbL"]);
+  for (const offer of offers) {
+    if (offer.manifest.source?.attribution)
+      items.add(offer.manifest.source.attribution);
+    for (const raster of offer.manifest.rasters ?? []) {
+      if (raster.source?.attribution) items.add(raster.source.attribution);
+    }
+  }
+  document.querySelector("footer")!.textContent = [...items].join(" · ");
+}
+
+const host = window as unknown as Record<string, unknown>;
+let sequence = 0;
+let generation = 0;
+let wasmInitPromise: Promise<void> | undefined;
+let map: CompositionMap | undefined;
+let savedCamera: { center: [number, number]; zoom: number } | undefined;
+let sharedCache: DecodedCache | undefined;
+let activeOffers: V4CatalogOffer[] = [];
+let activeSettings: DisplaySettings = {};
+const readers = new Map<string, V4CatalogReader>();
+
 const waiting = new Map<
   number,
   {
@@ -38,32 +112,50 @@ const waiting = new Map<
     clean: () => void;
   }
 >();
+
 const status = document.getElementById("status")!;
-function error(message: string) {
+
+function reportError(message: string) {
   status.textContent = message;
   AtlasResources.report(JSON.stringify({ error: message.slice(0, 2000) }));
 }
-function close() {
+
+function ensureWasm(): Promise<void> {
+  if (!wasmInitPromise) {
+    wasmInitPromise = Promise.all([
+      initRenderer({ module_or_path: decodeBase64(rendererWasmBase64) }),
+      initSpatialWasm({ module_or_path: decodeBase64(spatialWasmBase64) }),
+    ]).then(() => {});
+  }
+  return wasmInitPromise;
+}
+
+function closeSession() {
   generation++;
   map?.destroy();
-  reader?.dispose();
   map = undefined;
-  reader = undefined;
+  for (const r of readers.values()) r.dispose();
+  readers.clear();
+  sharedCache?.clear();
+  sharedCache = undefined;
+  activeOffers = [];
   for (const p of waiting.values()) {
     p.clean();
     p.reject(new Error("Native session closed"));
   }
   waiting.clear();
 }
-host.atlasResponse = (event: any) => {
+
+host.atlasResponse = (event: { id: number; data?: string; error?: string }) => {
   const p = waiting.get(event.id);
   if (!p) return;
   waiting.delete(event.id);
   p.clean();
   if (event.error) p.reject(new Error(event.error));
-  else p.resolve(Uint8Array.from(atob(event.data), (c) => c.charCodeAt(0)));
+  else p.resolve(decodeBase64(event.data ?? ""));
 };
-function blob(
+
+function requestBlob(
   root: string,
   hash: string,
   signal: AbortSignal,
@@ -90,64 +182,120 @@ function blob(
     }
   });
 }
-host.setAtlasDisplay = (settings: any) => {
-  if (!map || !activeOffer) return;
-  const options = displayOptions(activeOffer, settings);
-  map.setLayers(options.layers);
-  map.setRasterLayers(options.rasterLayers);
+
+function buildCompositionSources(
+  offers: readonly V4CatalogOffer[],
+  settings: DisplaySettings,
+): CompositionMapSource[] {
+  const showBoundaries = settings.boundaries !== false;
+  const showLabels =
+    settings.placeNames !== false ||
+    settings.streetNames !== false ||
+    settings.pois !== false;
+  return offers.map((offer, idx) => {
+    const reader = readers.get(offer.manifest.snapshot)!;
+    const available = offer.manifest.tileLayers ?? [...MAP_LAYERS];
+    return {
+      id: offer.id || offer.manifest.snapshot,
+      manifest: reader.index.manifest,
+      reader: reader.asAtlasReader(),
+      enabled: true,
+      layers: available.filter((l) => MAP_LAYERS.includes(l)),
+      labels:
+        showLabels && reader.index.manifest.capabilities.includes("map-labels"),
+      boundaries:
+        showBoundaries &&
+        reader.index.manifest.capabilities.includes("boundary-rendering"),
+      color: SOURCE_COLORS[idx % SOURCE_COLORS.length]!,
+      rasterOpacity: 1,
+      rasterLayers: rasterViewsFor(offer, settings),
+    };
+  });
+}
+
+function applyDisplaySettings(settings: DisplaySettings) {
+  activeSettings = { ...settings };
+  if (!map || !activeOffers.length) return;
+  map.coverage = Boolean(settings.coverage);
+  map.setLayers(globalVectorLayers(settings));
+  map.setLabels(
+    settings.streetNames !== false,
+    settings.pois !== false,
+    settings.placeNames !== false,
+  );
+  map.setSources(buildCompositionSources(activeOffers, settings));
+}
+
+host.setAtlasDisplay = (settings: DisplaySettings = {}) => {
+  applyDisplaySettings(settings);
 };
-host.openAtlas = async (offer: any, settings: any = {}) => {
-  close();
+
+async function openComposition(
+  rawOffers: V4CatalogOffer[],
+  settings: DisplaySettings = {},
+) {
+  const sorted = sortOffers(Array.isArray(rawOffers) ? rawOffers : []);
+  if (!sorted.length) {
+    closeSession();
+    reportError("No ATLAS v4 maps selected.");
+    return;
+  }
+
+  const restore =
+    map !== undefined
+      ? { center: [...map.center] as [number, number], zoom: map.zoom }
+      : savedCamera;
+  savedCamera = undefined;
+
+  closeSession();
   const run = generation;
-  activeOffer = offer;
-  document.querySelector("footer")!.textContent = [
-    ...new Set([
-      "© OpenStreetMap contributors · ODbL",
-      ...(offer.manifest.rasters ?? [])
-        .map((r: any) => r.source?.attribution)
-        .filter(Boolean),
-    ]),
-  ].join(" · ");
-  status.textContent = "Opening verified Atlas directory…";
+  activeOffers = sorted;
+  activeSettings = { ...settings };
+  updateAttribution(sorted);
+  status.textContent =
+    sorted.length === 1
+      ? `Opening ${sorted[0]!.manifest.name}…`
+      : `Opening ${sorted.length} verified ATLAS v4 maps…`;
+
   try {
-    await init({
-      module_or_path: Uint8Array.from(atob(wasm), (c) => c.charCodeAt(0)),
-    });
+    await ensureWasm();
     if (run !== generation) return;
-    const source = new HashtreeSource(
-      `htree://${offer.hashtree.root}`,
-      offer.hashtree,
-      undefined,
-      {
-        allowHttpFallback: false,
-        requestTimeoutMs: 120000,
-        memoryBytes: 8 * 1024 ** 2,
-        fetchBlob: (hash, signal) => blob(offer.hashtree.root, hash, signal),
-      },
-    );
-    const current = new AtlasReader(source, undefined, {
-      purposes: ["map"],
-      directoryBudget: 4 * 1024 ** 2,
+
+    sharedCache = new DecodedCache({
+      map: 24 * 1024 * 1024,
+      labels: 6 * 1024 * 1024,
+      semantic: 4 * 1024 * 1024,
+      routing: 0,
+      directory: 1024 * 1024,
     });
-    reader = current;
-    await current.open();
-    if (run !== generation) {
-      current.dispose();
-      return;
-    }
-    if (current.index.manifest.snapshot !== offer.manifest.snapshot)
-      throw new Error(
-        "Signed map snapshot does not match the verified Atlas manifest",
+
+    for (const offer of sorted) {
+      const root = offer.manifest.snapshot;
+      const reader = new V4CatalogReader(
+        offer,
+        (hash, signal) => requestBlob(root, hash, signal),
+        {
+          purposes: ["map", "labels"],
+          decodedCache: sharedCache,
+          directoryBudget: 2 * 1024 * 1024,
+        },
       );
-    const created = await AtlasMap.create(
+      readers.set(root, reader);
+    }
+
+    const created = await CompositionMap.create(
       document.getElementById("map") as HTMLCanvasElement,
-      current,
       (s) => {
         if (run !== generation) return;
-        status.textContent = `${offer.manifest.name} · z${s.zoom.toFixed(1)} · ${s.tiles}/${s.wanted} tiles${s.loading ? " · loading…" : " · ready"}`;
+        const label =
+          activeOffers.length === 1
+            ? activeOffers[0]!.manifest.name
+            : `${activeOffers.length} maps`;
+        status.textContent = `${label} · z${s.zoom.toFixed(1)} · ${s.tiles}/${s.wanted} tiles${s.loading ? " · loading…" : " · ready"}`;
         AtlasResources.report(
           JSON.stringify({
-            root: offer.hashtree.root,
+            sources: activeOffers.length,
+            activeSources: s.sources,
             zoom: s.zoom,
             tiles: s.tiles,
             wanted: s.wanted,
@@ -157,31 +305,57 @@ host.openAtlas = async (offer: any, settings: any = {}) => {
           }),
         );
       },
-      (message) => {
-        if (run === generation) error(message);
+      (_id, message) => {
+        if (run === generation) reportError(message);
       },
-      {
-        ...displayOptions(offer, settings),
-        placeNames: false,
-        streetNames: false,
-        pois: false,
-        cacheBudgets: { meshes: 48 * 1024 ** 2, labels: 1024 ** 2 },
-      },
+      48 * 1024 * 1024,
     );
+
     if (run !== generation) {
       created.destroy();
       return;
     }
+
     map = created;
+    created.coverage = Boolean(settings.coverage);
+    created.setLayers(globalVectorLayers(settings));
+    created.setLabels(
+      settings.streetNames !== false,
+      settings.pois !== false,
+      settings.placeNames !== false,
+    );
+    created.setSources(buildCompositionSources(sorted, settings));
+    if (restore) {
+      created.center = restore.center;
+      created.zoom = restore.zoom;
+      created.invalidate();
+    } else {
+      created.fit();
+    }
   } catch (e) {
-    if (run === generation) error(String(e));
+    if (run === generation) reportError(String(e));
   }
+}
+
+host.prepareComposition = () => {
+  if (map) {
+    savedCamera = {
+      center: [...map.center] as [number, number],
+      zoom: map.zoom,
+    };
+  }
+  closeSession();
 };
+host.openComposition = openComposition;
+host.openAtlas = (offer: V4CatalogOffer, settings: DisplaySettings = {}) =>
+  openComposition(offer ? [offer] : [], settings);
 host.closeAtlas = () => {
-  close();
+  savedCamera = undefined;
+  closeSession();
   status.textContent = "Disconnected · reconnect in Android to load map data";
 };
+
 document.getElementById("plus")!.onclick = () => map?.zoomBy(1);
 document.getElementById("minus")!.onclick = () => map?.zoomBy(-1);
 document.getElementById("fit")!.onclick = () => map?.fit();
-window.addEventListener("pagehide", close, { once: true });
+window.addEventListener("pagehide", closeSession, { once: true });

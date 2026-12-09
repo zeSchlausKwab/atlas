@@ -592,7 +592,8 @@ export class MapLabels {
     if (
       !this.directoryLoading &&
       directorySignature !== this.directorySignature &&
-      this.reader.index.pages.some((p) => p.prefix?.startsWith("labels/"))
+      (this.reader.index.pages.some((p) => p.prefix?.startsWith("labels/")) ||
+        Boolean(this.reader.family?.("labels")))
     ) {
       this.directorySignature = directorySignature;
       this.directoryLoading = true;

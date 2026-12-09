@@ -762,11 +762,10 @@ async fn serve(cli: ServeArgs) -> Result<()> {
                 &now_iso,
             );
             let maps = if let Some(store_arc) = status_store {
-                tokio::task::spawn_blocking(move || {
-                    store_arc
-                        .lock()
-                        .map(|mut s| s.stats())
-                        .unwrap_or_default()
+                let fallback_stats = last_map_stats.clone();
+                tokio::task::spawn_blocking(move || match store_arc.try_lock() {
+                    Ok(mut s) => s.stats(),
+                    Err(_) => fallback_stats,
                 })
                 .await
                 .unwrap_or(last_map_stats.clone())

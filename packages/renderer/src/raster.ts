@@ -162,9 +162,11 @@ export class RasterPlane {
     }
     const view = cameraBounds(camera);
     const toScreen = worldProjector(camera);
-    const hasPagedRasters = (this.reader.index.pages ?? []).some((p) =>
-      p.prefix?.startsWith("raster/"),
-    );
+    const hasPagedRasters =
+      (this.reader.index.pages ?? []).some((p) =>
+        p.prefix?.startsWith("raster/"),
+      ) ||
+      (this.reader.index.families ?? []).some((f) => f.id.startsWith("raster:"));
 
     for (const layer of rasters) {
       const layerView = layers[layer.id];

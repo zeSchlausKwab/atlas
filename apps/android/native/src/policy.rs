@@ -1,11 +1,18 @@
 //! Native trust boundary. Page code can neither grant roots nor introduce descendants.
-use crate::{MAX_BLOB, verify};
+use crate::{
+    MAX_BLOB,
+    atlas_v4::{IndexCodec, decode_fam1, decode_pag1, decompress_bounded},
+    verify,
+};
 use anyhow::{Context, Result, ensure};
 use secp256k1::{Message, Secp256k1, XOnlyPublicKey, schnorr::Signature};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+pub const MAX_CATALOG_MAPS: usize = 128;
+const MAX_POLICY_LINKS: usize = 4_000_000;
 
 pub fn hash(value: &str) -> Result<[u8; 32]> {
     ensure!(
@@ -177,9 +184,24 @@ impl Event {
         Ok((offer, expires, server))
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
+enum LinkKind {
+    Leaf,
+    HashtreeNode,
+    V4Fam1 {
+        codec: IndexCodec,
+        family_id: String,
+        merkle_root: [u8; 32],
+    },
+    V4Pag1 {
+        codec: IndexCodec,
+        page_key: String,
+        page_content_hash: [u8; 32],
+    },
+}
+#[derive(Clone, Debug, PartialEq)]
 struct Link {
-    kind: u8,
+    kind: LinkKind,
     size: u64,
     depth: u8,
 }
@@ -205,7 +227,7 @@ pub struct Policy {
     roots: HashMap<String, Root>,
     pub offers: Vec<Value>,
     pub server: Option<Value>,
-    grant: Option<String>,
+    grants: HashSet<String>,
     count: usize,
 }
 impl Policy {
@@ -213,14 +235,14 @@ impl Policy {
         ensure!(bytes.len() <= MAX_BLOB, "Catalog too large");
         let events: Vec<Event> = serde_json::from_slice(bytes)?;
         ensure!(
-            !events.is_empty() && events.len() <= 16,
-            "Native catalog must contain 1–16 maps"
+            !events.is_empty() && events.len() <= MAX_CATALOG_MAPS,
+            "Native catalog must contain 1–{MAX_CATALOG_MAPS} maps"
         );
         let mut p = Self {
             roots: HashMap::new(),
             offers: vec![],
             server: None,
-            grant: None,
+            grants: HashSet::new(),
             count: 0,
         };
         let mut ids = std::collections::HashSet::new();
@@ -258,7 +280,7 @@ impl Policy {
                     let mroot = fam["merkleRoot"]
                         .as_str()
                         .context("Missing family merkleRoot")?;
-                    hash(mroot)?;
+                    let mroot_bytes = hash(mroot)?;
                     let dir_hash = fam["directoryRootHash"]
                         .as_str()
                         .context("Missing family directoryRootHash")?;
@@ -270,13 +292,11 @@ impl Policy {
                         dir_len > 0 && dir_len <= MAX_BLOB as u64,
                         "Invalid family directoryRootLength"
                     );
-                    ensure!(
-                        matches!(
-                            fam["directoryRootCodec"].as_str(),
-                            Some("zstd" | "gzip")
-                        ),
-                        "Invalid family directoryRootCodec"
-                    );
+                    let dir_codec = match fam["directoryRootCodec"].as_str() {
+                        Some("zstd") => IndexCodec::Zstd,
+                        Some("gzip") => IndexCodec::Gzip,
+                        _ => anyhow::bail!("Invalid family directoryRootCodec"),
+                    };
                     ensure!(
                         fam["blockPrefix"]
                             .as_str()
@@ -340,7 +360,11 @@ impl Policy {
                     links.insert(
                         dir_hash.to_owned(),
                         Link {
-                            kind: 0,
+                            kind: LinkKind::V4Fam1 {
+                                codec: dir_codec,
+                                family_id: fid.to_owned(),
+                                merkle_root: mroot_bytes,
+                            },
                             size: dir_len,
                             depth: 0,
                         },
@@ -370,7 +394,11 @@ impl Policy {
                     links: HashMap::from([(
                         root,
                         Link {
-                            kind: if size <= chunk { 0 } else { 1 },
+                            kind: if size <= chunk {
+                                LinkKind::Leaf
+                            } else {
+                                LinkKind::HashtreeNode
+                            },
                             size,
                             depth: 0,
                         },
@@ -388,16 +416,32 @@ impl Policy {
             self.roots.get(root).is_some_and(|r| r.expires > time),
             "Map root is not in the current signed catalog"
         );
-        self.grant = Some(root.to_owned());
+        self.grants.clear();
+        self.grants.insert(root.to_owned());
+        Ok(())
+    }
+    /// Grant access to multiple verified catalog roots simultaneously for multi-map composition.
+    pub fn select_many(&mut self, roots: &[String], time: u64) -> Result<()> {
+        ensure!(
+            !roots.is_empty() && roots.len() <= MAX_CATALOG_MAPS,
+            "Select between 1 and {MAX_CATALOG_MAPS} maps"
+        );
+        let mut next = HashSet::with_capacity(roots.len());
+        for root in roots {
+            hash(root)?;
+            ensure!(
+                self.roots.get(root).is_some_and(|r| r.expires > time),
+                "Map root is not in the current signed catalog"
+            );
+            next.insert(root.clone());
+        }
+        self.grants = next;
         Ok(())
     }
     pub fn check(&self, root: &str, blob: &str, time: u64) -> Result<()> {
         hash(root)?;
         hash(blob)?;
-        ensure!(
-            self.grant.as_deref() == Some(root),
-            "Map resource grant denied"
-        );
+        ensure!(self.grants.contains(root), "Map resource grant denied");
         let r = self.roots.get(root).context("Unknown map root")?;
         ensure!(
             r.expires > time,
@@ -414,13 +458,108 @@ impl Policy {
         ensure!(bytes.len() <= MAX_BLOB, "Oversized blob");
         verify(bytes, &hash(blob)?)?;
         let r = self.roots.get_mut(root).unwrap();
-        let parent = r.links[blob];
-        if parent.kind == 0 {
-            ensure!(
-                bytes.len() as u64 == parent.size,
-                "Hashtree leaf length mismatch"
-            );
-            return Ok(());
+        let parent = r.links[blob].clone();
+        match parent.kind {
+            LinkKind::Leaf => {
+                ensure!(
+                    bytes.len() as u64 == parent.size,
+                    "Blob payload length mismatch"
+                );
+                return Ok(());
+            }
+            LinkKind::V4Fam1 {
+                codec,
+                family_id,
+                merkle_root,
+            } => {
+                ensure!(
+                    bytes.len() as u64 == parent.size,
+                    "FAM1 blob length mismatch"
+                );
+                let raw = decompress_bounded(bytes, codec, MAX_BLOB)?;
+                let fam = decode_fam1(&raw)?;
+                ensure!(fam.family_id == family_id, "FAM1 familyId mismatch");
+                ensure!(fam.merkle_root == merkle_root, "FAM1 Merkle root mismatch");
+                let mut children = HashMap::with_capacity(fam.pages.len());
+                for p in fam.pages {
+                    ensure!(
+                        p.page_blob_length > 0 && p.page_blob_length as usize <= MAX_BLOB,
+                        "Invalid PAG1 blob length in FAM1"
+                    );
+                    let page_codec = IndexCodec::from_u8(p.page_codec)?;
+                    let h = hex::encode(p.page_blob_hash);
+                    let child = Link {
+                        kind: LinkKind::V4Pag1 {
+                            codec: page_codec,
+                            page_key: p.page_key,
+                            page_content_hash: p.page_content_hash,
+                        },
+                        size: p.page_blob_length as u64,
+                        depth: 1,
+                    };
+                    children.entry(h).or_insert(child);
+                }
+                let added = children
+                    .keys()
+                    .filter(|h| !r.links.contains_key(*h))
+                    .count();
+                ensure!(
+                    self.count + added <= MAX_POLICY_LINKS,
+                    "Resource proof limit reached"
+                );
+                r.links.extend(children);
+                self.count += added;
+                return Ok(());
+            }
+            LinkKind::V4Pag1 {
+                codec,
+                page_key,
+                page_content_hash,
+            } => {
+                ensure!(
+                    bytes.len() as u64 == parent.size,
+                    "PAG1 blob length mismatch"
+                );
+                let raw = decompress_bounded(bytes, codec, MAX_BLOB)?;
+                let page = decode_pag1(&raw)?;
+                ensure!(page.page_key == page_key, "PAG1 pageKey mismatch");
+                ensure!(
+                    page.content_hash() == page_content_hash,
+                    "PAG1 Merkle content hash mismatch"
+                );
+                let mut children = HashMap::with_capacity(page.entries.len());
+                for e in page.entries {
+                    ensure!(
+                        e.stored_length <= MAX_BLOB as u64,
+                        "Invalid v4 block storedLength"
+                    );
+                    let h = hex::encode(e.payload_hash);
+                    let child = Link {
+                        kind: LinkKind::Leaf,
+                        size: e.stored_length,
+                        depth: 2,
+                    };
+                    if let Some(old) = r.links.get(&h).or_else(|| children.get(&h)) {
+                        ensure!(
+                            old.size == child.size,
+                            "Conflicting v4 block length for digest"
+                        );
+                    }
+                    children.entry(h).or_insert(child);
+                }
+                let added = children
+                    .keys()
+                    .filter(|h| !r.links.contains_key(*h))
+                    .count();
+                ensure!(
+                    self.count + added <= MAX_POLICY_LINKS,
+                    "Resource proof limit reached"
+                );
+                r.links.extend(children);
+                self.count += added;
+                return Ok(());
+            }
+            LinkKind::HashtreeNode => {}
         }
         ensure!(parent.depth < 16, "Hashtree depth exceeded");
         let mut cursor = std::io::Cursor::new(bytes);
@@ -445,7 +584,11 @@ impl Policy {
             ensure!(sum <= parent.size, "Hashtree subtree length mismatch");
             let h = hex::encode(l.h);
             let child = Link {
-                kind: l.t,
+                kind: if l.t == 0 {
+                    LinkKind::Leaf
+                } else {
+                    LinkKind::HashtreeNode
+                },
                 size: l.s,
                 depth: parent.depth + 1,
             };
@@ -463,7 +606,7 @@ impl Policy {
             .filter(|h| !r.links.contains_key(*h))
             .count();
         ensure!(
-            self.count + added <= 1_000_000,
+            self.count + added <= MAX_POLICY_LINKS,
             "Resource proof limit reached"
         );
         r.links.extend(children);
@@ -787,5 +930,150 @@ mod tests {
         let (_, empty_bytes) =
             crate::server::signed_catalog(&[empty_fam], "peer", secret).unwrap();
         assert!(Policy::discover(&empty_bytes, &publisher, "peer", t).is_err());
+    }
+
+    #[test]
+    fn v4_merkle_chain_and_multi_map_composition_grants() {
+        use crate::atlas_v4::{
+            CODEC_ZSTD, Fam1PageEntry, Fam1Root, PAGE_KIND_ROOT, Pag1Entry, Pag1Page,
+            compress_zstd, compute_family_merkle_root, encode_fam1, encode_pag1,
+        };
+
+        let secret = [29u8; 32];
+        let mut offers = Vec::new();
+        let mut roots = Vec::new();
+        let mut first_chain = None;
+
+        // Build 20 distinct v4 maps (exceeding the legacy 16-map limit).
+        for idx in 0..20usize {
+            let payload_raw = format!("TIL3-payload-{idx}").into_bytes();
+            let payload_blob = compress_zstd(&payload_raw);
+            let payload_hash: [u8; 32] = Sha256::digest(&payload_blob).into();
+
+            let page = Pag1Page {
+                page_key: "root".into(),
+                entries: vec![Pag1Entry {
+                    key: format!("tile/roads/0/0/{idx}"),
+                    codec: CODEC_ZSTD,
+                    stored_length: payload_blob.len() as u64,
+                    raw_length: payload_raw.len() as u64,
+                    features: 1,
+                    z: Some(0),
+                    x: Some(0),
+                    y: Some(idx as u32),
+                    payload_hash,
+                }],
+            };
+            let page_raw = encode_pag1(&page).unwrap();
+            let page_blob = compress_zstd(&page_raw);
+            let page_blob_hash: [u8; 32] = Sha256::digest(&page_blob).into();
+            let page_content_hash = page.content_hash();
+
+            let merkle_root = compute_family_merkle_root(
+                "tile:roads",
+                "atlas/tile",
+                3,
+                &[page_content_hash],
+            );
+            let fam = Fam1Root {
+                family_id: "tile:roads".into(),
+                schema_id: "atlas/tile".into(),
+                schema_version: 3,
+                merkle_root,
+                total_bytes: payload_blob.len() as u64,
+                total_blocks: 1,
+                tile_pack: None,
+                pages: vec![Fam1PageEntry {
+                    page_key: "root".into(),
+                    page_kind: PAGE_KIND_ROOT,
+                    z: None,
+                    px: None,
+                    py: None,
+                    page_codec: CODEC_ZSTD,
+                    block_count: 1,
+                    page_blob_length: page_blob.len() as u32,
+                    page_raw_length: page_raw.len() as u32,
+                    page_blob_hash,
+                    page_content_hash,
+                }],
+            };
+            let fam_raw = encode_fam1(&fam).unwrap();
+            let fam_blob = compress_zstd(&fam_raw);
+            let fam_hash = hex::encode(Sha256::digest(&fam_blob));
+            let snapshot = hex::encode(Sha256::digest(format!("snapshot-{idx}")));
+
+            if idx == 0 {
+                first_chain = Some((
+                    snapshot.clone(),
+                    fam_hash.clone(),
+                    fam_blob.clone(),
+                    hex::encode(page_blob_hash),
+                    page_blob.clone(),
+                    hex::encode(payload_hash),
+                    payload_blob.clone(),
+                ));
+            }
+            roots.push(snapshot.clone());
+            offers.push(json!({
+                "id": format!("shard-{idx}"),
+                "formatVersion": 4,
+                "url": format!("atlas-v4://{snapshot}"),
+                "bytes": 10000 + idx as u64,
+                "manifest": {
+                    "snapshot": snapshot,
+                    "name": format!("Shard {idx}"),
+                    "bounds": [10.0, 46.0, 16.0, 49.0],
+                    "minZoom": 0,
+                    "maxZoom": 16
+                },
+                "families": [{
+                    "id": "tile:roads",
+                    "schema": { "id": "atlas/tile", "version": 3 },
+                    "merkleRoot": hex::encode(merkle_root),
+                    "directoryRootHash": fam_hash,
+                    "directoryRootLength": fam_blob.len(),
+                    "directoryRootCodec": "zstd",
+                    "blockPrefix": "tile/roads/",
+                    "encoding": "atlas-til3",
+                    "coverage": { "bounds": [10.0, 46.0, 16.0, 49.0], "minZoom": 0, "maxZoom": 16 },
+                    "bytes": payload_blob.len(),
+                    "blockCount": 1
+                }]
+            }));
+        }
+
+        let (publisher, catalog_bytes) =
+            crate::server::signed_catalog(&offers, "peer", secret).unwrap();
+        let t = now();
+        let mut policy = Policy::discover(&catalog_bytes, &publisher, "peer", t).unwrap();
+        assert_eq!(policy.offers.len(), 20);
+
+        // Select two roots simultaneously for multi-map composition.
+        policy.select_many(&[roots[0].clone(), roots[19].clone()], t).unwrap();
+        let (root0, fam_h, fam_blob, pag_h, pag_blob, leaf_h, leaf_blob) = first_chain.unwrap();
+
+        // Unselected map remains denied.
+        assert!(policy.check(&roots[5], &fam_h, t).is_err());
+
+        // Descendant PAG1 and Leaf are denied until their parent FAM1/PAG1 is cryptographically verified.
+        assert!(policy.check(&root0, &pag_h, t).is_err());
+        assert!(policy.check(&root0, &leaf_h, t).is_err());
+
+        // Tampered FAM1 blob is rejected and does NOT authorize PAG1.
+        assert!(policy.accept(&root0, &fam_h, b"tampered", t).is_err());
+        assert!(policy.check(&root0, &pag_h, t).is_err());
+
+        // Valid FAM1 authorizes PAG1, but not yet Leaf.
+        policy.accept(&root0, &fam_h, &fam_blob, t).unwrap();
+        policy.check(&root0, &pag_h, t).unwrap();
+        assert!(policy.check(&root0, &leaf_h, t).is_err());
+
+        // Valid PAG1 authorizes Leaf payload.
+        policy.accept(&root0, &pag_h, &pag_blob, t).unwrap();
+        policy.check(&root0, &leaf_h, t).unwrap();
+
+        // Tampered Leaf fails; exact Leaf passes.
+        assert!(policy.accept(&root0, &leaf_h, b"wrong-payload", t).is_err());
+        policy.accept(&root0, &leaf_h, &leaf_blob, t).unwrap();
     }
 }

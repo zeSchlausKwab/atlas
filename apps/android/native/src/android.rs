@@ -107,11 +107,24 @@ pub extern "system" fn Java_soy_napplet_fipsdemo_AtlasActivity_nativeSubmit(
     let result = (|| -> anyhow::Result<()> {
         anyhow::ensure!(!ATLAS_CANCEL.load(Ordering::SeqCst), "Closed");
         let text: String = env.get_string(&input)?.into();
-        anyhow::ensure!(text.len() <= 512, "Oversized bridge request");
         let command = if select != 0 {
-            crate::policy::hash(&text)?;
-            crate::atlas::Input::Select(text)
+            anyhow::ensure!(text.len() <= 16 * 1024, "Oversized selection request");
+            if text.starts_with('[') {
+                let roots: Vec<String> = serde_json::from_str(&text)?;
+                anyhow::ensure!(
+                    !roots.is_empty() && roots.len() <= crate::policy::MAX_CATALOG_MAPS,
+                    "Invalid selection count"
+                );
+                for root in &roots {
+                    crate::policy::hash(root)?;
+                }
+                crate::atlas::Input::SelectMany(roots)
+            } else {
+                crate::policy::hash(&text)?;
+                crate::atlas::Input::Select(text)
+            }
         } else {
+            anyhow::ensure!(text.len() <= 512, "Oversized bridge request");
             crate::atlas::Input::Blob(serde_json::from_str(&text)?)
         };
         ATLAS_QUEUE
@@ -135,7 +148,7 @@ pub extern "system" fn Java_soy_napplet_fipsdemo_AtlasActivity_nativeRun(
             let text: String = env.get_string(&input)?.into();
             anyhow::ensure!(text.len() <= 4096, "Settings too large");
             let settings: crate::atlas::Settings = serde_json::from_str(&text)?;
-            let (tx, rx) = std::sync::mpsc::sync_channel(128);
+            let (tx, rx) = std::sync::mpsc::sync_channel(512);
             *ATLAS_QUEUE
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Queue unavailable"))? = Some(tx);

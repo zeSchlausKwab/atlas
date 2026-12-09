@@ -50,7 +50,13 @@ export class PlacesView {
     readonly error: (message: string) => void,
   ) {}
   update(world: [number, number, number, number], zoom: number) {
-    if (!this.reader.index.blocks.some((b) => b.key === PLACE_LABEL_KEY)) {
+    const reader = this.reader as AtlasReader & {
+      hasBlock?: (key: string) => boolean;
+    };
+    const hasPlaces = reader.hasBlock
+      ? reader.hasBlock(PLACE_LABEL_KEY)
+      : this.reader.index.blocks.some((b) => b.key === PLACE_LABEL_KEY);
+    if (!hasPlaces) {
       this.missing = false;
       return this.reader.index.manifest.places;
     }

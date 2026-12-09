@@ -210,6 +210,12 @@ export class CoveredTiles {
     return this.reader.tilePackSize?.(layer) ?? 4;
   }
   hasBlock(key: string): boolean {
+    const reader = this.reader as AtlasReader & {
+      hasBlock?: (key: string) => boolean;
+    };
+    if (reader.hasBlock) {
+      return reader.hasBlock(key);
+    }
     if (this.reader.blockDescriptor) {
       return this.reader.blockDescriptor(key) !== undefined;
     }
