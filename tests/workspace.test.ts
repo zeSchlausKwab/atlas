@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   AtlasWorkspace,
+  MAX_BOUNDED_SOURCES,
   WorkspaceError,
   parseNumeric,
   INTERACTIVE_MAX_MEMORY_BYTES,
@@ -693,5 +694,25 @@ test("multi-revision compositions ignore unrelated maps, resolve overlapping rev
     overlapRevD.reader.dispose();
     partialWestRevE.reader.dispose();
     partialEastRevF.reader.dispose();
+  }
+});
+
+test("bounded workspace accepts multi-shard compositions up to MAX_BOUNDED_SOURCES", async () => {
+  const { reader } = await workspaceFixture();
+  try {
+    const many = Array.from({ length: 16 }, () => reader);
+    const w = new AtlasWorkspace(many, "bounded");
+    expect(w.catalog()).toHaveLength(16);
+    expect(w.catalog()[0]!.workspace.maxSources).toBe(MAX_BOUNDED_SOURCES);
+    w.clear();
+    expect(
+      () =>
+        new AtlasWorkspace(
+          Array.from({ length: MAX_BOUNDED_SOURCES + 1 }, () => reader),
+          "bounded",
+        ),
+    ).toThrow(`Open 1–${MAX_BOUNDED_SOURCES} sources first.`);
+  } finally {
+    reader.dispose();
   }
 });

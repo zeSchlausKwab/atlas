@@ -831,6 +831,8 @@ function getFieldIndex(
 const boxesOverlap = (a: Bounds, b: Bounds) =>
   a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1];
 
+export const MAX_BOUNDED_SOURCES = 128;
+
 /** Task-local, pinned data and opaque results. No network access occurs during query/result. */
 export class AtlasWorkspace {
   private workspaces = new Map<string, Workspace>();
@@ -844,14 +846,14 @@ export class AtlasWorkspace {
   ) {
     if (
       !readers.length ||
-      (this.policy === "bounded" && readers.length > 8) ||
+      (this.policy === "bounded" && readers.length > MAX_BOUNDED_SOURCES) ||
       readers.some((r) => !r.index)
     )
       throw new WorkspaceError(
         "invalid_request",
         this.policy === "interactive"
           ? "Open at least one source first."
-          : "Open 1–8 sources first.",
+          : `Open 1–${MAX_BOUNDED_SOURCES} sources first.`,
       );
   }
   catalog() {

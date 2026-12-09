@@ -88,7 +88,7 @@ export function describeData(
       selection:
         "Pass where filters to prepare before downloading and retaining unrelated records. Without a usable index, filters stream over the requested cells; geometry pages for nonmatching features are skipped.",
       maxSpanDegrees: policy === "interactive" ? null : 0.25,
-      maxSources: policy === "interactive" ? null : 8,
+      maxSources: policy === "interactive" ? null : 128,
       maxMemoryBytes: policy === "interactive" ? 256 * 1024 ** 2 : 64 * 1024 ** 2,
       operations: ["prepare", "query", "result", "release"],
       unsupported: [
