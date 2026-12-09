@@ -23,6 +23,7 @@ import {
   partialSize,
   SOURCE_RESERVE,
   type CachedSource,
+  type SourceFetch,
   type SourceJob,
   type SourceKind,
 } from "../../packages/provisioning/src/source-cache";
@@ -40,6 +41,7 @@ export class SourceCache {
     readonly directory: string,
     private access: AdminAccess = adminAccess(),
     private systemd = false,
+    private fetcher: SourceFetch = fetch,
   ) {}
   setEventBus(events: AdminEventBus) {
     this.events = events;
@@ -453,7 +455,21 @@ export class SourceCache {
         return json(recipe);
       }
       if (url.pathname === "/admin/sources/inspect") {
-        const source = await inspectSource(body.kind as SourceKind);
+        if (body.url !== undefined && typeof body.url !== "string") {
+          throw new Error("Untrusted source URL");
+        }
+        if (body.sha256 !== undefined && typeof body.sha256 !== "string") {
+          throw new Error("Invalid expected SHA-256 digest");
+        }
+        const pinnedUrl = body.url?.trim() || undefined;
+        const expectedSha256 = body.sha256?.trim() || undefined;
+        const source = await inspectSource(
+          body.kind as SourceKind,
+          this.fetcher,
+          pinnedUrl || expectedSha256
+            ? { url: pinnedUrl, expectedSha256 }
+            : undefined,
+        );
         if (this.plans.size > 32) this.plans.clear();
         this.plans.set(source.id, source);
         return json(source);
@@ -462,8 +478,25 @@ export class SourceCache {
         const source = this.plans.get(body.id);
         if (!source || Date.now() - Date.parse(source.inspectedAt) > 150000)
           throw new Error("Check the source again before starting");
+        let expectedSha256 = source.expectedSha256;
+        if (body.sha256 !== undefined) {
+          if (typeof body.sha256 !== "string") {
+            throw new Error("Invalid expected SHA-256 digest");
+          }
+          const trimmed = body.sha256.trim().toLowerCase();
+          if (trimmed) {
+            if (!/^[a-f0-9]{64}$/.test(trimmed)) {
+              throw new Error("Invalid expected SHA-256 digest");
+            }
+            if (expectedSha256 && expectedSha256 !== trimmed) {
+              throw new Error("Pinned SHA-256 mismatch with inspected source");
+            }
+            expectedSha256 = trimmed;
+          }
+        }
         const started = await this.launch({
           ...source,
+          ...(expectedSha256 ? { expectedSha256 } : {}),
           allowStorageRisk: body.allowStorageRisk ?? false,
         });
         this.notify("started", source.id);

@@ -204,6 +204,7 @@ export interface AnnouncementsResponse {
   kind0: AnnouncementRecord | null;
   maps: AnnouncementRecord[];
   rootManifests: AnnouncementRecord[];
+  canonicalSnapshots?: AnnouncementRecord[];
   lastPublishedAt?: string | null;
 }
 
@@ -609,13 +610,16 @@ export function onCanonicalSnapshotChange(
 
 export async function fetchCanonicalSnapshot(options?: {
   force?: boolean;
+  refresh?: boolean;
 }): Promise<CanonicalSnapshotAdminResponse> {
-  if (!options?.force && canonicalSnapshotInFlight) {
+  const force = Boolean(options?.force || options?.refresh);
+  if (!force && canonicalSnapshotInFlight) {
     return canonicalSnapshotInFlight;
   }
-  const req = apiJson<CanonicalSnapshotAdminResponse>(
-    "/admin/canonical-snapshot",
-  ).then((data) => {
+  const endpoint = options?.refresh
+    ? "/admin/canonical-snapshot?refresh=1"
+    : "/admin/canonical-snapshot";
+  const req = apiJson<CanonicalSnapshotAdminResponse>(endpoint).then((data) => {
     setCanonicalSnapshotCache(data);
     return data;
   });

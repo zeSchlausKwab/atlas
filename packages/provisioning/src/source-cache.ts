@@ -23,6 +23,11 @@ export interface CachedSource {
   lastModified: string;
   md5: string;
   inspectedAt: string;
+  expectedSha256?: string;
+}
+export interface InspectSourceOptions {
+  url?: string;
+  expectedSha256?: string;
 }
 export interface SourceJob extends CachedSource {
   allowStorageRisk?: boolean;
@@ -66,27 +71,64 @@ export function trustedSourceUrl(value: string, checksum = false) {
     throw new Error("Untrusted source URL");
   return u.href;
 }
+function trustedSourceKind(href: string): "planet" | "europe" {
+  const u = new URL(href);
+  return u.hostname === "download.geofabrik.de" ? "europe" : "planet";
+}
 export async function inspectSource(
   kind: SourceKind,
   fetcher: SourceFetch = fetch,
+  options?: string | InspectSourceOptions,
 ): Promise<CachedSource> {
   if (!["planet", "europe"].includes(kind))
     throw new Error("Choose Planet or Europe");
+  const pinnedUrl =
+    typeof options === "string"
+      ? options.trim() || undefined
+      : typeof options?.url === "string"
+        ? options.url.trim() || undefined
+        : undefined;
+  const rawExpectedSha256 =
+    typeof options === "object" && options !== null
+      ? options.expectedSha256
+      : undefined;
+  let expectedSha256: string | undefined;
+  if (rawExpectedSha256 !== undefined) {
+    if (
+      typeof rawExpectedSha256 !== "string" ||
+      !/^[a-f0-9]{64}$/i.test(rawExpectedSha256.trim())
+    ) {
+      throw new Error("Invalid expected SHA-256 digest");
+    }
+    expectedSha256 = rawExpectedSha256.trim().toLowerCase();
+  }
   let url =
-    kind === "planet"
-      ? "https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf"
-      : "https://download.geofabrik.de/europe-latest.osm.pbf";
+    pinnedUrl !== undefined
+      ? trustedSourceUrl(pinnedUrl)
+      : kind === "planet"
+        ? "https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf"
+        : "https://download.geofabrik.de/europe-latest.osm.pbf";
+  if (trustedSourceKind(url) !== kind) {
+    throw new Error(`Untrusted source URL for ${kind}`);
+  }
   let response: Response | undefined;
   for (let i = 0; i < 5; i++) {
-    response = await fetcher(trustedSourceUrl(url), {
+    const checkedUrl = trustedSourceUrl(url);
+    if (trustedSourceKind(checkedUrl) !== kind) {
+      throw new Error(`Untrusted source redirect for ${kind}`);
+    }
+    response = await fetcher(checkedUrl, {
       method: "HEAD",
       redirect: "manual",
       signal: AbortSignal.timeout(30000),
     });
     if (![301, 302, 303, 307, 308].includes(response.status)) break;
     url = trustedSourceUrl(
-      new URL(response.headers.get("location") ?? "", url).href,
+      new URL(response.headers.get("location") ?? "", checkedUrl).href,
     );
+  }
+  if (trustedSourceKind(url) !== kind) {
+    throw new Error(`Untrusted source redirect for ${kind}`);
   }
   if (!response?.ok || !/-\d{6}\.osm\.pbf$/.test(url))
     throw new Error("Source must resolve to an immutable dated PBF");
@@ -123,6 +165,7 @@ export async function inspectSource(
     lastModified,
     md5,
     inspectedAt: new Date().toISOString(),
+    ...(expectedSha256 ? { expectedSha256 } : {}),
   };
 }
 export async function partialSize(path: string) {
@@ -271,14 +314,24 @@ export async function cacheSource(
       last = performance.now();
     }
   }
-  if (verified !== source.bytes || md5.digest("hex") !== source.md5) {
+  const actualMd5 = md5.digest("hex");
+  const sha256 = sha.digest("hex");
+  if (verified !== source.bytes || actualMd5 !== source.md5) {
     if (!alreadyPublished) await rm(part, { force: true });
     throw new Error(
       "Published checksum mismatch; corrupt partial removed. Resume to download again.",
     );
   }
+  if (
+    source.expectedSha256 &&
+    sha256 !== source.expectedSha256.trim().toLowerCase()
+  ) {
+    if (!alreadyPublished) await rm(part, { force: true });
+    throw new Error(
+      "Pinned SHA-256 checksum mismatch; corrupt partial removed.",
+    );
+  }
   signal.throwIfAborted();
-  const sha256 = sha.digest("hex");
   await Bun.write(
     path + ".source.json.tmp",
     JSON.stringify(

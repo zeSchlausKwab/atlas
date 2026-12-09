@@ -1192,10 +1192,13 @@ export function createServerController(options: {
     renderDiscoveredCanonicalAnnouncements(data);
   }
 
-  async function refreshCanonicalSnapshot(force = false) {
+  async function refreshCanonicalSnapshot(
+    options: boolean | { force?: boolean; refresh?: boolean } = false,
+  ) {
+    const opts = typeof options === "boolean" ? { force: options } : options;
     try {
       const [data] = await Promise.all([
-        fetchCanonicalSnapshot({ force }),
+        fetchCanonicalSnapshot(opts),
         ensureLocalSourcesForCanonicalForm(),
       ]);
       applyCanonicalView(data);
@@ -1205,7 +1208,7 @@ export function createServerController(options: {
   }
 
   canonicalRefreshBtn?.addEventListener("click", () => {
-    void refreshCanonicalSnapshot(true);
+    void refreshCanonicalSnapshot({ force: true, refresh: true });
   });
 
   canonicalPublishDetails?.addEventListener("toggle", () => {
@@ -1437,6 +1440,7 @@ export function createServerController(options: {
       const data = await apiJson<AnnouncementsResponse>("/admin/announcements");
       const all: AnnouncementRecord[] = [
         ...(data.kind0 ? [data.kind0] : []),
+        ...(data.canonicalSnapshots ?? []),
         ...(data.rootManifests ?? []),
         ...(data.maps ?? []),
       ];

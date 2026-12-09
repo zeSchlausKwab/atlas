@@ -532,3 +532,125 @@ test("queued source downloads warn before admission and retain explicit storage 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("inspectSource and POST /admin/sources/inspect honor pinned canonical planet URLs and verify expectedSha256", async () => {
+  const pinnedUrl =
+    "https://planet.openstreetmap.org/pbf/planet-260401.osm.pbf";
+  const expectedSha256 = createHash("sha256").update(body).digest("hex");
+  const requestedUrls: string[] = [];
+  const mock: SourceFetch = async (u) => {
+    const url = String(u);
+    requestedUrls.push(url);
+    if (url === `${pinnedUrl}.md5`) {
+      return new Response(`${source.md5}  planet-260401.osm.pbf\n`);
+    }
+    if (url === pinnedUrl) {
+      return new Response(null, {
+        headers: {
+          etag: source.etag,
+          "last-modified": source.lastModified,
+          "content-length": String(source.bytes),
+        },
+      });
+    }
+    throw new Error(`Unexpected URL requested: ${url}`);
+  };
+
+  // 1. Direct inspectSource honors pinned dated URL (never requests planet-latest) and retains expectedSha256.
+  const plan = await inspectSource("planet", mock, {
+    url: pinnedUrl,
+    expectedSha256: expectedSha256.toUpperCase(),
+  });
+  expect(plan.url).toBe(pinnedUrl);
+  expect(plan.expectedSha256).toBe(expectedSha256);
+  expect(requestedUrls).toEqual([pinnedUrl, `${pinnedUrl}.md5`]);
+
+  // 2. Rejects untrusted URLs, kind mismatches, and malformed SHA-256 without touching fetcher.
+  await expect(
+    inspectSource("planet", mock, {
+      url: "https://evil.example/planet-260401.osm.pbf",
+    }),
+  ).rejects.toThrow("Untrusted source URL");
+  await expect(
+    inspectSource("planet", mock, {
+      url: "https://download.geofabrik.de/europe-260401.osm.pbf",
+    }),
+  ).rejects.toThrow("Untrusted source URL for planet");
+  await expect(
+    inspectSource("planet", mock, {
+      url: pinnedUrl,
+      expectedSha256: "not-hex",
+    }),
+  ).rejects.toThrow("Invalid expected SHA-256");
+
+  // 3. cacheSource verifies expectedSha256 alongside MD5 and rejects mismatches without publishing.
+  const dir = await mkdtemp("/tmp/atlas-source-pinned-sha-");
+  try {
+    const okResult = await cacheSource(
+      { ...plan, id: "c".repeat(32) },
+      dir,
+      new AbortController().signal,
+      async () => {},
+      (async () => response()) as SourceFetch,
+    );
+    expect(okResult.sha256).toBe(expectedSha256);
+
+    const badId = "d".repeat(32);
+    await expect(
+      cacheSource(
+        { ...plan, id: badId, expectedSha256: "0".repeat(64) },
+        dir,
+        new AbortController().signal,
+        async () => {},
+        (async () => response()) as SourceFetch,
+      ),
+    ).rejects.toThrow("Pinned SHA-256 checksum mismatch");
+    expect(await Bun.file(`${dir}/${badId}.osm.pbf`).exists()).toBe(false);
+    expect(await Bun.file(`${dir}/${badId}.osm.pbf.part`).exists()).toBe(false);
+
+    // 4. POST /admin/sources/inspect wires pinned url + sha256 end-to-end and rejects untrusted URLs.
+    const cache = new SourceCache(dir, undefined, false, mock);
+    try {
+      const inspectRes = await cache.handle(
+        new Request("http://localhost/admin/sources/inspect", {
+          method: "POST",
+          headers: {
+            Origin: "http://localhost",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            kind: "planet",
+            url: pinnedUrl,
+            sha256: expectedSha256,
+          }),
+        }),
+        "127.0.0.1",
+      );
+      expect(inspectRes.status).toBe(200);
+      const inspected = await inspectRes.json();
+      expect(inspected.url).toBe(pinnedUrl);
+      expect(inspected.expectedSha256).toBe(expectedSha256);
+
+      const evilRes = await cache.handle(
+        new Request("http://localhost/admin/sources/inspect", {
+          method: "POST",
+          headers: {
+            Origin: "http://localhost",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            kind: "planet",
+            url: "http://127.0.0.1:8080/planet-260401.osm.pbf",
+            sha256: expectedSha256,
+          }),
+        }),
+        "127.0.0.1",
+      );
+      expect(evilRes.status).toBe(400);
+    } finally {
+      await cache.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

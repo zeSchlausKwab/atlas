@@ -2604,6 +2604,8 @@ export class Preparations {
         : undefined,
       name: typeof raw.name === "string" ? raw.name : undefined,
       snapshot,
+      activeCanonicalPin:
+        !isWorldOcean && !useNaturalEarth ? activePin : undefined,
       ...(ocean ? { ocean: { sha256: ocean.sha256 } } : {}),
       includeOcean,
       autoPruneScratch:

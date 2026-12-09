@@ -939,10 +939,12 @@ describe("Preparations Batch Auto-Defaulting & Live Server Wiring", () => {
         expect(canonicalBatch.queuedCount).toBe(1);
         expect(canonicalBatch.canonicalRevision).toBe("2026-04");
         expect(canonicalBatch.compatibilityTier).toBe("canonical-monthly");
+        expect(canonicalBatch.manifestRevision).toBe("2026-04");
         expect(canonicalBatch.jobs[0]!.cachedSource?.id).toBe(canonicalPlanet.id);
         expect(canonicalBatch.jobs[0]!.cachedSource?.sha256).toBe(
           canonicalPlanet.sha256,
         );
+        expect(canonicalBatch.jobs[0]!.batchMeta?.manifestRevision).toBe("2026-04");
         expect(canonicalBatch.jobs[0]!.batchMeta?.canonicalRevision).toBe("2026-04");
         expect(canonicalBatch.jobs[0]!.batchMeta?.compatibilityTier).toBe(
           "canonical-monthly",
@@ -958,6 +960,7 @@ describe("Preparations Batch Auto-Defaulting & Live Server Wiring", () => {
         expect(regionalBatch.queuedCount).toBe(1);
         expect(regionalBatch.canonicalRevision).toBe("2026-04");
         expect(regionalBatch.compatibilityTier).toBe("regional-extract");
+        expect(regionalBatch.manifestRevision).toMatch(/^\d{4}-\d{2}-\d{2}$/);
         expect(regionalBatch.jobs[0]!.cachedSource?.id).toBe(regionalSource.id);
         expect(regionalBatch.jobs[0]!.batchMeta?.compatibilityTier).toBe(
           "regional-extract",

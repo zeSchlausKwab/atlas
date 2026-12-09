@@ -1069,7 +1069,7 @@ describe("Server & Delivery kind:30066 Monthly Basecase controls", () => {
       const card = addEl(doc, doc.body, "section", "srv-canonical-card");
       addEl(doc, card, "p", "srv-canonical-meta");
       const statusPill = addEl(doc, card, "span", "srv-canonical-status-pill");
-      addEl(doc, card, "button", "srv-canonical-refresh-btn");
+      const refreshBtn = addEl(doc, card, "button", "srv-canonical-refresh-btn");
       const activeBox = addEl(doc, card, "div", "srv-canonical-active");
       const discoveredList = addEl(
         doc,
@@ -1107,6 +1107,8 @@ describe("Server & Delivery kind:30066 Monthly Basecase controls", () => {
         "span",
         "srv-canonical-publish-status",
       );
+      const annMeta = addEl(doc, doc.body, "p", "srv-announcements-meta");
+      const annList = addEl(doc, doc.body, "div", "srv-announcements-list");
 
       const annDec = makeAnnouncement({
         eventId: "evt-dec",
@@ -1130,13 +1132,42 @@ describe("Server & Delivery kind:30066 Monthly Basecase controls", () => {
 
       const pinRequests: any[] = [];
       const publishRequests: any[] = [];
+      const canonicalGetUrls: string[] = [];
 
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         const body = init?.body ? JSON.parse(String(init.body)) : undefined;
 
-        if (url === "/admin/canonical-snapshot") {
+        if (
+          url === "/admin/canonical-snapshot" ||
+          url === "/admin/canonical-snapshot?refresh=1"
+        ) {
+          canonicalGetUrls.push(url);
           return new Response(JSON.stringify(serverState));
+        }
+        if (url === "/admin/announcements") {
+          return new Response(
+            JSON.stringify({
+              npub: "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqs5z8k0",
+              relays: ["wss://relay.earthly.city"],
+              kind0: null,
+              maps: [],
+              rootManifests: [],
+              canonicalSnapshots: [
+                {
+                  id: "evt-jan-2027",
+                  kind: 30066,
+                  dTag: "atlas-snapshot/planet-monthly/2027-01",
+                  title: "Monthly Canonical PBF · 2027-01",
+                  summary: "Pinned Planet PBF sha256 a1b2c3d4e5f6…",
+                  createdAt: 1798761600,
+                  relayStatuses: [
+                    { relay: "wss://relay.earthly.city", status: "ok" },
+                  ],
+                },
+              ],
+            }),
+          );
         }
         if (url === "/admin/canonical-snapshot/pin") {
           pinRequests.push(body);
@@ -1225,8 +1256,17 @@ describe("Server & Delivery kind:30066 Monthly Basecase controls", () => {
       // Default revision filled in YYYY-MM format
       expect(revInput.value).toBe(currentUtcRevision());
 
-      // Load canonical snapshot from server
+      // Load canonical snapshot from server (background load uses fast endpoint without ?refresh=1)
       await server.refreshCanonicalSnapshot(true);
+      expect(canonicalGetUrls).toEqual(["/admin/canonical-snapshot"]);
+
+      // Explicit Refresh button click passes ?refresh=1 so server syncs relays
+      refreshBtn.click();
+      await flushMicrotasks();
+      expect(canonicalGetUrls).toEqual([
+        "/admin/canonical-snapshot",
+        "/admin/canonical-snapshot?refresh=1",
+      ]);
 
       // Active pinned announcement renders revision, URL, truncated sha256, publisher npub, Unpin button
       expect(statusPill.textContent).toContain("Pinned · 2026-12");
@@ -1302,6 +1342,11 @@ describe("Server & Delivery kind:30066 Monthly Basecase controls", () => {
       expect(publishStatus.textContent).toContain("Published & pinned 2027-01");
       expect(activeBox.dataset.pinned).toBe("true");
       expect(activeBox.textContent).toContain("2027-01");
+
+      // Signed Announcement Inspector displays kind:30066 canonicalSnapshots alongside other events
+      expect(annMeta.textContent).toContain("1 signed event");
+      expect(annList.textContent).toContain("kind:30066");
+      expect(annList.textContent).toContain("Monthly Canonical PBF · 2027-01");
     });
   });
 
