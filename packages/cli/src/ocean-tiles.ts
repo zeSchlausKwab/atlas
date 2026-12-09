@@ -306,9 +306,10 @@ export function isSolidOceanSource(
   const x1 = (tx + 1) / n;
   const y0 = ty / n;
   const y1 = (ty + 1) / n;
-  // 1e-11 in normalized Web Mercator is ~0.4 mm on Earth: orders of magnitude smaller
-  // than any physical island/rock while safely tolerating float64/COORDINATE_PRECISION=9 rounding.
-  const eps = Math.min(1e-11, (x1 - x0) * 1e-5);
+  // 5e-11 in normalized Web Mercator is ~2 mm at the equator (~0.17 mm at 85°):
+  // >3x margin over ogr2ogr COORDINATE_PRECISION=9 latitude rounding at ±85°
+  // (~1.6e-11 in Mercator Y) while remaining orders of magnitude below any real island.
+  const eps = Math.min(5e-11, (x1 - x0) * 1e-5);
   const rects: MercatorRect[] = [];
 
   for (const feature of source) {

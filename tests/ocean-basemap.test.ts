@@ -454,6 +454,105 @@ test("adaptive oceanTiles handles seamless split-grid seams while rejecting notc
   expect(notchLeaves.some((l) => l.z === 4 && l.x === 8 && l.y === 7)).toBe(false);
 });
 
+test("adaptive oceanTiles tolerates ogr2ogr COORDINATE_PRECISION=9 rounding at high Arctic latitudes (83.5°–85°N)", async () => {
+  const round9 = (v: number) => Number(v.toFixed(9));
+  const west = round9(unproject(0 / 256, 0)[0]);
+  const east = round9(unproject(1 / 256, 0)[0]);
+  // Test z8/0/1..10 (covering ~83.49°N to ~84.93°N) where each tile polygon's
+  // clipped coordinates are rounded to 9 decimal degrees (matching ogr2ogr).
+  for (let ty = 1; ty <= 10; ty++) {
+    const north = round9(unproject(0, ty / 256)[1]);
+    const south = round9(unproject(0, (ty + 1) / 256)[1]);
+    const bounds: [number, number, number, number] = [west, south, east, north];
+    const roundedTileOcean: FeatureCollection<Polygon> = {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: {},
+          geometry: {
+            type: "Polygon",
+            coordinates: [rectRing(west, south, east, north)],
+          },
+        },
+      ],
+    };
+    const leaves: OceanSolidLeaf[] = [];
+    const keys: string[] = [];
+    await oceanTiles(
+      roundedTileOcean,
+      { bounds, minZoom: 8, maxZoom: 12 },
+      new AbortController().signal,
+      async (b) => {
+        keys.push(b.key);
+      },
+      "water",
+      {
+        adaptive: true,
+        minSolidZoom: 8,
+        rootCell: { z: 8, x: 0, y: ty },
+        onSolidLeaf: (l) => leaves.push(l),
+      },
+    );
+    expect(leaves).toEqual([{ z: 8, x: 0, y: ty }]);
+    expect(keys).toEqual([`tile/water/8/0/${ty}`]);
+  }
+
+  // Verify a tiny 50 m Arctic rock at ~84.8°N inside z8/0/2 is STILL never pruned!
+  const north2 = round9(unproject(0, 2 / 256)[1]);
+  const south2 = round9(unproject(0, 3 / 256)[1]);
+  const midLon = (west + east) / 2;
+  const midLat = (south2 + north2) / 2;
+  const halfLat = 0.000225; // ~25 m half-height
+  const halfLon = 0.0025; // ~25 m half-width at 84.8°N
+  const arcticIsland: FeatureCollection<Polygon> = {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        properties: {},
+        geometry: {
+          type: "Polygon",
+          coordinates: [
+            rectRing(west, south2, east, north2, true),
+            rectRing(
+              round9(midLon - halfLon),
+              round9(midLat - halfLat),
+              round9(midLon + halfLon),
+              round9(midLat + halfLat),
+              false,
+            ),
+          ],
+        },
+      },
+    ],
+  };
+  const islandLeaves: OceanSolidLeaf[] = [];
+  const islandKeys = new Set<string>();
+  await oceanTiles(
+    arcticIsland,
+    { bounds: [west, south2, east, north2], minZoom: 8, maxZoom: 14 },
+    new AbortController().signal,
+    async (b) => {
+      islandKeys.add(b.key);
+    },
+    "water",
+    {
+      adaptive: true,
+      minSolidZoom: 8,
+      rootCell: { z: 8, x: 0, y: 2 },
+      onSolidLeaf: (l) => islandLeaves.push(l),
+    },
+  );
+  expect(islandLeaves.some((l) => l.z === 8 && l.x === 0 && l.y === 2)).toBe(
+    false,
+  );
+  const [iw, ih] = project(midLon, midLat);
+  const ix14 = Math.floor(iw * 2 ** 14);
+  const iy14 = Math.floor(ih * 2 ** 14);
+  expect(islandKeys.has(`tile/water/14/${ix14}/${iy14}`)).toBe(true);
+});
+
 test("assembleOceanBasemap builds a valid ATLAS v4 archive with TIL3, TPK1 z14 packs, OSL1, zstd, and v4 Merkle trees", async () => {
   const dir = await mkdtemp("/tmp/atlas-ocean-basemap-");
   const outputPath = join(dir, "ocean-basemap.atlas");
