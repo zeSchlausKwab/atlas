@@ -22,7 +22,7 @@ export const objectSpecs: Array<[string, string, Record<string, unknown>]> = [
   ],
   [
     "object_search",
-    "Find generic retained source objects (sites, trees, entrances, barriers, protected areas, coastline, infrastructure, relations) across selected maps, independent of the viewport. Filter by tag, name or facet; optional bounds explicitly restrict the area. Returns exact identities and attributes, not invented footprints. Use object_get for geometry; use workspace_prepare families:[objects] with where filters for complete local analysis.",
+    "Find retained OSM source objects and metadata (settlement/place nodes with population/wikidata/wikipedia, sites, trees, entrances, barriers, protected areas, coastline, infrastructure, relations) across selected maps, independent of the viewport. Filter by tag (including key-only e.g. {key:'population'}), name or facet; optional bounds explicitly restrict the area. Returns exact identities and full tags, not invented footprints. Use object_get for geometry; use workspace_prepare families:[objects] with where filters for complete local analysis.",
     objectSchema(
       {
         text: { type: "string", minLength: 1 },

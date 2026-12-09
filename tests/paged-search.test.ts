@@ -564,3 +564,179 @@ test("broad city search exceeding MAX_CANDIDATES falls back to retained administ
     reader.dispose();
   }
 });
+
+test("broad paged city search probes place anchor spatial cell and ranks populated place=city node above admin boundary (even without features purpose)", async () => {
+  const {
+    encodePostingPage,
+    termKey,
+    termBucket,
+    ordinalKey,
+    STREET_ZOOM,
+    POSTINGS_PER_PAGE,
+    MAX_CANDIDATES,
+  } = await import("../packages/geocoding/src/paging");
+  const { project } = await import("../packages/format/src/index");
+  const { BoundaryWriter } = await import("../packages/boundaries/src/build");
+  const count = MAX_CANDIDATES + 500;
+  const blocks: { key: string; bytes: Uint8Array }[] = [];
+  const groups = new Map<number, any[]>();
+  let page = 0;
+  for (const term of ["n:lin", "n:inz"]) {
+    const begin = page;
+    const maxIds: number[] = [];
+    for (let i = 0; i < count; i += POSTINGS_PER_PAGE) {
+      const ids = Array.from(
+        { length: Math.min(POSTINGS_PER_PAGE, count - i) },
+        (_, j) => i + j,
+      );
+      blocks.push({
+        key: ordinalKey("postings", page++),
+        bytes: encodePostingPage(ids),
+      });
+      maxIds.push(ids[ids.length - 1]!);
+    }
+    const bucket = termBucket(term);
+    const values = groups.get(bucket) ?? [];
+    values.push({ term, count, start: begin, pages: page - begin, maxIds });
+    groups.set(bucket, values);
+  }
+  for (const [bucket, terms] of groups) {
+    blocks.push({
+      key: termKey(bucket),
+      bytes: encode({ schema: "terms-v3", terms }),
+    });
+  }
+  const linzCoords: [number, number] = [14.2862, 48.3059];
+  const [px, py] = project(linzCoords[0], linzCoords[1]);
+  const n = 2 ** STREET_ZOOM;
+  const cx = Math.floor(px * n);
+  const cy = Math.floor(py * n);
+  blocks.push(
+    {
+      key: "search/locations",
+      bytes: encode({
+        schema: "locations-paged-v1",
+        format: "v3",
+        names: true,
+        records: count,
+        pages: Math.ceil(count / 256),
+      }),
+    },
+    {
+      key: "labels/places",
+      bytes: encode({
+        schema: "places-paged-v1",
+        zoom: 8,
+        overview: [{ name: "Linz", coordinates: linzCoords }],
+      }),
+    },
+    {
+      key: `search/locations-data/${STREET_ZOOM}/${cx}/${cy}`,
+      bytes: encode({
+        schema: "locations-v1",
+        records: [
+          {
+            id: "node/25181326",
+            name: "Linz",
+            aliases: ["Linec"],
+            kind: "place",
+            category: "city",
+            coordinates: linzCoords,
+            tags: {
+              place: "city",
+              population: "207812",
+              "population:date": "2021-01-01",
+              wikidata: "Q41329",
+              wikipedia: "de:Linz",
+            },
+          },
+          {
+            id: "node/999",
+            name: "Linzer Bäckerei",
+            aliases: [],
+            kind: "poi",
+            category: "bakery",
+            coordinates: linzCoords,
+          },
+        ],
+      }),
+    },
+  );
+  const bw = new BoundaryWriter({
+    add: async (b) => {
+      blocks.push(b);
+    },
+  });
+  await bw.add({
+    type: "Feature",
+    id: "relation/86708",
+    properties: {
+      id: "relation/86708",
+      name: "Linz",
+      tags: {
+        type: "boundary",
+        boundary: "administrative",
+        admin_level: "6",
+        name: "Linz",
+        wikidata: "Q41329",
+      },
+    },
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [14.24, 48.21],
+          [14.41, 48.21],
+          [14.41, 48.38],
+          [14.24, 48.38],
+          [14.24, 48.21],
+        ],
+      ],
+    },
+  });
+  await bw.finish();
+
+  const bytes = await encodePackage(
+    {
+      ...m,
+      bounds: [14.0, 48.0, 15.0, 49.0],
+      labelZoom: 12,
+      featureZoom: 12,
+      featureKinds: ["boundaries"],
+      capabilities: [
+        "location-search",
+        "map-labels",
+        "feature-extraction",
+        "administrative-boundaries",
+      ],
+    },
+    blocks,
+  );
+  // 1. With full purposes: populated place=city node ranks #1, admin boundary #2.
+  const fullReader = await new AtlasReader(new FileSource(new Blob([bytes]))).open();
+  try {
+    const res = await new AtlasGeocoder(fullReader).search("Linz", 5);
+    expect(res.broad).toBe(true);
+    expect(res.matches[0]?.id).toBe("node/25181326");
+    expect(res.matches[0]?.category).toBe("city");
+    expect(res.matches[0]?.tags?.population).toBe("207812");
+    expect(res.matches[0]?.tags?.wikidata).toBe("Q41329");
+    expect(res.matches[1]?.id).toBe("relation/86708");
+  } finally {
+    fullReader.dispose();
+  }
+  // 2. Even with features purpose disabled (like Explore search-only mode): still finds Linz city node!
+  const searchOnlyReader = await new AtlasReader(
+    new FileSource(new Blob([bytes])),
+    undefined,
+    { purposes: ["search", "labels"] },
+  ).open();
+  try {
+    const res = await new AtlasGeocoder(searchOnlyReader).search("Linz", 5);
+    expect(res.broad).toBe(true);
+    expect(res.matches[0]?.id).toBe("node/25181326");
+    expect(res.matches[0]?.tags?.population).toBe("207812");
+  } finally {
+    searchOnlyReader.dispose();
+  }
+});

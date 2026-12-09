@@ -695,6 +695,7 @@ export class AtlasGeocoder {
   private pagedStreets = false;
   private names?: NormalizedLocation[];
   private roads?: IndexedStreet[];
+  private placeAnchors?: Array<{ name: string; norm: string; coordinates: Position }>;
   private pendingNames?: Promise<void>;
   private pendingRoads?: Promise<void>;
   constructor(readonly reader: AtlasReader) {}
@@ -802,43 +803,225 @@ export class AtlasGeocoder {
     };
   }
 
-  private async searchBoundariesFallback(
+  private async loadPlaceAnchors(
+    signal?: AbortSignal,
+  ): Promise<Array<{ name: string; norm: string; coordinates: Position }>> {
+    if (this.placeAnchors) return this.placeAnchors;
+    const out: Array<{ name: string; norm: string; coordinates: Position }> = [];
+    const seen = new Set<string>();
+    const push = (name: unknown, coordinates: unknown) => {
+      if (
+        typeof name !== "string" ||
+        !name.trim() ||
+        !Array.isArray(coordinates) ||
+        coordinates.length !== 2 ||
+        !validPosition(coordinates as Position)
+      )
+        return;
+      const norm = normalize(name);
+      if (!norm) return;
+      const key = `${norm}:${(coordinates[0] as number).toFixed(4)},${(coordinates[1] as number).toFixed(4)}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ name, norm, coordinates: coordinates as Position });
+    };
+    for (const p of this.reader.index.manifest.places ?? []) {
+      push(p.name, p.coordinates);
+    }
+    const labelsAllowed =
+      !this.reader.options.purposes ||
+      this.reader.options.purposes.includes("labels");
+    if (
+      labelsAllowed &&
+      this.reader.index.blocks.some((b) => b.key === "labels/places")
+    ) {
+      try {
+        signal?.throwIfAborted();
+        const bytes = await this.reader.block("labels/places");
+        const parsed = JSON.parse(decoder.decode(bytes));
+        const list =
+          parsed?.schema === "places-paged-v1" && Array.isArray(parsed.overview)
+            ? parsed.overview
+            : parsed?.schema === "places-v1" && Array.isArray(parsed.places)
+              ? parsed.places
+              : [];
+        for (const p of list) push(p?.name, p?.coordinates);
+      } catch (error) {
+        if (
+          this.reader.offline &&
+          error instanceof Error &&
+          error.message.startsWith("Not cached:")
+        ) {
+          // Offline without cached place labels: keep manifest places only.
+        } else if (
+          !(error instanceof Error && error.name === "AbortError")
+        ) {
+          // Malformed or restricted optional place labels never break search.
+        } else {
+          throw error;
+        }
+      }
+    }
+    this.placeAnchors = out;
+    return out;
+  }
+
+  private async searchBroadFallback(
     q: string,
     limit: number,
     offset: number,
     filter: SearchFilter | undefined,
     beforeRequests: number,
   ): Promise<SearchResult | null> {
-    if (!hasBoundaries(this.reader)) return null;
+    const signal = filter?.signal;
+    signal?.throwIfAborted();
+    const byId = new Map<string, NormalizedLocation>();
+    const addEntry = (entry: NormalizedLocation) => {
+      if (!byId.has(entry.record.id)) byId.set(entry.record.id, entry);
+    };
+
+    // 1. Retained administrative boundaries (when available and features purpose enabled).
+    const boundaryMatches: NormalizedLocation[] = [];
     if (
-      this.reader.options.purposes &&
-      !this.reader.options.purposes.includes("features")
-    )
-      return null;
-    const entries: NormalizedLocation[] = [];
-    try {
-      for await (const row of boundaryRecords(
-        this.reader,
-        filter?.bounds,
-        filter?.signal,
-      )) {
-        const record = boundaryLocation(row);
-        entries.push({
-          record,
-          names: [record.name, ...record.aliases].map(normalize),
-          context: normalize(record.context ?? ""),
-        });
+      hasBoundaries(this.reader) &&
+      (!this.reader.options.purposes ||
+        this.reader.options.purposes.includes("features"))
+    ) {
+      try {
+        for await (const row of boundaryRecords(
+          this.reader,
+          filter?.bounds,
+          signal,
+        )) {
+          const record = boundaryLocation(row);
+          const entry: NormalizedLocation = {
+            record,
+            names: [record.name, ...record.aliases].map(normalize),
+            context: normalize(record.context ?? ""),
+          };
+          boundaryMatches.push(entry);
+          addEntry(entry);
+        }
+      } catch (error) {
+        if (
+          this.reader.offline &&
+          error instanceof Error &&
+          error.message.startsWith("Not cached:")
+        ) {
+          // Continue to place-cell probe if offline without cached boundaries.
+        } else {
+          throw error;
+        }
       }
-    } catch (error) {
-      if (
-        this.reader.offline &&
-        error instanceof Error &&
-        error.message.startsWith("Not cached:")
-      )
-        return null;
-      throw error;
     }
-    const ranked = rankLocations(entries, q, filter);
+
+    // 2. Probe spatial search/locations-data cells for matching settlement anchors
+    //    (e.g. place=city|town|village nodes carrying population/wikidata/wikipedia tags).
+    const anchors = await this.loadPlaceAnchors(signal);
+    const matchesAnchor = (norm: string) =>
+      norm === q || norm.startsWith(q) || norm.includes(q);
+    const n = 2 ** STREET_ZOOM;
+    const cellProbes = new Map<
+      string,
+      { cx: number; cy: number; queryBox?: [number, number, number, number] }
+    >();
+    const addProbe = (
+      coords: Position,
+      tightBox: boolean,
+    ) => {
+      if (cellProbes.size >= 8) return;
+      if (
+        filter?.bounds &&
+        (coords[0] < filter.bounds[0] ||
+          coords[0] > filter.bounds[2] ||
+          coords[1] < filter.bounds[1] ||
+          coords[1] > filter.bounds[3])
+      )
+        return;
+      const [px, py] = project(coords[0], coords[1]);
+      const cx = Math.max(0, Math.min(n - 1, Math.floor(px * n)));
+      const cy = Math.max(0, Math.min(n - 1, Math.floor(py * n)));
+      const key = `${cx}/${cy}`;
+      const existing = cellProbes.get(key);
+      if (!existing) {
+        cellProbes.set(key, {
+          cx,
+          cy,
+          ...(tightBox
+            ? {
+                queryBox: [
+                  Math.max(-180, coords[0] - 0.004),
+                  Math.max(-85, coords[1] - 0.004),
+                  Math.min(180, coords[0] + 0.004),
+                  Math.min(85, coords[1] + 0.004),
+                ] as [number, number, number, number],
+              }
+            : {}),
+        });
+      } else if (!tightBox) {
+        existing.queryBox = undefined;
+      }
+    };
+
+    const matchingAnchors = anchors
+      .filter((a) => matchesAnchor(a.norm))
+      .sort((a, b) => Number(b.norm === q) - Number(a.norm === q));
+    for (const a of matchingAnchors) addProbe(a.coordinates, true);
+
+    if (boundaryMatches.length && cellProbes.size < 8) {
+      const topBoundaries = rankLocations(boundaryMatches, q, filter).slice(0, 4);
+      for (const b of topBoundaries) {
+        if (!b.record.tags?.population) {
+          addProbe(b.record.coordinates, false);
+        }
+      }
+    }
+
+    if (cellProbes.size > 0) {
+      await mapConcurrent(
+        [...cellProbes.values()],
+        IO_CONCURRENCY,
+        async ({ cx, cy, queryBox }) => {
+          signal?.throwIfAborted();
+          try {
+            const cells = await this.reader.spatial(
+              "search/locations-data",
+              STREET_ZOOM,
+              cx,
+              cx,
+              cy,
+              cy,
+            );
+            for (const cell of cells) {
+              for await (const bytes of readSearchCell(
+                this.reader,
+                cell.key,
+                "locations",
+                queryBox,
+                signal,
+              )) {
+                for (const entry of locations(bytes)) {
+                  if (entry.record.kind === "place") addEntry(entry);
+                }
+              }
+            }
+          } catch (error) {
+            if (
+              this.reader.offline &&
+              error instanceof Error &&
+              error.message.startsWith("Not cached:")
+            ) {
+              return;
+            }
+            if (error instanceof Error && error.name === "AbortError") throw error;
+            // Ignore missing/unindexed spatial cells during fallback.
+          }
+        },
+        signal,
+      );
+    }
+
+    const ranked = rankLocations([...byId.values()], q, filter);
     if (!ranked.length) return null;
     const page = ranked.slice(offset, offset + limit).map((r) => r.record);
     return {
@@ -1132,7 +1315,7 @@ export class AtlasGeocoder {
         }
 
         if (broadOverflow) {
-          const fallback = await this.searchBoundariesFallback(
+          const fallback = await this.searchBroadFallback(
             q,
             limit,
             offset,
@@ -1158,7 +1341,7 @@ export class AtlasGeocoder {
               error instanceof Error &&
               error.message.startsWith("Search read budget reached.")
             ) {
-              const fallback = await this.searchBoundariesFallback(
+              const fallback = await this.searchBroadFallback(
                 q,
                 limit,
                 offset,

@@ -35,7 +35,7 @@ const scanXy = {
 /** Consolidated V2 generic source-object query tool replacing object_search/get/members. */
 export const objectQuerySpec: [string, string, Record<string, unknown>] = [
   "object_query",
-  "Query retained generic OSM source objects (infrastructure, relations, trees, barriers, protected areas). mode='search' filters by text, facet, tag:{key,value?}, and optional bounds; mode='get' loads exact geometry for id into a drawable result; mode='members' reads ordered relation members or way node refs for id.",
+  "Query retained OSM source objects and full tag metadata (settlement/place nodes with population/wikidata/wikipedia, infrastructure, relations, trees, barriers, protected areas). mode='search' filters by text, facet, tag:{key,value?} (e.g. tag:{key:'population'} with bounds), and optional bounds; mode='get' loads exact geometry for id into a drawable result; mode='members' reads ordered relation members or way node refs for id.",
   objectSchema(
     {
       mode: { enum: ["search", "get", "members"] },
@@ -189,7 +189,7 @@ const mapContextSpec: [string, string, Record<string, unknown>] = [
 
 const searchSpec: [string, string, Record<string, unknown>] = [
   "search",
-  "Search addresses or named places across ALL selected maps regardless of viewport. Optional tag (e.g. leisure=park) filters before ranking. Returns ranked point candidates and a result ref; use place_geometry for footprints.",
+  "Search addresses or named places across ALL selected maps regardless of viewport. Returns ranked point candidates with retained OSM tags (including population, wikidata, wikipedia on place nodes when present) and a result ref; optional tag (e.g. leisure=park) filters before ranking; use place_geometry for footprints.",
   objectSchema(
     {
       query: text,
