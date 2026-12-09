@@ -381,3 +381,9 @@ bun run test:rust      # cargo test --workspace (osm-import, renderer, routing, 
 - Regional PBF extracts provided by [Geofabrik](https://download.geofabrik.de/)
 - Coastline and ocean water polygons derived from [OSMData](https://osmdata.openstreetmap.de/data/water-polygons.html) (ODbL 1.0)
 - Optional global elevation support targets [Copernicus DEM GLO-30](https://dataspace.copernicus.eu/)
+
+---
+
+## License
+
+Atlas source code is licensed under the [MIT License](LICENSE). Third-party dependencies retain their own licenses (notably, Linux glibc builds of `atlas-peer` transitively pull `rustables` under `GPL-3.0-or-later` via `nvpn-fips-core`, and the optional server-side `@contextvm/sdk` integration is `LGPL-3.0`). Map data remains subject to upstream data licenses (e.g., ODbL 1.0 for OpenStreetMap and OSMData).

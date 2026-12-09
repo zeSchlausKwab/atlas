@@ -2,6 +2,10 @@
 members = ["crates/osm-import", "crates/renderer", "crates/routing", "crates/routing-wasm", "crates/spatial", "crates/spatial-wasm"]
 resolver = "2"
 
+[workspace.package]
+license = "MIT"
+repository = "https://github.com/zeSchlausKwab/atlas"
+
 [profile.release]
 lto = true
 opt-level = 3
