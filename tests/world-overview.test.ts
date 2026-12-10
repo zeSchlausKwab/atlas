@@ -140,8 +140,10 @@ test("world overview retains external country identities, clips poles, and suppo
       expect(sr.index.manifest.capabilities).toContain("bundled-overview");
       expect(sr.index.manifest.featureKinds).toBeUndefined();
       const landRecs = [...tileRecords(await sr.block("tile/land/0/0/0"))];
-      expect(landRecs.some((rec) => rec.class === 0)).toBe(true);
-      expect(landRecs.some((rec) => rec.kind === 2)).toBe(true); // border line
+      // Symbolic mode omits redundant generic land tint fills (relies on parchment canvas)
+      // and retains crisp land-only international border lines.
+      expect(landRecs.every((rec) => rec.kind === 2)).toBe(true);
+      expect(landRecs.length).toBeGreaterThan(0);
       const waterRecs = [...tileRecords(await sr.block("tile/water/0/0/0"))];
       expect(waterRecs.some((rec) => rec.subclass === 1)).toBe(true); // ocean
       expect(waterRecs.some((rec) => rec.subclass === 2)).toBe(true); // lake

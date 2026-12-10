@@ -473,7 +473,7 @@ export async function compileWorldOverview(
       for (let y = 0; y < n; y++) {
         for (let x = 0; x < n; x++) {
           signal.throwIfAborted();
-          const landTile = landIdx.getTile(z, x, y);
+          const landTile = symbolic ? null : landIdx.getTile(z, x, y);
           const borderTile = borderIdx?.getTile(z, x, y);
           const feats: Til3FeatureInput[] = [
             ...vtPolygonsToTil3(
