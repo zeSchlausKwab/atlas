@@ -197,6 +197,8 @@ interface Entry {
   local?: ByteSource;
   opening?: Promise<void>;
   error?: string;
+  errorCount?: number;
+  errorRetryAt?: number;
   card?: HTMLElement;
   status?: HTMLElement;
   cardRefs?: CardRefs;
@@ -644,6 +646,7 @@ export async function createComposer(
     if (paused) return;
     if (entry.reader || entry.opening) return entry.opening;
     entry.error = undefined;
+    entry.errorRetryAt = undefined;
     let opening!: Promise<void>;
     opening = (async () => {
       let reader: AtlasReader | undefined;
@@ -679,6 +682,8 @@ export async function createComposer(
         if (reader.index.manifest.snapshot !== entry.offer.manifest.snapshot)
           throw new Error("Published snapshot changed. Reopen discovery.");
         if (!entry.local) verifyPublishedMap(entry.offer, reader);
+        entry.errorCount = 0;
+        entry.errorRetryAt = undefined;
         entry.offer = { ...entry.offer, manifest: reader.index.manifest };
         entry.members = await openMembers(reader);
         if (entry.members.length) {
@@ -713,6 +718,9 @@ export async function createComposer(
         if (entry.opening === opening) {
           if (!reader || entry.reader === reader) entry.reader = undefined;
           entry.error = String(e);
+          const count = (entry.errorCount ?? 0) + 1;
+          entry.errorCount = count;
+          entry.errorRetryAt = Date.now() + Math.min(60_000, 8_000 * 2 ** (count - 1));
         }
       } finally {
         if (entry.opening === opening) {
@@ -1914,19 +1922,34 @@ export async function createComposer(
     if (paused || options.signal.aborted) return;
     const view = map.viewBounds() as GeoBounds;
     const zoom = map.zoom;
-    const pending = entries.filter(
-      (e) =>
-        e.enabled &&
-        !e.reader &&
-        !e.opening &&
-        !e.error &&
-        (e.offer.manifest.capabilities.includes("ocean-basemap") ||
+    const now = Date.now();
+    const pending = entries
+      .filter((e) => {
+        if (!e.enabled || e.reader || e.opening) return false;
+        if (e.error && (e.errorRetryAt ?? Infinity) > now) return false;
+        if (
+          delivery.transport === "http" &&
+          !e.local &&
+          e.offer.hashtree &&
+          !e.offer.hashtree.providers.length &&
+          !e.offer.hashtree.blossom?.length
+        ) {
+          return false;
+        }
+        return (
+          e.offer.manifest.capabilities.includes("ocean-basemap") ||
           e.offer.manifest.maxZoom <= 6 ||
           (zoom >= Math.max(0, e.offer.manifest.minZoom - 0.8) &&
-            boundsOverlap(view, e.offer.manifest.bounds as GeoBounds))),
-    );
+            boundsOverlap(view, e.offer.manifest.bounds as GeoBounds))
+        );
+      })
+      .sort(
+        (a, b) =>
+          defaultSourcePriority(a.offer.manifest) -
+          defaultSourcePriority(b.offer.manifest),
+      );
     if (!pending.length) return;
-    void subscribeMany(pending.slice(0, 4)).then(() => {
+    void subscribeMany(pending.slice(0, 3)).then(() => {
       if (!paused && !options.signal.aborted) {
         buildCards();
         sync();
@@ -1959,13 +1982,6 @@ export async function createComposer(
               e.offer.manifest.maxZoom <= 6 ||
               e.offer.manifest.capabilities.includes("ocean-basemap"),
           ),
-          ...initialEnabled
-            .filter(
-              (e) =>
-                e.offer.manifest.maxZoom > 6 &&
-                !e.offer.manifest.capabilities.includes("ocean-basemap"),
-            )
-            .slice(0, 3),
         ].filter((e, i, a) => a.indexOf(e) === i);
   await subscribeMany(startupBatch);
   options.signal.throwIfAborted();
@@ -1991,6 +2007,42 @@ export async function createComposer(
       passive: true,
       signal: options.signal,
     });
+    mapCanvas.addEventListener("dblclick", onMove, {
+      passive: true,
+      signal: options.signal,
+    });
+    window.addEventListener("keyup", onMove, {
+      passive: true,
+      signal: options.signal,
+    });
+    document.querySelector(".map-controls")?.addEventListener("click", onMove, {
+      passive: true,
+      signal: options.signal,
+    });
+    // Also auto-retry failed viewport shards after transient server backoff expires
+    let lastSig = "";
+    const viewportPoll = setInterval(() => {
+      if (paused || options.signal.aborted) return;
+      const b = map.viewBounds();
+      const sig = `${Math.round(map.zoom * 2)}:${b.map((n) => n.toFixed(1)).join(",")}`;
+      const hasRetryable = entries.some(
+        (e) =>
+          e.enabled &&
+          !e.reader &&
+          !e.opening &&
+          e.error &&
+          (e.errorRetryAt ?? Infinity) <= Date.now(),
+      );
+      if (sig !== lastSig || hasRetryable) {
+        lastSig = sig;
+        openIntersectingEnabled();
+      }
+    }, 1500);
+    options.signal.addEventListener(
+      "abort",
+      () => clearInterval(viewportPoll),
+      { once: true },
+    );
   } else {
     map.fit();
   }

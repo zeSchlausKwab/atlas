@@ -318,7 +318,7 @@ export function mapSource(
     ...effective,
     localBlossomUrls: localBlossomUrls.length ? localBlossomUrls : undefined,
     getHeaders,
-    requestTimeoutMs: effective.transport === "fips" ? 20 * 60_000 : 10_000,
+    requestTimeoutMs: effective.transport === "fips" ? 60_000 : 35_000,
     fetchFipsBlob,
   });
   sourcePolicies.set(source, effective);
@@ -352,7 +352,7 @@ export async function openMapSource(
     ...effective,
     localBlossomUrls: localBlossomUrls.length ? localBlossomUrls : undefined,
     getHeaders,
-    requestTimeoutMs: effective.transport === "fips" ? 20 * 60_000 : 10_000,
+    requestTimeoutMs: effective.transport === "fips" ? 60_000 : 35_000,
     probeTimeoutMs: options.probeTimeoutMs ?? 1500,
     fetchFipsBlob,
   });

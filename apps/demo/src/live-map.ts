@@ -160,7 +160,7 @@ const SOURCE_COLORS = [
 
 const BUNDLED_BASE_ID = "bundled:symbolic-world-overview";
 const MAX_ACTIVE_REMOTE_SLOTS = 16;
-const MAX_CONCURRENT_OPENS = 4;
+const MAX_CONCURRENT_OPENS = 2;
 
 let loadedFipsClient:
   | Promise<typeof import("../../../packages/fips/src/client")>
@@ -195,6 +195,7 @@ export class HeroStitchedMap {
 
   private viewportTimer = 0;
   private wasmReady = false;
+  private bundledBaseReady = false;
   private disposed = false;
   private lastMapError = "";
 
@@ -304,6 +305,7 @@ export class HeroStitchedMap {
     this.emitTelemetry();
 
     await this.mountBundledOverview();
+    this.bundledBaseReady = true;
     this.runViewportGather();
   }
 
@@ -470,7 +472,13 @@ export class HeroStitchedMap {
   }
 
   private runViewportGather() {
-    if (!this.map || !this.wasmReady || this.disposed || this.slots.length === 0) {
+    if (
+      !this.map ||
+      !this.wasmReady ||
+      !this.bundledBaseReady ||
+      this.disposed ||
+      this.slots.length === 0
+    ) {
       return;
     }
 
@@ -589,8 +597,8 @@ export class HeroStitchedMap {
           {
             transport: useFipsOnly ? "fips" : "http",
             allowHttpFallback: !useFipsOnly,
-            readConcurrency: 4,
-            requestTimeoutMs: 25_000,
+            readConcurrency: 3,
+            requestTimeoutMs: 35_000,
             ...(fetchFipsBlob ? { fetchFipsBlob } : {}),
           },
         );
@@ -642,7 +650,7 @@ export class HeroStitchedMap {
     } catch (err) {
       const prev = this.candidateBackoff.get(candidate.id);
       const failures = (prev?.failures ?? 0) + 1;
-      const delayMs = Math.min(60_000, 10_000 * 2 ** (failures - 1));
+      const delayMs = Math.min(45_000, 5_000 * 2 ** (failures - 1));
       this.candidateBackoff.set(candidate.id, {
         failures,
         untilMs: Date.now() + delayMs,
@@ -651,8 +659,13 @@ export class HeroStitchedMap {
         `[demo-map] candidate ${candidate.id} failed (${failures}x, retry in ${delayMs / 1000}s):`,
         err,
       );
-      // Immediately re-plan so an alternate contributor/snapshot candidate for the same cell can take over!
+      // Immediately re-plan for alternate candidates, and auto-retry once backoff expires
       this.scheduleViewportGather();
+      if (!this.disposed) {
+        window.setTimeout(() => {
+          if (!this.disposed) this.scheduleViewportGather();
+        }, delayMs + 250);
+      }
     } finally {
       this.openingSlots.delete(slot.slotId);
     }

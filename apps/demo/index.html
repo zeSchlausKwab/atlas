@@ -50,6 +50,7 @@
         <nav class="primary-nav" aria-label="Primary">
           <a href="#live-map">Live Map</a>
           <a href="#coverage">Global Coverage</a>
+          <a href="#download-app">Native App</a>
           <a href="#explainers">How It Works</a>
           <a href="#transports">HTTPS &amp; FIPS</a>
         </nav>
@@ -91,12 +92,19 @@
             <a class="btn btn-primary" href="./app/">
               Launch Full Atlas Workspace →
             </a>
-            <a class="btn btn-secondary" href="#coverage">
-              Inspect Live Network Coverage
+            <a
+              class="btn btn-secondary"
+              href="https://github.com/zeSchlausKwab/atlas/releases/latest/download/atlas-fips-demo-android.apk"
+              download="atlas-fips-demo-android.apk"
+            >
+              Download Android APK (Native FIPS + HTTPS) ↓
+            </a>
+            <a class="btn btn-secondary" href="#download-app">
+              Desktop &amp; Install Guide
             </a>
             <a
               class="btn btn-ghost"
-              href="https://github.com/zeschlauskwab/atlas"
+              href="https://github.com/zeSchlausKwab/atlas"
               target="_blank"
               rel="noopener noreferrer"
             >
@@ -346,7 +354,9 @@
             <h3 class="cov-card-title">Active Network Contributors</h3>
             <p class="cov-card-sub">
               Independent nodes announcing signed Atlas v4 archives over HTTPS
-              and/or Native FIPS UDP mesh.
+              and/or Native FIPS v4 mesh (both <strong>FIPS Direct</strong> and
+              <strong>FIPS Mesh (NAT)</strong> speak the same encrypted Native
+              FIPS v4 protocol).
             </p>
             <div class="cov-contributors" data-cov-contributors></div>
           </div>
@@ -358,6 +368,127 @@
             </summary>
             <div class="cov-table-wrap" data-cov-table></div>
           </details>
+        </div>
+      </section>
+
+      <!-- ── Download Native FIPS Demo App (Android APK + Desktop) ────────── -->
+      <section
+        class="section download-section"
+        id="download-app"
+        aria-labelledby="download-app-heading"
+      >
+        <div class="container">
+          <article class="download-card">
+            <header class="download-card-head">
+              <div>
+                <p class="eyebrow">Standalone Cross-Platform Flutter + Rust FFI App</p>
+                <h2 id="download-app-heading">
+                  Download Native FIPS Demo App (Android APK + Desktop)
+                </h2>
+              </div>
+              <div class="download-badges" aria-label="Supported platforms">
+                <span class="badge badge-fips">Android APK</span>
+                <span class="badge badge-dual">macOS · Linux · Windows</span>
+                <span class="badge badge-https">Native FIPS v4 + XOR-8 FEC</span>
+              </div>
+            </header>
+
+            <div class="download-card-body">
+              <p class="section-lead">
+                Stream the exact same SHA-256 verified <code>.atlas</code> v4
+                shards directly from home NAT-ed servers and public mesh peers
+                over encrypted <strong>Native FIPS v4 UDP</strong> — or flip
+                live between <strong>FIPS v4</strong>, <strong>HTTPS</strong>,
+                and <strong>Auto (Hybrid)</strong> right inside the app. Zero
+                hardcoded map servers, 0&nbsp;ms cold boot with the bundled
+                <code>0.88&nbsp;MiB</code> Tier&nbsp;0 world overview, and
+                built-in offline &amp; LLM map chat.
+              </p>
+
+              <div class="download-platforms">
+                <article class="platform-note-card">
+                  <h3>Android APK (Direct Sideload)</h3>
+                  <p>
+                    Includes native Rust FFI (<code>libatlas_flutter_ffi.so</code>
+                    for <code>arm64-v8a</code>, <code>armeabi-v7a</code>, and
+                    <code>x86_64</code>) plus the bundled world base.
+                  </p>
+                  <ol class="install-steps">
+                    <li>
+                      Download <code>atlas-fips-demo-android.apk</code> from
+                      GitHub Releases.
+                    </li>
+                    <li>
+                      Open the APK on Android&nbsp;7.0+ (API&nbsp;24+) and allow
+                      <em>Install unknown apps</em> if prompted.
+                    </li>
+                    <li>
+                      Launch <strong>Atlas FIPS</strong> — Nostr
+                      <code>kind:30064</code> discovery and FIPS mesh connect
+                      automatically.
+                    </li>
+                  </ol>
+                </article>
+
+                <article class="platform-note-card">
+                  <h3>Desktop (macOS · Linux · Windows)</h3>
+                  <p>
+                    Full 60&nbsp;FPS vector map, live FIPS mesh &amp; FEC
+                    telemetry drawer, and side-panel AI Map Chat with local
+                    Ollama or OpenAI-compatible models.
+                  </p>
+                  <ul class="install-steps">
+                    <li>
+                      <strong>macOS (Apple Silicon):</strong> Open the
+                      <code>.dmg</code> or <code>.zip</code>, drag
+                      <em>Atlas FIPS</em> to Applications, and right-click →
+                      <em>Open</em> on first run (unsigned build).
+                    </li>
+                    <li>
+                      <strong>Linux (x86_64):</strong> Extract the
+                      <code>.tar.gz</code> archive and run
+                      <code>./atlas_fips_demo</code>.
+                    </li>
+                    <li>
+                      <strong>Windows (x86_64):</strong> Extract the
+                      <code>.zip</code> archive and launch
+                      <code>atlas_fips_demo.exe</code>.
+                    </li>
+                  </ul>
+                </article>
+              </div>
+            </div>
+
+            <footer class="download-card-actions">
+              <a
+                class="btn btn-primary"
+                href="https://github.com/zeSchlausKwab/atlas/releases/latest/download/atlas-fips-demo-android.apk"
+                download="atlas-fips-demo-android.apk"
+              >
+                Download Android APK (atlas-fips-demo-android.apk) ↓
+              </a>
+              <a
+                class="btn btn-secondary"
+                href="https://github.com/zeSchlausKwab/atlas/releases/latest"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Desktop Builds (macOS · Linux · Windows) ↗
+              </a>
+              <a
+                class="btn btn-ghost"
+                href="https://github.com/zeSchlausKwab/atlas/releases"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                All Releases &amp; SHA-256 Checksums ↗
+              </a>
+              <span class="download-footnote">
+                MIT licensed · Verify integrity against
+                <code>SHA256SUMS.txt</code> attached to every release.
+              </span>
+            </footer>
+          </article>
         </div>
       </section>
 
@@ -776,7 +907,14 @@
           <a href="./app/">Open Full Workspace</a>
           <a href="#coverage">Live Network Coverage</a>
           <a
-            href="https://github.com/zeschlauskwab/atlas"
+            href="https://github.com/zeSchlausKwab/atlas/releases/latest"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Download Native App
+          </a>
+          <a
+            href="https://github.com/zeSchlausKwab/atlas"
             target="_blank"
             rel="noopener noreferrer"
           >

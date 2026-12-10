@@ -6,7 +6,7 @@ import {
   shortNpub,
   type NetworkCoverageSnapshot,
 } from "./coverage-data";
-import { CoverageMonitorUI } from "./coverage-ui";
+import { CoverageMonitorUI, createFipsBadge } from "./coverage-ui";
 import { initExplainers } from "./explainers";
 import {
   DEMO_CITY_PRESETS,
@@ -246,8 +246,11 @@ function main() {
       sourcesListHost.append(p);
     } else {
       for (const node of latestSnapshot.contributors) {
-        const row = document.createElement("label");
+        const row = document.createElement("div");
         row.className = "source-toggle-row";
+
+        const labelWrap = document.createElement("label");
+        labelWrap.className = "source-toggle-main";
 
         const cb = document.createElement("input");
         cb.type = "checkbox";
@@ -280,6 +283,7 @@ function main() {
             : "Native FIPS Mesh (no public HTTPS)";
         meta.textContent = `${node.shardCount} shards · ${formatGib(node.hostedBytes, 1)} · ${originLabel}`;
         info.append(head, meta);
+        labelWrap.append(cb, info);
 
         const badges = document.createElement("div");
         badges.className = "cov-hoster-transports";
@@ -289,14 +293,11 @@ function main() {
           b.textContent = "HTTPS";
           badges.append(b);
         }
-        if (node.hasFips) {
-          const b = document.createElement("span");
-          b.className = "badge badge-fips";
-          b.textContent = node.hasDirectFipsUdp ? "FIPS UDP" : "FIPS Mesh";
-          badges.append(b);
+        if (node.hasDirectFipsUdp || node.hasFips) {
+          badges.append(createFipsBadge(node.hasDirectFipsUdp));
         }
 
-        row.append(cb, info, badges);
+        row.append(labelWrap, badges);
         sourcesListHost.append(row);
       }
     }

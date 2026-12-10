@@ -48,6 +48,162 @@ function svgEl<K extends keyof SVGElementTagNameMap>(
 
 const CAP_MAP = new Map(CAPABILITIES.map((c) => [c.id, c]));
 
+export const FIPS_DIRECT_TOOLTIP =
+  "Same Native FIPS v4 mesh protocol (UDP port 39020 + XOR-8 FEC). This node also publishes a public UDP entry address for direct 1-hop connections and mesh bootstrap.";
+
+export const FIPS_NAT_TOOLTIP =
+  "Same Native FIPS v4 mesh protocol (UDP port 39020 + XOR-8 FEC). This node runs behind home NAT with no public port and is reached seamlessly via outbound mesh peering.";
+
+type PopoverEl = HTMLElement & {
+  popover?: string;
+  showPopover?: (options?: { source?: HTMLElement }) => void;
+  hidePopover?: () => void;
+};
+
+let fipsTooltipSeq = 0;
+let fipsTooltipListenersWired = false;
+const ownedTooltipTriggers = new WeakSet<HTMLElement>();
+
+function supportsNativePopover(): boolean {
+  return (
+    typeof HTMLElement !== "undefined" &&
+    Object.hasOwn(HTMLElement.prototype, "popover")
+  );
+}
+
+function supportsInterestInvokers(): boolean {
+  return (
+    typeof HTMLButtonElement !== "undefined" &&
+    "interestForElement" in HTMLButtonElement.prototype
+  );
+}
+
+function wireFipsTooltipDocumentListeners() {
+  if (fipsTooltipListenersWired || typeof document === "undefined") return;
+  fipsTooltipListenersWired = true;
+
+  // Keep aria-expanded synced from the popover's real state via capturing toggle listener
+  document.addEventListener(
+    "toggle",
+    (rawEvent) => {
+      const target = rawEvent.target;
+      if (!(target instanceof HTMLElement) || !target.id) return;
+      if (!target.classList.contains("fips-tooltip")) return;
+      const newState = (rawEvent as Event & { newState?: string }).newState;
+      const isOpen = newState === "open";
+      const selector = `[interestfor="${CSS.escape(target.id)}"], [popovertarget="${CSS.escape(target.id)}"]`;
+      for (const trigger of document.querySelectorAll<HTMLElement>(selector)) {
+        if (ownedTooltipTriggers.has(trigger)) {
+          trigger.setAttribute("aria-expanded", String(isOpen));
+        }
+      }
+    },
+    true,
+  );
+
+  // Where popover="hint" falls back to "manual", promote toggletips to "auto" on beforetoggle
+  // so Escape and light-dismiss always close them.
+  if (supportsNativePopover()) {
+    const probe = document.createElement("div") as PopoverEl;
+    probe.popover = "hint";
+    if (probe.popover !== "hint") {
+      document.addEventListener(
+        "beforetoggle",
+        (rawEvent) => {
+          const target = rawEvent.target;
+          if (!(target instanceof HTMLElement) || !target.id) return;
+          const newState = (rawEvent as Event & { newState?: string }).newState;
+          if (
+            newState === "open" &&
+            target.getAttribute("popover") === "hint" &&
+            document.querySelector(`[popovertarget="${CSS.escape(target.id)}"]`)
+          ) {
+            (target as PopoverEl).popover = "auto";
+          }
+        },
+        true,
+      );
+    }
+  }
+}
+
+export function createFipsBadge(hasDirectFipsUdp: boolean): HTMLElement {
+  wireFipsTooltipDocumentListeners();
+
+  const label = hasDirectFipsUdp ? "FIPS Direct" : "FIPS Mesh (NAT)";
+  const description = hasDirectFipsUdp ? FIPS_DIRECT_TOOLTIP : FIPS_NAT_TOOLTIP;
+  const tipId = `fips-tip-${++fipsTooltipSeq}`;
+
+  const wrap = el("span", "badge-tip-wrap");
+
+  const trigger = el("button", "badge badge-fips badge-tip");
+  trigger.type = "button";
+  trigger.setAttribute("popovertarget", tipId);
+  trigger.setAttribute("popovertargetaction", "show");
+  trigger.setAttribute("interestfor", tipId);
+  trigger.setAttribute("aria-expanded", "false");
+  trigger.append(
+    document.createTextNode(label),
+    el("span", "badge-tip-icon", "?"),
+  );
+  trigger.lastElementChild?.setAttribute("aria-hidden", "true");
+  ownedTooltipTriggers.add(trigger);
+
+  const tip = el("div", "fips-tooltip", description) as PopoverEl;
+  tip.id = tipId;
+  tip.setAttribute("popover", "hint");
+  tip.setAttribute("role", "tooltip");
+
+  if (!supportsNativePopover()) {
+    // Graceful fallback for pre-Popover browsers
+    trigger.title = description;
+  } else if (!supportsInterestInvokers()) {
+    // Progressive WCAG 1.4.13 hover/focus support when native interestfor is unavailable
+    let closeTimer: number | null = null;
+    const cancelClose = () => {
+      if (closeTimer !== null) {
+        window.clearTimeout(closeTimer);
+        closeTimer = null;
+      }
+    };
+    const showTip = () => {
+      cancelClose();
+      if (!tip.isConnected || tip.matches(":popover-open")) return;
+      try {
+        tip.showPopover?.({ source: trigger });
+      } catch {
+        try {
+          tip.showPopover?.();
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+    const scheduleClose = () => {
+      cancelClose();
+      closeTimer = window.setTimeout(() => {
+        closeTimer = null;
+        if (!tip.isConnected) return;
+        try {
+          if (tip.matches(":popover-open")) tip.hidePopover?.();
+        } catch {
+          /* ignore */
+        }
+      }, 140);
+    };
+
+    trigger.addEventListener("pointerenter", showTip);
+    trigger.addEventListener("pointerleave", scheduleClose);
+    trigger.addEventListener("focusin", showTip);
+    trigger.addEventListener("focusout", scheduleClose);
+    tip.addEventListener("pointerenter", cancelClose);
+    tip.addEventListener("pointerleave", scheduleClose);
+  }
+
+  wrap.append(trigger, tip);
+  return wrap;
+}
+
 function transportBadgeMeta(kind: TransportKind | "gap"): {
   label: string;
   cls: string;
@@ -674,10 +830,8 @@ export class CoverageMonitorUI {
         if (h.hasHttps) {
           transports.append(el("span", "badge badge-https", "HTTPS 206"));
         }
-        if (h.hasDirectFipsUdp) {
-          transports.append(el("span", "badge badge-fips", "FIPS UDP"));
-        } else if (h.hasFips) {
-          transports.append(el("span", "badge badge-fips", "FIPS Mesh"));
+        if (h.hasDirectFipsUdp || h.hasFips) {
+          transports.append(createFipsBadge(h.hasDirectFipsUdp));
         }
         top.append(who, transports);
 
@@ -863,10 +1017,8 @@ export class CoverageMonitorUI {
       if (node.hasHttps) {
         badges.append(el("span", "badge badge-https", "HTTPS 206"));
       }
-      if (node.hasDirectFipsUdp) {
-        badges.append(el("span", "badge badge-fips", "FIPS UDP"));
-      } else if (node.hasFips) {
-        badges.append(el("span", "badge badge-fips", "FIPS Mesh (NAT)"));
+      if (node.hasDirectFipsUdp || node.hasFips) {
+        badges.append(createFipsBadge(node.hasDirectFipsUdp));
       }
       top.append(left, badges);
 

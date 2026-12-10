@@ -362,6 +362,74 @@ a {
   color: var(--fg-muted);
 }
 
+/* ── Accessible FIPS Badge Tooltips (popover="hint" + Anchor Positioning) ── */
+.badge-tip-wrap {
+  display: inline-flex;
+  align-items: center;
+}
+.badge-tip {
+  font-family: inherit;
+  border: 1px dashed color-mix(in srgb, var(--fips) 45%, transparent);
+  cursor: help;
+  --interest-delay-start: 0.18s;
+  interest-delay-start: var(--interest-delay-start);
+  --interest-delay-end: 0.12s;
+  interest-delay-end: var(--interest-delay-end);
+  transition: border-color 0.15s ease, filter 0.15s ease;
+}
+.badge-tip:hover,
+.badge-tip:focus-visible,
+.badge-tip:is(:interest-source, .interest-source) {
+  border-color: var(--fips);
+  filter: brightness(0.97);
+}
+.badge-tip-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  font-size: 0.65rem;
+  font-weight: 800;
+  line-height: 1;
+  background: color-mix(in srgb, var(--fips) 18%, transparent);
+  color: var(--fips);
+}
+.fips-tooltip[popover] {
+  max-width: min(34ch, calc(100vw - 2rem));
+  padding: 0.55rem 0.72rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--fg);
+  font-size: 0.78rem;
+  font-weight: 450;
+  line-height: 1.45;
+  text-align: left;
+  white-space: normal;
+  box-shadow: var(--shadow-md);
+}
+@supports not selector(:popover-open) {
+  .fips-tooltip[popover]:not(.\:popover-open) {
+    display: none;
+  }
+}
+@supports (position-area: block-start) {
+  .fips-tooltip[popover] {
+    inset: auto;
+    margin: 0 0 6px 0;
+    position-area: block-start;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+@supports not (position-area: block-start) {
+  .fips-tooltip[popover] {
+    position: fixed;
+    inset: auto 1rem 1rem 1rem;
+    margin: 0 auto;
+  }
+}
+
 /* ── Hero & Live Stitched Map ────────────────────────────────────────────── */
 .hero-section {
   padding-block: clamp(1.5rem, 3vw, 2.8rem) clamp(2rem, 4vw, 3.5rem);
@@ -638,11 +706,19 @@ h3 {
 .source-toggle-row {
   display: flex;
   align-items: flex-start;
+  justify-content: space-between;
   gap: 0.55rem;
   padding: 0.5rem 0.65rem;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--bg-muted);
+}
+.source-toggle-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
   cursor: pointer;
 }
 .source-toggle-row input[type="checkbox"] {
@@ -1312,6 +1388,82 @@ h3 {
   font-weight: 650;
   cursor: pointer;
   text-decoration: underline;
+}
+
+/* ── Download Native FIPS Demo App Card ──────────────────────────────────── */
+.download-section {
+  background: color-mix(in srgb, var(--fips-soft) 24%, var(--bg));
+}
+.download-card {
+  container-type: inline-size;
+  display: grid;
+  gap: 1.15rem;
+  background: var(--bg-elev);
+  border: 1px solid color-mix(in srgb, var(--fips) 32%, var(--border));
+  border-radius: var(--radius-lg);
+  padding: clamp(1.15rem, 2.5vw, 1.75rem);
+  box-shadow: var(--shadow-md);
+}
+.download-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.9rem;
+  flex-wrap: wrap;
+}
+.download-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.download-card-body {
+  display: grid;
+  gap: 1.1rem;
+}
+.download-platforms {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.9rem;
+}
+@container (min-width: 720px) {
+  .download-platforms {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.platform-note-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  background: var(--bg-muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 0.95rem 1.05rem;
+}
+.platform-note-card p {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--fg-muted);
+}
+.install-steps {
+  margin: 0.25rem 0 0;
+  padding-left: 1.2rem;
+  font-size: 0.84rem;
+  color: var(--fg-muted);
+}
+.install-steps li + li {
+  margin-top: 0.3rem;
+}
+.download-card-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.7rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--border);
+}
+.download-footnote {
+  font-size: 0.8rem;
+  color: var(--fg-muted);
 }
 
 /* ── Interactive Animated Explainers ─────────────────────────────────────── */
