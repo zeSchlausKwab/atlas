@@ -253,7 +253,9 @@ export class OfflineControls {
     this.blob = undefined;
     this.update();
     this.message("Opening source snapshot…");
-    const worker = (this.worker = new Worker("/offline-worker.js", {
+    const worker = (this.worker = new Worker(
+      new URL("./offline-worker.js", import.meta.url),
+      {
       type: "module",
     }));
     const exportAbort = (this.exportAbort = new AbortController());

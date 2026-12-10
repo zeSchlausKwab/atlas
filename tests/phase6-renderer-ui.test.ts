@@ -1235,11 +1235,12 @@ describe("Phase 6.2 — Modular CSS, WCAG contrast, HTML workbench, compass & pa
       "utf8",
     );
 
-    expect(indexHtml).toContain('href="/tokens.css"');
-    expect(indexHtml).toContain('href="/client.css"');
+    expect(indexHtml).toContain('href="./tokens.css"');
+    expect(indexHtml).toContain('href="./client.css"');
     expect(indexHtml).not.toContain('href="/styles.css"');
-    expect(composeHtml).toContain('href="/tokens.css"');
-    expect(composeHtml).toContain('href="/client.css"');
+    expect(indexHtml).not.toContain('href="./styles.css"');
+    expect(composeHtml).toContain('href="./tokens.css"');
+    expect(composeHtml).toContain('href="./client.css"');
 
     expect(swJs).toContain('"/tokens.css"');
     expect(swJs).toContain('"/client.css"');

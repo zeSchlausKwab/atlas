@@ -11,7 +11,7 @@ export class CodeClient {
     signal.throwIfAborted();
     if (this.reject) throw new Error("Code execution is already running");
     const worker = (this.worker ??= new Worker(
-      new URL("/chat-code-worker.js", location.href),
+      new URL("./chat-code-worker.js", import.meta.url),
       { type: "module" },
     ));
     return new Promise((resolve, reject) => {

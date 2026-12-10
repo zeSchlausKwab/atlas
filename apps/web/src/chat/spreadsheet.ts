@@ -25,7 +25,10 @@ export async function readAttachment(
   signal.throwIfAborted();
   if (file.size > 4 * 1024 * 1024)
     throw Error("Choose a spreadsheet under 4 MiB.");
-  const worker = new Worker("/spreadsheet-worker.js", { type: "module" });
+  const worker = new Worker(
+    new URL("./spreadsheet-worker.js", import.meta.url),
+    { type: "module" },
+  );
   try {
     return await new Promise((resolve, reject) => {
       signal.addEventListener("abort", cancel, { once: true });

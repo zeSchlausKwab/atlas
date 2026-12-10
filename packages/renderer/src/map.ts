@@ -112,7 +112,9 @@ export class AtlasMap extends BaseMap {
     onError: (message: string) => void,
     options: MapOptions = {},
   ) {
-    await init({ module_or_path: "/wasm/atlas_renderer_bg.wasm" });
+    await init({
+      module_or_path: new URL("./wasm/atlas_renderer_bg.wasm", globalThis.location.href).href,
+    });
     const map = new AtlasMap(canvas, reader, onStats, onError, options);
     map.renderer = new Renderer(canvas);
     map.tiles = new TileScheduler(

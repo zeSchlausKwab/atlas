@@ -5,7 +5,10 @@ import type {
 import type { SavedAreaView } from "../../../packages/acquisition/src/browser";
 /** One browser-side acquisition session shared by the UI and AI harness. */
 export class BrowserAcquisition {
-  private worker = new Worker("/acquisition-worker.js", { type: "module" });
+  private worker = new Worker(
+    new URL("./acquisition-worker.js", import.meta.url),
+    { type: "module" },
+  );
   private seq = 0;
   private calls = new Map<
     number,

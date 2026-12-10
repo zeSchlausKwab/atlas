@@ -146,7 +146,9 @@ function readChatImageInWorker(
 ): Promise<ChatImage> {
   let worker: Worker;
   try {
-    worker = new Worker("/chat-data-worker.js", { type: "module" });
+    worker = new Worker(new URL("./chat-data-worker.js", import.meta.url), {
+      type: "module",
+    });
   } catch {
     return readChatImageInline(file, signal);
   }

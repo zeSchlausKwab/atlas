@@ -63,7 +63,12 @@ export class WorkerTileMesher implements TileMesher {
   constructor(private readonly options: TileMesherOptions = {}) {
     this.fallback = new InlineTileMesher(options.inlineMesh ?? mesh_tile);
     const WorkerCtor = options.WorkerCtor ?? (typeof Worker !== "undefined" ? Worker : undefined);
-    const workerUrl = options.workerUrl ?? "/mesh-worker.js";
+    const workerUrl =
+      options.workerUrl ??
+      (typeof globalThis.location?.href === "string" &&
+      globalThis.location.href.startsWith("http")
+        ? new URL("./mesh-worker.js", globalThis.location.href).href
+        : "/mesh-worker.js");
     if (!WorkerCtor || !workerUrl) return;
     try {
       const worker = new WorkerCtor(workerUrl, { type: "module" });

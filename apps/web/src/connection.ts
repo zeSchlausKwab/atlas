@@ -26,17 +26,38 @@ export async function clientConnection() {
   let config: {
     serverUrl?: string;
     discovery?: DiscoveryConnection;
+    communityRelays?: string[];
+    bundledOverview?: string;
     transport?: string;
   } = {};
   // A signed-discovery link is self-contained: never contact a map HTTP host.
   if (!query.has("publisher") && !query.has("relay")) {
-    const response = await fetch("/client-config.json", { cache: "no-store" });
+    const response = await fetch(
+      new URL("./client-config.json", location.href).href,
+      { cache: "no-store" },
+    );
     if (!response.ok) throw new Error("Client configuration is unavailable");
     config = await response.json();
   }
   const discovery = discoveryConnection(query, config);
   const rawServer = query.get("server") ?? config.serverUrl;
   const server = rawServer ? serverAddress(rawServer) : undefined;
+  const rawCommunityRelays = query.has("communityRelay")
+    ? query.getAll("communityRelay")
+    : (config.communityRelays ?? []);
+  const communityRelays = [
+    ...new Set(
+      rawCommunityRelays
+        .map((r) => {
+          try {
+            return relayUrl(r);
+          } catch {
+            return null;
+          }
+        })
+        .filter((r): r is string => Boolean(r)),
+    ),
+  ].slice(0, 8);
   const endpoint = (path: string) => {
     if (!server)
       throw new Error("No HTTP map host is configured. Use signed discovery.");
@@ -54,7 +75,9 @@ export async function clientConnection() {
     ? `Signed discovery · publisher ${discovery.publisher.slice(0, 12)}… · ${discovery.relays.length} relay${discovery.relays.length === 1 ? "" : "s"}`
     : server
       ? `Discovery bootstrap: ${new URL(server).host}`
-      : "Choose a publisher and relay to discover maps.";
+      : communityRelays.length
+        ? `Federated Nostr discovery · ${communityRelays.length} relay${communityRelays.length === 1 ? "" : "s"}`
+        : "Choose a publisher and relay to discover maps.";
   const hostConsole = document.getElementById(
     "host-console",
   ) as HTMLAnchorElement;
@@ -104,9 +127,15 @@ export async function clientConnection() {
     location.assign(next.href);
   };
   transport.onchange = fallback.onchange = changeDelivery;
+  const bundledOverview =
+    typeof config.bundledOverview === "string" && config.bundledOverview.trim()
+      ? new URL(config.bundledOverview, location.href).href
+      : undefined;
   return {
     server,
     discovery,
+    communityRelays,
+    bundledOverview,
     delivery: choice,
     catalog: server && !discovery ? endpoint("catalog") : undefined,
     endpoint,

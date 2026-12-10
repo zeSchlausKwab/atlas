@@ -110,7 +110,9 @@ export async function ensureSpatialWasm(): Promise<SpatialWasm> {
   loading ??= (async () => {
     const loc = globalThis.location;
     if (loc?.protocol?.startsWith("http")) {
-      await init({ module_or_path: `/wasm/${WASM_FILENAME}` });
+      await init({
+        module_or_path: new URL(`./wasm/${WASM_FILENAME}`, loc.href).href,
+      });
     } else {
       const bytes = readWasmBytesSync();
       if (bytes) {

@@ -10,7 +10,10 @@ export function runPlugin(
 ): Promise<unknown> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const worker = new Worker("/plugin-worker.js", { type: "module" });
+    const worker = new Worker(
+      new URL("./plugin-worker.js", import.meta.url),
+      { type: "module" },
+    );
     let done = false;
     const finish = (error?: Error, result?: unknown) => {
       if (done) return;

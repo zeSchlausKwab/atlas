@@ -1,0 +1,791 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Atlas v4 — Sovereign, Content-Addressed Vector Maps</title>
+    <meta
+      name="description"
+      content="Live interactive multi-origin vector map stitched in your browser over HTTPS byte ranges, live global HTTPS + FIPS network coverage monitor, and animated architecture explainers."
+    />
+    <link rel="icon" type="image/svg+xml" href="./atlas-meridian.svg" />
+    <script>
+      (() => {
+        try {
+          const s = localStorage.getItem("atlas-demo-theme");
+          if (s === "light" || s === "dark") {
+            document
+              .querySelector('meta[name="color-scheme"]')
+              ?.setAttribute("content", s);
+          }
+        } catch {}
+      })();
+    </script>
+    <link rel="stylesheet" href="./demo.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to main content</a>
+    <div
+      id="demo-announcer"
+      class="sr-only"
+      aria-live="polite"
+      aria-atomic="true"
+    ></div>
+
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="./">
+          <img
+            src="./atlas-meridian.svg"
+            alt=""
+            aria-hidden="true"
+            width="28"
+            height="28"
+          />
+          <span class="brand-name">atlas</span>
+          <span class="brand-tag">v4</span>
+        </a>
+
+        <nav class="primary-nav" aria-label="Primary">
+          <a href="#live-map">Live Map</a>
+          <a href="#coverage">Global Coverage</a>
+          <a href="#explainers">How It Works</a>
+          <a href="#transports">HTTPS &amp; FIPS</a>
+        </nav>
+
+        <div class="header-actions">
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            data-theme-toggle
+          >
+            Switch to dark mode
+          </button>
+          <a class="btn btn-primary btn-sm" href="./app/">
+            Open Full Workspace →
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <!-- ── Hero + Live Stitched Map ─────────────────────────────────────── -->
+      <section class="hero-section" id="live-map" aria-labelledby="main-content">
+        <div class="container hero-copy">
+          <p class="eyebrow">
+            Zero-server cartography · SHA-256 Merkle verified · WebGL WASM
+          </p>
+          <h1 id="main-content" tabindex="-1">
+            Planet-scale vector maps stitched live from static files and peers.
+          </h1>
+          <p class="lead">
+            No tile servers. No API keys. No proprietary basemap lock-in. The map
+            below boots in 0&nbsp;ms from a bundled
+            <code>0.88&nbsp;MiB</code> world base and stitches multi-gigabyte
+            canonical <code>z5</code> shards live over standard HTTPS
+            <code>206</code> byte ranges — verified block-by-block with SHA-256
+            in WebAssembly.
+          </p>
+          <div class="hero-cta-row">
+            <a class="btn btn-primary" href="./app/">
+              Launch Full Atlas Workspace →
+            </a>
+            <a class="btn btn-secondary" href="#coverage">
+              Inspect Live Network Coverage
+            </a>
+            <a
+              class="btn btn-ghost"
+              href="https://github.com/zeschlauskwab/atlas"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              GitHub Repo ↗
+            </a>
+          </div>
+        </div>
+
+        <div class="container map-shell">
+          <div class="map-toolbar">
+            <div
+              class="city-presets"
+              data-city-presets
+              role="group"
+              aria-label="Jump to live HTTPS-hosted regions"
+            ></div>
+            <div class="map-tools" role="group" aria-label="Map view controls">
+              <button
+                type="button"
+                class="tool-btn"
+                data-sources-toggle
+                aria-expanded="false"
+                aria-controls="map-sources-drawer"
+              >
+                Sources &amp; Relays
+              </button>
+              <button
+                type="button"
+                class="tool-btn"
+                data-map-extrude
+                aria-pressed="false"
+              >
+                3D Buildings
+              </button>
+              <button
+                type="button"
+                class="tool-btn"
+                data-map-outlines
+                aria-pressed="false"
+              >
+                Shard Bounds
+              </button>
+              <button
+                type="button"
+                class="tool-btn"
+                data-map-reset
+                title="Reset north-up top-down view"
+              >
+                Reset
+              </button>
+              <button
+                type="button"
+                class="tool-btn tool-icon"
+                data-map-zoom-in
+                aria-label="Zoom in"
+              >
+                +
+              </button>
+              <button
+                type="button"
+                class="tool-btn tool-icon"
+                data-map-zoom-out
+                aria-label="Zoom out"
+              >
+                −
+              </button>
+            </div>
+          </div>
+
+          <div
+            id="map-sources-drawer"
+            class="sources-drawer"
+            hidden
+            aria-label="Live federated map sources and Nostr discovery relays"
+          >
+            <div class="sources-drawer-grid">
+              <div class="sources-drawer-col">
+                <div class="sources-col-head">
+                  <strong>Discovered Map Contributors</strong>
+                  <span class="sources-col-hint">
+                    Auto-discovered via signed Nostr <code>kind:30064</code>
+                    announcements — identical SHA-256 roots merge mirrors
+                    automatically.
+                  </span>
+                </div>
+                <div
+                  class="sources-contributors-list"
+                  data-sources-contributors
+                ></div>
+                <label class="fips-optin-row">
+                  <input type="checkbox" data-fips-ws-toggle />
+                  <span>
+                    Also try <strong>FIPS WebSocket peers</strong> for
+                    NAT-only shards (beta)
+                  </span>
+                </label>
+              </div>
+
+              <div class="sources-drawer-col">
+                <div class="sources-col-head">
+                  <strong>Nostr Discovery Relays</strong>
+                  <span class="sources-col-hint">
+                    Zero hardcoded map servers. Add any relay carrying Atlas
+                    announcements to join new publishers live.
+                  </span>
+                </div>
+                <div class="sources-relays-list" data-sources-relays></div>
+                <form class="add-relay-form" data-add-relay-form>
+                  <label class="sr-only" for="add-relay-input">
+                    Add Nostr relay URL
+                  </label>
+                  <input
+                    id="add-relay-input"
+                    type="url"
+                    placeholder="wss://relay.example.org/"
+                    data-add-relay-input
+                    required
+                  />
+                  <button type="submit" class="btn btn-secondary btn-sm">
+                    Add relay
+                  </button>
+                </form>
+              </div>
+            </div>
+          </div>
+
+          <div class="map-stage">
+            <canvas
+              id="hero-map-canvas"
+              class="hero-map-canvas"
+              aria-label="Interactive WebGL Atlas vector map stitched from live HTTPS shards"
+            ></canvas>
+            <div id="hero-map-fallback" class="map-fallback" hidden></div>
+
+            <div class="map-hud" aria-label="Live streaming telemetry">
+              <div class="hud-item">
+                <span class="hud-label">Verified fetched</span>
+                <strong class="hud-val" data-hud-bytes>0 B</strong>
+              </div>
+              <div class="hud-item">
+                <span class="hud-label">SHA-256 reads</span>
+                <strong class="hud-val" data-hud-verified>0 blocks</strong>
+              </div>
+              <div class="hud-item">
+                <span class="hud-label">Stitched shards</span>
+                <strong class="hud-val" data-hud-shards>0 mounted</strong>
+              </div>
+              <div class="hud-item">
+                <span class="hud-label">Zoom</span>
+                <strong class="hud-val" data-hud-zoom>z3.4</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="map-footer-bar">
+            <span class="map-status" data-hud-status>
+              Initializing WASM WebGL renderer…
+            </span>
+            <div class="map-origins">
+              <span class="origins-label">Active origins:</span>
+              <span class="origins-chips" data-hud-origins>
+                <span class="origin-chip origin-bundled">
+                  Discovering global Nostr origins…
+                </span>
+              </span>
+              <span class="origins-attrib">
+                · © OpenStreetMap contributors · Natural Earth
+              </span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── Live Global Atlas Network Coverage Monitor ──────────────────── -->
+      <section
+        class="section coverage-section"
+        id="coverage"
+        aria-labelledby="coverage-heading"
+      >
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">Live Nostr + HTTPS Federation Telemetry</p>
+              <h2 id="coverage-heading">
+                Global Atlas Network Coverage Monitor
+              </h2>
+              <p class="section-lead">
+                Queried directly in your browser from Schnorr-verified Nostr
+                <code>kind:30064</code> announcements across public relays —
+                zero hardcoded map server and zero central coordinator. Compare
+                what is exposed over public <strong>HTTPS 206</strong> versus
+                peer-to-peer <strong>Native FIPS Mesh</strong>, inspect
+                capabilities, total hosted gigabytes, and click any cell to fly
+                the live map right there.
+              </p>
+            </div>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              data-cov-refresh
+            >
+              Refresh live scan
+            </button>
+          </div>
+
+          <div class="feed-strip" data-cov-feeds aria-label="Live feed status"></div>
+
+          <div class="cov-kpi-grid" data-cov-kpis></div>
+
+          <div class="cov-panel">
+            <div class="cov-filters" data-cov-filters></div>
+            <div class="cov-legend" data-cov-legend></div>
+
+            <div class="cov-workbench">
+              <div class="cov-map-wrap" data-cov-map></div>
+              <aside
+                class="cov-inspector"
+                data-cov-inspector
+                aria-label="Selected shard inspector"
+              ></aside>
+            </div>
+          </div>
+
+          <div class="cov-subgrid">
+            <div class="cov-card">
+              <h3 class="cov-card-title">Coverage by Continent</h3>
+              <p class="cov-card-sub">
+                Segmented by transport exposure: dual-stack (HTTPS + FIPS),
+                public HTTPS, and Native FIPS mesh.
+              </p>
+              <div class="cov-continents" data-cov-continents></div>
+            </div>
+
+            <div class="cov-card">
+              <h3 class="cov-card-title">
+                Global Basemaps &amp; Regional Full-Stack Archives
+              </h3>
+              <p class="cov-card-sub">
+                Shared ocean coastlines, overview bases, and custom regional
+                packages carrying routing, search, and AI scenes.
+              </p>
+              <div class="cov-basemaps" data-cov-basemaps></div>
+            </div>
+          </div>
+
+          <div class="cov-card cov-contributors-card">
+            <h3 class="cov-card-title">Active Network Contributors</h3>
+            <p class="cov-card-sub">
+              Independent nodes announcing signed Atlas v4 archives over HTTPS
+              and/or Native FIPS UDP mesh.
+            </p>
+            <div class="cov-contributors" data-cov-contributors></div>
+          </div>
+
+          <details class="cov-table-details">
+            <summary>
+              Inspect tabular shard breakdown (keyboard &amp; screen-reader
+              table)
+            </summary>
+            <div class="cov-table-wrap" data-cov-table></div>
+          </details>
+        </div>
+      </section>
+
+      <!-- ── Interactive Animated Architecture Explainers ─────────────────── -->
+      <section
+        class="section explainers-section"
+        id="explainers"
+        aria-labelledby="explainers-heading"
+      >
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">Architecture Under the Hood</p>
+              <h2 id="explainers-heading">
+                How Atlas streams gigabyte maps with zero backend
+              </h2>
+              <p class="section-lead">
+                Every Atlas v4 package is a single immutable, content-addressed
+                binary container designed to serve both standard web browsers
+                and decentralized mesh clients from the exact same file.
+              </p>
+            </div>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              data-motion-toggle
+            >
+              Pause animations
+            </button>
+          </div>
+
+          <div class="explainer-grid">
+            <!-- Explainer 1: HTTP 206 Byte-Range Slicing -->
+            <article class="exp-card">
+              <div class="exp-head">
+                <span class="exp-num">01</span>
+                <div>
+                  <h3>Zero-Server HTTP 206 Byte-Range Slicing</h3>
+                  <p class="exp-sub">
+                    Read ~45&nbsp;KiB out of a 3.80&nbsp;GiB archive with zero
+                    tile server logic.
+                  </p>
+                </div>
+              </div>
+
+              <div
+                class="slice-controls"
+                role="group"
+                aria-label="Inspect HTTP 206 read stages"
+              >
+                <button
+                  type="button"
+                  class="cov-pill"
+                  data-slice-stage="header"
+                  aria-pressed="true"
+                >
+                  1. Header (32 B)
+                </button>
+                <button
+                  type="button"
+                  class="cov-pill"
+                  data-slice-stage="fam1"
+                  aria-pressed="false"
+                >
+                  2. FAM1 Root
+                </button>
+                <button
+                  type="button"
+                  class="cov-pill"
+                  data-slice-stage="pag1"
+                  aria-pressed="false"
+                >
+                  3. PAG1 Dir
+                </button>
+                <button
+                  type="button"
+                  class="cov-pill"
+                  data-slice-stage="til3"
+                  aria-pressed="false"
+                >
+                  4. TIL3 Tile
+                </button>
+              </div>
+
+              <div
+                class="slice-visual"
+                data-slice-bar
+                data-active-stage="header"
+                aria-hidden="true"
+              >
+                <div class="slice-file-track">
+                  <span class="slice-seg seg-header">HDR</span>
+                  <span class="slice-seg seg-fam1">FAM1</span>
+                  <span class="slice-seg seg-pag1">PAG1</span>
+                  <span class="slice-seg seg-gap">
+                    … 3.80 GiB untouched static archive …
+                  </span>
+                  <span class="slice-seg seg-til3">TIL3</span>
+                </div>
+                <div class="slice-beam"></div>
+              </div>
+
+              <div class="exp-readout">
+                <div class="exp-readout-top">
+                  <strong data-slice-title>32-byte ATLAS4 Container Header</strong>
+                  <code data-slice-range>Range: bytes=0-31 · 32 B</code>
+                </div>
+                <p data-slice-detail></p>
+              </div>
+
+              <div class="slice-live-bar">
+                <span>Your live browser session:</span>
+                <strong data-slice-live-bytes>0 B</strong>
+                <span data-slice-live-ratio>0% of hosted archives</span>
+                <code class="slice-last-key" data-slice-live-last>
+                  symbolic-world-overview.atlas
+                </code>
+              </div>
+            </article>
+
+            <!-- Explainer 2: SHA-256 Merkle Self-Healing -->
+            <article class="exp-card">
+              <div class="exp-head">
+                <span class="exp-num">02</span>
+                <div>
+                  <h3>Trustless SHA-256 Merkle Self-Healing</h3>
+                  <p class="exp-sub">
+                    Every chunk is verified against its signed family Merkle
+                    root before decoding.
+                  </p>
+                </div>
+              </div>
+
+              <div class="merkle-actions">
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  data-merkle-tamper
+                >
+                  Simulate tampered mirror
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  data-merkle-reset
+                >
+                  Reset healthy
+                </button>
+                <span class="badge badge-dual" data-merkle-badge>
+                  SHA-256 verified · Mirror A
+                </span>
+              </div>
+
+              <div
+                class="merkle-stage"
+                data-merkle-stage
+                data-phase="healthy"
+                aria-hidden="true"
+              >
+                <div class="merkle-node merkle-root">
+                  <span class="mn-label">Signed Nostr Root</span>
+                  <code>8b2d4fd4…c901</code>
+                </div>
+                <div class="merkle-mirrors">
+                  <div class="merkle-node merkle-mirror-a">
+                    <span class="mn-label">Mirror A (HTTP CDN)</span>
+                    <code class="mn-hash-ok">8b2d4fd4…c901</code>
+                    <code class="mn-hash-bad">9f4a10de…BAD!</code>
+                  </div>
+                  <div class="merkle-node merkle-mirror-b">
+                    <span class="mn-label">Mirror B (Peer / Blossom)</span>
+                    <code>8b2d4fd4…c901 ✓</code>
+                  </div>
+                </div>
+                <div class="merkle-node merkle-client">
+                  <span class="mn-label">Browser WebGL Canvas</span>
+                  <span>Zero unverified bytes ever rendered</span>
+                </div>
+              </div>
+
+              <p class="merkle-log" data-merkle-log></p>
+            </article>
+
+            <!-- Explainer 3: Multi-Origin Stitching & OSL1 Ocean Stack -->
+            <article class="exp-card">
+              <div class="exp-head">
+                <span class="exp-num">03</span>
+                <div>
+                  <h3>Multi-Origin Stitching &amp; Adaptive OSL1 Ocean</h3>
+                  <p class="exp-sub">
+                    Toggle each composition tier to see how Atlas avoids coastal
+                    seams and ocean bloat.
+                  </p>
+                </div>
+              </div>
+
+              <div
+                class="stack-toggles"
+                role="group"
+                aria-label="Toggle composition layers"
+              >
+                <button
+                  type="button"
+                  class="cov-pill"
+                  data-stack-toggle="tier0"
+                  aria-pressed="true"
+                >
+                  Tier 0 · 0.88 MiB Base
+                </button>
+                <button
+                  type="button"
+                  class="cov-pill"
+                  data-stack-toggle="ocean"
+                  aria-pressed="true"
+                >
+                  OSL1 · z0–14 Ocean
+                </button>
+                <button
+                  type="button"
+                  class="cov-pill"
+                  data-stack-toggle="shards"
+                  aria-pressed="true"
+                >
+                  z5 Shards · Roads &amp; Land
+                </button>
+                <button
+                  type="button"
+                  class="cov-pill"
+                  data-stack-toggle="buildings"
+                  aria-pressed="true"
+                >
+                  3D Buildings &amp; Labels
+                </button>
+              </div>
+
+              <div class="stack-stage" data-stack-scene aria-hidden="true">
+                <div class="iso-stack">
+                  <div class="iso-layer layer-tier0" data-stack-layer="tier0">
+                    <span>Tier 0 · Bundled Symbolic World (0.88 MiB · z0–5)</span>
+                  </div>
+                  <div class="iso-layer layer-ocean" data-stack-layer="ocean">
+                    <span>OSL1 · Adaptive Ocean Leaves + z14 Coastlines</span>
+                  </div>
+                  <div class="iso-layer layer-shards" data-stack-layer="shards">
+                    <span>Canonical z5 Shards · Multi-Host Edge-to-Edge TIL3</span>
+                  </div>
+                  <div
+                    class="iso-layer layer-buildings"
+                    data-stack-layer="buildings"
+                  >
+                    <span>3D Extruded Buildings + Collision-Free Labels</span>
+                  </div>
+                </div>
+              </div>
+
+              <p class="stack-caption" data-stack-caption></p>
+            </article>
+
+            <!-- Explainer 4: Dual Transport & XOR-8 FEC Simulator -->
+            <article class="exp-card" id="transports">
+              <div class="exp-head">
+                <span class="exp-num">04</span>
+                <div>
+                  <h3>One File, Two Transports: Web HTTPS ↔ Native FIPS UDP</h3>
+                  <p class="exp-sub">
+                    Same SHA-256 content hashes over HTTPS 206 in browsers or
+                    encrypted IPv6 mesh UDP with adaptive XOR-8 FEC on mobile.
+                  </p>
+                </div>
+              </div>
+
+              <div class="transport-compare">
+                <div class="transport-col">
+                  <span class="badge badge-https">Web · HTTPS 206 / Hashtree</span>
+                  <ul>
+                    <li>Runs on GitHub Pages, S3, Cloudflare R2, or Nginx</li>
+                    <li>Standard HTTP Range &amp; content-addressed blobs</li>
+                    <li>Instant zero-install browser streaming &amp; offline OPFS cache</li>
+                  </ul>
+                </div>
+                <div class="transport-col">
+                  <span class="badge badge-fips">Mobile · Native FIPS UDP Mesh</span>
+                  <ul>
+                    <li>Peer-to-peer NAT traversal directly to home servers</li>
+                    <li>1280&nbsp;B MTU datagrams — zero TCP head-of-line blocking</li>
+                    <li>Adaptive XOR-8 FEC recovers cellular packet loss in 0&nbsp;RTT</li>
+                  </ul>
+                </div>
+              </div>
+
+              <div class="fec-sim">
+                <div class="fec-head">
+                  <label for="fec-loss-slider">
+                    <strong>Interactive XOR-8 FEC Simulator</strong>
+                  </label>
+                  <output
+                    for="fec-loss-slider"
+                    class="fec-val"
+                    data-fec-loss-val
+                  >
+                    8% packet loss
+                  </output>
+                </div>
+                <input
+                  id="fec-loss-slider"
+                  type="range"
+                  min="0"
+                  max="25"
+                  step="1"
+                  value="8"
+                  data-fec-loss
+                />
+                <div
+                  class="fec-packets"
+                  data-fec-packets
+                  aria-hidden="true"
+                ></div>
+                <p class="fec-outcome" data-fec-outcome></p>
+              </div>
+            </article>
+          </div>
+
+          <!-- Real Hardware Proof Strip (Native FIPS Android + WebGL 3D + AI) -->
+          <div class="proof-strip">
+            <div class="proof-head">
+              <h3>Live on Web &amp; Native Android FIPS Hardware</h3>
+              <p>
+                Real captures from a Pixel&nbsp;10&nbsp;Pro&nbsp;XL streaming
+                the exact same Atlas v4 archives over Native FIPS UDP mesh from
+                the nodes monitored above, alongside the full browser workspace.
+              </p>
+            </div>
+            <div class="proof-grid">
+              <figure class="proof-card">
+                <img
+                  src="./media/phone-fips-world.jpg"
+                  alt="Android phone running Earthly FIPS v4 showing the bundled 0.88 MiB global world overview with blue oceans, borders, and major cities"
+                  width="480"
+                  height="1040"
+                  loading="lazy"
+                />
+                <figcaption>
+                  <strong>0&nbsp;ms Cold Boot (Android FIPS)</strong> — Bundled
+                  <code>0.88&nbsp;MiB</code> Tier&nbsp;0 world overview while
+                  FIPS mesh discovers 75+ remote maps.
+                </figcaption>
+              </figure>
+              <figure class="proof-card">
+                <img
+                  src="./media/phone-fips-britain.jpg"
+                  alt="Android phone zoomed into Britain and Ireland over Native FIPS UDP mesh displaying motorways, cities, and crisp European coastlines"
+                  width="480"
+                  height="1040"
+                  loading="lazy"
+                />
+                <figcaption>
+                  <strong>Britain &amp; Ireland over FIPS UDP</strong> —
+                  Streamed live from residential Home NixOS + Earthly VPS with
+                  XOR-8 FEC recovery.
+                </figcaption>
+              </figure>
+              <figure class="proof-card proof-card-wide">
+                <img
+                  src="./media/screenshot-3d-buildings.png"
+                  alt="Browser WebGL renderer displaying extruded 3D buildings, transit rails, roads, and crisp typography"
+                  width="960"
+                  height="600"
+                  loading="lazy"
+                />
+                <figcaption>
+                  <strong>Full Browser Workspace (./app/)</strong> — Includes
+                  3D extruded buildings, offline <code>RCL4</code> routing,
+                  geocoding, spatial extracts, and deterministic AI map tools.
+                </figcaption>
+              </figure>
+            </div>
+          </div>
+
+          <!-- Offline WASM Spatial Capabilities Strip -->
+          <div class="stack-cards">
+            <article class="feature-card">
+              <h3>Offline WASM Routing (<code>RCL4</code>)</h3>
+              <p>
+                Turn-by-turn driving, cycling, and walking graphs compiled into
+                paged spatial blocks — runs 100% client-side with zero routing
+                API server.
+              </p>
+            </article>
+            <article class="feature-card">
+              <h3>Offline Search &amp; Geocoding</h3>
+              <p>
+                Prefix-indexed addresses, streets, peaks, and POIs fetched via
+                targeted byte ranges so browsers geocode spreadsheets locally.
+              </p>
+            </article>
+            <article class="feature-card">
+              <h3>Deterministic AI Spatial Layer</h3>
+              <p>
+                Structured <code>ai-scene</code> summaries, river reaches, and
+                sandboxed QuickJS tools let local or cloud LLMs query map truth
+                directly.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div>
+          <strong>Atlas v4</strong> — Open-source MIT sovereign cartography
+          format &amp; federated map stack.
+        </div>
+        <div class="footer-links">
+          <a href="./app/">Open Full Workspace</a>
+          <a href="#coverage">Live Network Coverage</a>
+          <a
+            href="https://github.com/zeschlauskwab/atlas"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GitHub Repository
+          </a>
+        </div>
+      </div>
+    </footer>
+
+    <script type="module" src="./demo.js"></script>
+  </body>
+</html>

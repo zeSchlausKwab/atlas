@@ -123,7 +123,9 @@ export class WorkerRouter {
     // Cooperatively cancel prior active jobs without terminating the worker or losing the cell cache.
     if (this.jobs.size) this.cancel();
     if (!this.worker) {
-      const worker = (this.worker = new Worker("/routing-worker.js", {
+      const worker = (this.worker = new Worker(
+        new URL("./routing-worker.js", import.meta.url),
+        {
         type: "module",
       }));
       worker.onmessage = async ({ data: m }) => {

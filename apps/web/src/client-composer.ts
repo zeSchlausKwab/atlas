@@ -38,12 +38,17 @@ import {
   relayUrl,
   type DiscoveryWatchHandle,
 } from "../../../packages/hashtree/src/discovery";
+import {
+  boundsOverlap,
+  isPublicHttpsEndpoint,
+  type GeoBounds,
+} from "../../../packages/hashtree/src/shard-gatherer";
 import { sourceLink } from "./connection";
 import {
   CompositionMap,
   type CompositionMapSource,
 } from "../../../packages/renderer/src/composition";
-import { AtlasReader } from "../../../packages/format/src/reader";
+import { AtlasReader, FileSource } from "../../../packages/format/src/reader";
 import { type BlockStore } from "../../../packages/format/src/store";
 import {
   LAYER_MASKS,
@@ -89,12 +94,14 @@ export const STARTUP_RELAY_GRACE_MS = 350;
 /** Default composer startup priority tier when no recipe specifies explicit ordering:
  *  0 = detailed regional/z5 shards (`maxZoom > 6`, not `ocean-basemap`)
  *  1 = standalone `ocean-basemap` archives
- *  2 = low-zoom world overviews (`maxZoom <= 6`) */
+ *  2 = low-zoom world overviews (`maxZoom <= 6`)
+ *  3 = bundled symbolic overview fallback (`bundled-overview`) */
 export function defaultSourcePriority(manifest: {
   maxZoom: number;
   capabilities: readonly string[];
 }): number {
   if (manifest.capabilities.includes("ocean-basemap")) return 1;
+  if (manifest.capabilities.includes("bundled-overview")) return 3;
   if (manifest.maxZoom <= 6) return 2;
   return 0;
 }
@@ -226,6 +233,8 @@ export async function createComposer(
   options: {
     catalog?: string;
     discovery?: DiscoveryConnection;
+    communityRelays?: string[];
+    bundledOverview?: string;
     delivery?: DeliveryChoice;
     presentation: {
       get: () => Presentation;
@@ -249,10 +258,17 @@ export async function createComposer(
   const delivery = options.delivery ?? WEB_DEFAULT;
   const knownRelays = new Set<string>();
   const knownTrustedAuthors = new Set<string>();
+  const federatedMode = Boolean(
+    options.communityRelays?.length &&
+      !options.catalog &&
+      !options.discovery &&
+      !options.local,
+  );
   if (options.discovery) {
     knownTrustedAuthors.add(options.discovery.publisher);
     for (const relay of options.discovery.relays) knownRelays.add(relay);
   }
+  for (const relay of options.communityRelays ?? []) knownRelays.add(relay);
   let communityEnabled = false;
   let communityAbort: AbortController | undefined;
   const communityHandles: DiscoveryWatchHandle[] = [];
@@ -1217,9 +1233,22 @@ export async function createComposer(
     }
     const saved = recipe?.sources.find((s) => matchesSource(s, offer));
     const requested = requestedMaps;
-    // Untrusted community offers are never auto-enabled without an explicit user click.
+    // Untrusted community offers are never auto-enabled alongside a trusted server,
+    // except in explicit zero-server Federated Mode where only public HTTPS/Blossom
+    // browser-reachable offers are enabled and lazily opened by viewport.
+    const hasPublicWeb = Boolean(
+      offer.hashtree?.providers?.some(isPublicHttpsEndpoint) ||
+        offer.hashtree?.blossom?.some(isPublicHttpsEndpoint),
+    );
+    const federatedAutoEnable =
+      federatedMode &&
+      initial &&
+      !recipe &&
+      (delivery.transport === "http"
+        ? hasPublicWeb
+        : Boolean(offer.hashtree?.fips?.length || hasPublicWeb));
     const enabled =
-      trust === "community"
+      trust === "community" && !federatedAutoEnable
         ? Boolean(saved?.enabled)
         : (saved?.enabled ??
           (!recipe &&
@@ -1641,6 +1670,43 @@ export async function createComposer(
     });
   }
 
+  if (options.bundledOverview && !options.local) {
+    try {
+      const res = await fetch(options.bundledOverview, {
+        signal: options.signal,
+      });
+      if (res.ok) {
+        const buf = await res.arrayBuffer();
+        const bundledSource = new FileSource(new Blob([buf]));
+        const probe = await new AtlasReader(
+          bundledSource,
+          options.telemetry,
+        ).open();
+        const manifest = probe.index.manifest;
+        probe.dispose();
+        entries.push({
+          offer: {
+            id: "bundled-overview",
+            url: options.bundledOverview,
+            api: "",
+            bytes: buf.byteLength,
+            manifest,
+          },
+          trust: "trusted",
+          enabled: true,
+          layers: [...(manifest.tileLayers ?? MAP_LAYERS)],
+          labels: true,
+          boundaries: manifest.capabilities.includes("boundary-rendering"),
+          rasterLayers: {},
+          color: "#475569",
+          local: bundledSource,
+        });
+      }
+    } catch {
+      /* Bundled overview is an optional instant fallback. */
+    }
+  }
+
   const discoveredRelays: Array<{ relay: string; author: string }> = [];
   const startupCatalogs = [
     ...new Set(
@@ -1688,6 +1754,81 @@ export async function createComposer(
     );
   }
   failures.push(...relayStartup.errors);
+  if (federatedMode && options.communityRelays?.length) {
+    const federatedStartup = await awaitParallelRelays(
+      options.communityRelays.slice(0, 8).map(
+        (relay) => () =>
+          new Promise<void>((resolve, reject) => {
+            let settled = false;
+            const finish = (err?: unknown) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              err ? reject(err) : resolve();
+            };
+            const timer = setTimeout(() => finish(), STARTUP_RELAY_TIMEOUT_MS);
+            watchMapsFiltered(
+              relay,
+              {
+                mode: "community",
+                limit: 200,
+                maxEvents: COMMUNITY_MAX_EVENTS,
+              },
+              (offer, event) => {
+                if (paused || options.signal.aborted) return;
+                // Keep only public browser-safe HTTPS/Blossom endpoints in federated web mode
+                const cleanProviders = (offer.hashtree?.providers ?? []).filter(
+                  isPublicHttpsEndpoint,
+                );
+                const cleanBlossom = (offer.hashtree?.blossom ?? []).filter(
+                  isPublicHttpsEndpoint,
+                );
+                const cleanOffer: MapOffer = offer.hashtree
+                  ? {
+                      ...offer,
+                      hashtree: {
+                        ...offer.hashtree,
+                        providers: cleanProviders,
+                        ...(cleanBlossom.length ? { blossom: cleanBlossom } : {}),
+                      },
+                    }
+                  : offer;
+                const identity = `${event.pubkey}:${cleanOffer.id}`;
+                if ((withdrawnAt.get(identity) ?? -1) >= event.created_at) return;
+                const previous = announcements.get(identity)?.event;
+                if (
+                  previous &&
+                  (previous.created_at > event.created_at ||
+                    (previous.created_at === event.created_at &&
+                      previous.id <= event.id))
+                )
+                  return;
+                announcements.set(identity, { offer: cleanOffer, event });
+                addOffer(cleanOffer, true, "community");
+                if (!starting) {
+                  buildCards();
+                  scheduleLazyViewportOpen();
+                }
+              },
+              options.signal,
+              () => {},
+              undefined,
+              { ready: () => finish() },
+            )
+              .then((handle) => {
+                watches.push({ relay, author: "*", close: () => handle.close() });
+              })
+              .catch((err) => finish(err));
+          }),
+      ),
+      {
+        graceMs: STARTUP_RELAY_GRACE_MS,
+        timeoutMs: STARTUP_RELAY_TIMEOUT_MS,
+        signal: options.signal,
+      },
+    );
+    failures.push(...federatedStartup.errors);
+  }
   options.signal.throwIfAborted();
   if (
     !recipe &&
@@ -1768,8 +1909,65 @@ export async function createComposer(
           `Pinned source unavailable: ${source.url}. It has not been replaced.`,
         );
     }
+  let lazyOpenTimer: ReturnType<typeof setTimeout> | undefined;
+  const openIntersectingEnabled = () => {
+    if (paused || options.signal.aborted) return;
+    const view = map.viewBounds() as GeoBounds;
+    const zoom = map.zoom;
+    const pending = entries.filter(
+      (e) =>
+        e.enabled &&
+        !e.reader &&
+        !e.opening &&
+        !e.error &&
+        (e.offer.manifest.capabilities.includes("ocean-basemap") ||
+          e.offer.manifest.maxZoom <= 6 ||
+          (zoom >= Math.max(0, e.offer.manifest.minZoom - 0.8) &&
+            boundsOverlap(view, e.offer.manifest.bounds as GeoBounds))),
+    );
+    if (!pending.length) return;
+    void subscribeMany(pending.slice(0, 4)).then(() => {
+      if (!paused && !options.signal.aborted) {
+        buildCards();
+        sync();
+      }
+    });
+  };
+  const scheduleLazyViewportOpen = () => {
+    if (lazyOpenTimer) clearTimeout(lazyOpenTimer);
+    lazyOpenTimer = setTimeout(() => {
+      lazyOpenTimer = undefined;
+      openIntersectingEnabled();
+    }, 280);
+  };
+  options.signal.addEventListener(
+    "abort",
+    () => {
+      if (lazyOpenTimer) clearTimeout(lazyOpenTimer);
+    },
+    { once: true },
+  );
+
   buildCards();
-  await subscribeMany(entries.filter((e) => e.enabled));
+  const initialEnabled = entries.filter((e) => e.enabled);
+  const startupBatch =
+    initialEnabled.length <= 6
+      ? initialEnabled
+      : [
+          ...initialEnabled.filter(
+            (e) =>
+              e.offer.manifest.maxZoom <= 6 ||
+              e.offer.manifest.capabilities.includes("ocean-basemap"),
+          ),
+          ...initialEnabled
+            .filter(
+              (e) =>
+                e.offer.manifest.maxZoom > 6 &&
+                !e.offer.manifest.capabilities.includes("ocean-basemap"),
+            )
+            .slice(0, 3),
+        ].filter((e, i, a) => a.indexOf(e) === i);
+  await subscribeMany(startupBatch);
   options.signal.throwIfAborted();
   starting = false;
   // Prefer display priority for the initial tool scope, independent of response timing.
@@ -1777,7 +1975,25 @@ export async function createComposer(
     ? recipe!.toolSource
     : active()[0]?.id;
   sync();
-  map.fit();
+  if (startupBatch.length < initialEnabled.length) {
+    // Large multi-shard swarm: open remaining enabled shards lazily as the user pans/zooms.
+    map.center = [0.525, 0.365];
+    map.zoom = 3.2;
+    map.invalidate();
+    scheduleLazyViewportOpen();
+    const mapCanvas = map.canvas;
+    const onMove = () => scheduleLazyViewportOpen();
+    mapCanvas.addEventListener("pointerup", onMove, {
+      passive: true,
+      signal: options.signal,
+    });
+    mapCanvas.addEventListener("wheel", onMove, {
+      passive: true,
+      signal: options.signal,
+    });
+  } else {
+    map.fit();
+  }
   const c = recipe?.camera;
   if (
     c &&

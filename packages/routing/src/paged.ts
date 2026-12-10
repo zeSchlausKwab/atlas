@@ -376,7 +376,12 @@ export class PagedRouter {
     readonly read: (key: string) => Promise<CellRead>,
     readonly onProgress: (p: RoutingProgress) => void = () => {},
     readonly initialize: () => Promise<unknown> = () =>
-      init({ module_or_path: "/wasm/atlas_routing_wasm_bg.wasm" }),
+      init({
+        module_or_path: new URL(
+          "./wasm/atlas_routing_wasm_bg.wasm",
+          globalThis.location.href,
+        ).href,
+      }),
     readonly budget: RoutingBudget = {},
   ) {
     const bytes = budget.cellBytes ?? 96 * 1024 * 1024,

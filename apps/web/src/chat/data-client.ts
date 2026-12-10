@@ -6,7 +6,10 @@ import type {
 } from "../../../../packages/format/src/reader";
 
 export class ChatDataClient {
-  private worker = new Worker("/chat-data-worker.js", { type: "module" });
+  private worker = new Worker(
+    new URL("./chat-data-worker.js", import.meta.url),
+    { type: "module" },
+  );
   private sequence = 0;
   private jobs = new Map<
     number,

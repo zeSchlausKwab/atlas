@@ -2,7 +2,9 @@ import init, { mesh_tile } from "../../../packages/renderer/pkg/atlas_renderer";
 
 let ready: Promise<unknown> | undefined;
 
-function ensureInit(wasmUrl = "/wasm/atlas_renderer_bg.wasm") {
+function ensureInit(
+  wasmUrl = new URL("./wasm/atlas_renderer_bg.wasm", self.location.href).href,
+) {
   ready ??= init({ module_or_path: wasmUrl });
   return ready;
 }

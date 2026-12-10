@@ -57,7 +57,7 @@ function load() {
       location?.protocol?.startsWith("http")
         ? newQuickJSWASMModuleFromVariant(
             newVariant(RELEASE_SYNC, {
-              wasmLocation: new URL("/wasm/quickjs.wasm", location.origin).href,
+              wasmLocation: new URL("./wasm/quickjs.wasm", location.href).href,
             }),
           )
         : getQuickJS()

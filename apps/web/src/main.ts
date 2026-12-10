@@ -154,6 +154,8 @@ function fallbackConnection(
   return {
     server: undefined,
     discovery: undefined,
+    communityRelays: [],
+    bundledOverview: undefined,
     delivery: WEB_DEFAULT,
     catalog: undefined,
     endpoint: () => {
@@ -1071,7 +1073,7 @@ async function openComposition(local?: ByteSource, preserveError = false) {
   try {
     await Promise.all([
       initCompositionRenderer({
-        module_or_path: "/wasm/atlas_renderer_bg.wasm",
+        module_or_path: new URL("./wasm/atlas_renderer_bg.wasm", import.meta.url).href,
       }),
       ensureSpatialWasm(),
     ]);
@@ -1102,6 +1104,8 @@ async function openComposition(local?: ByteSource, preserveError = false) {
     const control = await createComposer(next, {
       catalog: connection.catalog,
       discovery: connection.discovery,
+      communityRelays: connection.communityRelays,
+      bundledOverview: connection.bundledOverview,
       delivery: connection.delivery,
       presentation: {
         get: () => ({
@@ -1689,7 +1693,7 @@ function shellCommand(worker: ServiceWorker, command: string) {
 const shellRegistration =
   "serviceWorker" in navigator
     ? navigator.serviceWorker
-        .register("/sw.js")
+        .register(new URL("./sw.js", location.href).href)
         .then(async (registration) => {
           const worker = registration.installing;
           if (worker)

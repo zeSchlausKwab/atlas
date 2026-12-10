@@ -4,7 +4,10 @@ let generation = 0;
 let paused = false;
 const writes = new Set();
 
-const SHELL = /*__ATLAS_SW_SHELL__*/ [
+const BASE = new URL("./", self.location.href).pathname;
+const scopePath = (p) => (p === "/" ? BASE : BASE + p.replace(/^\//, ""));
+
+const SHELL_PATHS = /*__ATLAS_SW_SHELL__*/ [
   "/",
   "/tokens.css",
   "/client.css",
@@ -20,7 +23,7 @@ const SHELL = /*__ATLAS_SW_SHELL__*/ [
   "/wasm/atlas_routing_wasm_bg.wasm",
   "/wasm/atlas_spatial_wasm_bg.wasm",
 ];
-const LAZY = /*__ATLAS_SW_LAZY__*/ [
+const LAZY_PATHS = /*__ATLAS_SW_LAZY__*/ [
   "/compose.html",
   "/compose.js",
   "/chat-panel.js",
@@ -29,6 +32,9 @@ const LAZY = /*__ATLAS_SW_LAZY__*/ [
   "/chat-code-worker.js",
   "/wasm/quickjs.wasm",
 ];
+const SHELL = SHELL_PATHS.map(scopePath);
+const LAZY = LAZY_PATHS.map(scopePath);
+const CONFIG_PATH = scopePath("/client-config.json");
 
 self.addEventListener("message", (event) => {
   if (event.data === "restore-atlas-shell") {
@@ -104,13 +110,17 @@ self.addEventListener("activate", (event) =>
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
+  const relPath = url.pathname.startsWith(BASE)
+    ? "/" + url.pathname.slice(BASE.length)
+    : null;
   if (
     event.request.method !== "GET" ||
     url.origin !== location.origin ||
+    relPath === null ||
     !(
       SHELL.includes(url.pathname) ||
       LAZY.includes(url.pathname) ||
-      /^\/(?:plugins\/[a-f0-9]{64}|chunk-[a-zA-Z0-9_-]+)\.js$/.test(url.pathname)
+      /^\/(?:plugins\/[a-f0-9]{64}|chunk-[a-zA-Z0-9_-]+)\.js$/.test(relPath)
     )
   )
     return;
@@ -132,7 +142,7 @@ self.addEventListener("fetch", (event) => {
     return response;
   };
   // Keep runtime config & navigations fresh; serve static shell assets stale-while-revalidate.
-  if (cacheKey === "/client-config.json" || event.request.mode === "navigate") {
+  if (cacheKey === CONFIG_PATH || event.request.mode === "navigate") {
     event.respondWith(
       refresh().catch(async () => {
         const cached = await caches.match(cacheKey);

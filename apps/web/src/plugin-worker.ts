@@ -39,7 +39,10 @@ self.onmessage = async ({ data: m }) => {
       throw new Error(
         "This plugin implementation is not installed on this device.",
       );
-    const response = await fetch(asset.url);
+    const pluginUrl = asset.url.startsWith("/")
+      ? new URL(`.${asset.url}`, self.location.href).href
+      : asset.url;
+    const response = await fetch(pluginUrl);
     if (!response.ok)
       throw new Error(
         "Plugin code is unavailable; open this tool online once before using it offline.",

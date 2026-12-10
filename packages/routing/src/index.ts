@@ -344,7 +344,12 @@ export class AtlasRouter {
   constructor(
     readonly reader: AtlasReader,
     readonly initialize: () => Promise<unknown> = () =>
-      init({ module_or_path: "/wasm/atlas_routing_wasm_bg.wasm" }),
+      init({
+        module_or_path: new URL(
+          "./wasm/atlas_routing_wasm_bg.wasm",
+          globalThis.location.href,
+        ).href,
+      }),
     readonly options: {
       onProgress?: (p: RoutingProgress) => void;
     } = {},
