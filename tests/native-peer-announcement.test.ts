@@ -19,6 +19,11 @@ function sampleOffer(): MapOffer {
       format: "atlas",
       version: 1,
       name: "z5/28/19 · Southeast Australia",
+      source: {
+        url: "https://planet.openstreetmap.org/",
+        sha256: "c".repeat(64),
+        attribution: "© OpenStreetMap contributors",
+      },
       bounds: [135, -40.979898, 146.25, -31.952162],
       minZoom: 5,
       maxZoom: 16,
@@ -91,7 +96,7 @@ describe("kind:30064 native-peer & fips-addr Nostr relay tags", () => {
       secret,
       now,
       undefined,
-      { name: "Earthly Atlas Node", region: "eu-central" },
+      { name: "Earthly Atlas Node", description: "", region: "eu-central", image: "" },
       { npub: peerNpub, fipsAddr: "udp://159.198.47.154:42132" },
     );
 

@@ -95,11 +95,61 @@ test("world overview retains external country identities, clips poles, and suppo
         expect(records.length).toBeGreaterThan(0);
         expect(records[0]!.class).toBe(layer === "water" ? 1 : 0);
       }
+      expect(r.index.manifest.capabilities).toContain("ocean-fill");
       expect(r.index.manifest.capabilities).not.toContain("transport-routing");
       expect(r.index.manifest.source.attribution).toContain("Natural Earth");
       expect(progress.at(-1).completed).toBe(progress.at(-1).total);
     } finally {
       r.dispose();
+    }
+
+    // Symbolic bundled mode: TIL3 land+borderLines, ocean+lakes, places, ocean-fill + bundled-overview
+    const symData: WorldData = {
+      ...data,
+      borderLines: {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: {},
+            geometry: {
+              type: "LineString",
+              coordinates: [
+                [2, 2],
+                [8, 8],
+              ],
+            },
+          },
+        ],
+      },
+    };
+    await compileWorldOverview(
+      symData,
+      dir + "/symbolic.atlas",
+      "Symbolic World",
+      new AbortController().signal,
+      () => {},
+      { symbolic: true, maxZoom: 5 },
+    );
+    const sr = await new AtlasReader(
+      new FileSource(Bun.file(dir + "/symbolic.atlas")),
+    ).open();
+    try {
+      expect(sr.index.manifest.maxZoom).toBe(5);
+      expect(sr.index.manifest.capabilities).toContain("ocean-fill");
+      expect(sr.index.manifest.capabilities).toContain("bundled-overview");
+      expect(sr.index.manifest.featureKinds).toBeUndefined();
+      const landRecs = [...tileRecords(await sr.block("tile/land/0/0/0"))];
+      expect(landRecs.some((rec) => rec.class === 0)).toBe(true);
+      expect(landRecs.some((rec) => rec.kind === 2)).toBe(true); // border line
+      const waterRecs = [...tileRecords(await sr.block("tile/water/0/0/0"))];
+      expect(waterRecs.some((rec) => rec.subclass === 1)).toBe(true); // ocean
+      expect(waterRecs.some((rec) => rec.subclass === 2)).toBe(true); // lake
+      expect(decodePlaces(await sr.block("labels/places"))[0]!.name).toBe(
+        "Capital",
+      );
+    } finally {
+      sr.dispose();
     }
     const stop = new AbortController();
     stop.abort();
