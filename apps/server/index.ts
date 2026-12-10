@@ -360,6 +360,7 @@ if (httpsDelivery.config.enabled !== fips.httpEnabled) {
   );
 }
 discovery.getPublicBaseUrl = () => httpsDelivery.effectivePublicUrl;
+discovery.getNativePeerInfo = () => nativeFips.advertisedNativePeer;
 
 identity.onProfileChange = async () => {
   await discovery.refreshAnnouncements(true);

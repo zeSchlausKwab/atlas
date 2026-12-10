@@ -288,17 +288,44 @@ async function inspectArchiveV4Families(
   }
 }
 
-/** Sign a `kind:30064` map offer, attaching deterministic v4 `family-root` tags and optional server profile metadata. */
-function signOfferWithV4Families(
+export interface AnnouncementNativePeer {
+  npub: string;
+  fipsAddr?: string;
+}
+
+const VALID_NPUB_TAG_RE = /^npub1[02-9ac-hj-np-z]{58}$/i;
+const VALID_FIPS_ADDR_TAG_RE =
+  /^(udp|tcp):\/\/(\[[0-9a-fA-F:]+\]|[0-9]{1,3}(?:\.[0-9]{1,3}){3}):[0-9]{1,5}$/i;
+
+/** Sign a `kind:30064` map offer, attaching deterministic v4 `family-root`, native FIPS peer tags, and optional server profile metadata. */
+export function signOfferWithV4Families(
   offer: MapOffer,
   secret: Uint8Array,
   time: number,
   families?: readonly DataFamilyV4[],
   serverMeta?: AnnouncementServerMeta,
+  nativePeer?: AnnouncementNativePeer | null,
 ): Event {
   const base = mapAnnouncement(offer, secret, time);
-  if (!families?.length && !serverMeta) return base;
+  const validNpub =
+    nativePeer?.npub && VALID_NPUB_TAG_RE.test(nativePeer.npub.trim())
+      ? nativePeer.npub.trim().toLowerCase()
+      : undefined;
+  const validFipsAddr =
+    nativePeer?.fipsAddr &&
+    VALID_FIPS_ADDR_TAG_RE.test(nativePeer.fipsAddr.trim())
+      ? nativePeer.fipsAddr.trim().toLowerCase()
+      : undefined;
+  if (!families?.length && !serverMeta && !validNpub && !validFipsAddr) {
+    return base;
+  }
   const tags = base.tags.map((t) => [...t]);
+  if (validNpub && !tags.some((t) => t[0] === "native-peer")) {
+    tags.push(["native-peer", validNpub]);
+  }
+  if (validFipsAddr && !tags.some((t) => t[0] === "fips-addr")) {
+    tags.push(["fips-addr", validFipsAddr]);
+  }
   if (families?.length) {
     if (offer.manifest.shard && isCanonicalZ5ShardId(offer.manifest.shard)) {
       const shardTag = shardIdToNostrTag(offer.manifest.shard);
@@ -427,6 +454,7 @@ export class MapDiscovery {
   onChange?: (reason: string, immediate?: boolean) => void;
   getActiveCanonicalSnapshot?: () => VerifiedSnapshotAnnouncement | null;
   getPublicBaseUrl?: () => string | undefined;
+  getNativePeerInfo?: () => AnnouncementNativePeer | null;
   private viewRevisions = new Map<string, Event>();
   private defaultView?: string;
   private viewWrites: Promise<unknown> = Promise.resolve();
@@ -646,6 +674,7 @@ export class MapDiscovery {
             this.timestamp(job),
             job.families,
             this.serverMeta(),
+            this.getNativePeerInfo?.(),
           );
           job.lastEventAt = job.event.created_at;
           this.lastPublishedAt = new Date().toISOString();
@@ -1240,6 +1269,7 @@ export class MapDiscovery {
           this.timestamp(job),
           job.families,
           this.serverMeta(),
+          this.getNativePeerInfo?.(),
         );
         job.lastEventAt = job.event.created_at;
         this.lastPublishedAt = new Date().toISOString();
@@ -1552,6 +1582,7 @@ export class MapDiscovery {
                 ),
                 job.families,
                 d.serverMeta(),
+                d.getNativePeerInfo?.(),
               );
               job.lastEventAt = job.event.created_at;
             }
@@ -2140,6 +2171,7 @@ export class MapDiscovery {
               this.timestamp(job),
               job.families,
               this.serverMeta(),
+              this.getNativePeerInfo?.(),
             );
             job.lastEventAt = job.event.created_at;
             this.lastPublishedAt = new Date().toISOString();

@@ -19,6 +19,73 @@ const MAX_LOG_LINES = 100;
 
 export type NativeFipsMode = "supervised" | "sidecar";
 
+export interface NativeFipsAdvertisedPeer {
+  npub: string;
+  fipsAddr?: string;
+}
+
+/**
+ * Returns true iff `addr` is a strictly numeric public unicast `IPv4:port` or
+ * `[IPv6]:port` safe to advertise on public Nostr relays (rejects DNS names,
+ * unspecified `0.0.0.0`/`::`, loopback, RFC1918 LAN, CGNAT, link-local, ULA, and multicast).
+ */
+export function isPublicUnicastSocketAddr(addr: string): boolean {
+  const trimmed = addr.trim();
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,5})$/.exec(
+    trimmed,
+  );
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    const c = Number(ipv4Match[3]);
+    const d = Number(ipv4Match[4]);
+    const port = Number(ipv4Match[5]);
+    if (
+      a > 255 ||
+      b > 255 ||
+      c > 255 ||
+      d > 255 ||
+      port < 1 ||
+      port > 65535
+    ) {
+      return false;
+    }
+    if (a === 0 || a === 10 || a === 127) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT 100.64.0.0/10
+    if (a === 169 && b === 254) return false; // Link-local
+    if (a === 172 && b >= 16 && b <= 31) return false; // RFC1918
+    if (a === 192 && b === 168) return false; // RFC1918
+    if (a >= 224) return false; // Multicast / reserved
+    return true;
+  }
+  const ipv6Match = /^\[([0-9a-fA-F:]+)\]:(\d{1,5})$/.exec(trimmed);
+  if (ipv6Match) {
+    const host = ipv6Match[1]!.toLowerCase();
+    const port = Number(ipv6Match[2]);
+    if (port < 1 || port > 65535 || !host.includes(":")) return false;
+    if (host === "::" || host === "::1") return false;
+    if (host.startsWith("fc") || host.startsWith("fd")) return false; // ULA
+    if (host.startsWith("fe8") || host.startsWith("fe9") || host.startsWith("fea") || host.startsWith("feb")) {
+      return false; // Link-local fe80::/10
+    }
+    if (host.startsWith("ff")) return false; // Multicast
+    return true;
+  }
+  return false;
+}
+
+export function formatAdvertisedFipsAddr(
+  transport: "udp" | "tcp",
+  rawAddress: string | undefined,
+): string | undefined {
+  if (!rawAddress) return undefined;
+  const trimmed = rawAddress.trim();
+  if (!trimmed) return undefined;
+  const stripped = trimmed.replace(/^(udp|tcp):\/\//i, "");
+  if (!isPublicUnicastSocketAddr(stripped)) return undefined;
+  return `${transport}://${stripped.toLowerCase()}`;
+}
+
 export interface NativeFipsUplinkConfig {
   npub: string;
   address: string;
@@ -860,6 +927,34 @@ export class NativeFipsManager {
   get observedFipsNpub(): string | null {
     if (this.lastTelemetry?.npub) return this.lastTelemetry.npub;
     return null;
+  }
+
+  /**
+   * Public FIPS peer descriptor advertised in Nostr `kind:30064` announcements
+   * (`["native-peer", npub]` and optional `["fips-addr", "udp://ip:port"]`).
+   * Private/LAN/loopback bind addresses are never leaked onto public relays.
+   */
+  get advertisedNativePeer(): NativeFipsAdvertisedPeer | null {
+    if (this.mode !== "sidecar" && !this.config.enabled) {
+      return null;
+    }
+    const npub = (this.observedFipsNpub ?? this.identity.npub).trim().toLowerCase();
+    if (!/^npub1[02-9ac-hj-np-z]{58}$/.test(npub)) {
+      return null;
+    }
+    const transportEnv = (process.env.ATLAS_FIPS_TRANSPORT ?? "")
+      .trim()
+      .toLowerCase();
+    const transport: "udp" | "tcp" =
+      transportEnv === "tcp"
+        ? "tcp"
+        : transportEnv === "udp"
+          ? "udp"
+          : this.config.transport;
+    const fipsAddr =
+      formatAdvertisedFipsAddr(transport, process.env.ATLAS_FIPS_VISIBLE) ??
+      formatAdvertisedFipsAddr(this.config.transport, this.config.bindAddress);
+    return fipsAddr ? { npub, fipsAddr } : { npub };
   }
 
   get isRunning(): boolean {

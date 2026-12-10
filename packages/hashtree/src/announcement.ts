@@ -162,6 +162,24 @@ export function parseAnnouncement(
     ),
   ];
 
+  const nativePeerRaw = e.tags.find(
+    (t) =>
+      t[0] === 'native-peer' &&
+      typeof t[1] === 'string' &&
+      /^npub1[02-9ac-hj-np-z]{58}$/i.test(t[1].trim()),
+  )?.[1];
+  const nativePeer = nativePeerRaw ? nativePeerRaw.trim().toLowerCase() : undefined;
+
+  const fipsAddrRaw = e.tags.find(
+    (t) =>
+      t[0] === 'fips-addr' &&
+      typeof t[1] === 'string' &&
+      /^(udp|tcp):\/\/(\[[0-9a-fA-F:]+\]|[0-9]{1,3}(?:\.[0-9]{1,3}){3}):[0-9]{1,5}$/i.test(
+        t[1].trim(),
+      ),
+  )?.[1];
+  const fipsAddr = fipsAddrRaw ? fipsAddrRaw.trim().toLowerCase() : undefined;
+
   const meta: AnnouncementMeta = {
     geohashes,
     z5Tiles,
@@ -169,6 +187,8 @@ export function parseAnnouncement(
     ...(epoch !== undefined ? { epoch } : {}),
     ...(sourceDate !== undefined ? { sourceDate } : {}),
     capabilities,
+    ...(nativePeer !== undefined ? { nativePeer } : {}),
+    ...(fipsAddr !== undefined ? { fipsAddr } : {}),
   };
   return { event: e, offer, meta };
 }

@@ -35,6 +35,10 @@ export interface SpatialTagMetadata {
   epoch?: string;
   sourceDate?: string;
   capabilities: string[];
+  /** Native FIPS peer identity (`npub1...`) advertised in `["native-peer", npub]`. */
+  nativePeer?: string;
+  /** Optional public numeric FIPS underlay address advertised in `["fips-addr", "udp://ip:port"]`. */
+  fipsAddr?: string;
 }
 
 function clamp(v: number, min: number, max: number): number {

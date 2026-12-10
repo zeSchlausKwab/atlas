@@ -827,6 +827,12 @@ EOF
   if [[ -n "$ATLAS_PUBLIC_URL" ]]; then
     printf 'ATLAS_PUBLIC_URL=%s\n' "$ATLAS_PUBLIC_URL"
   fi
+  if [[ -n "$ATLAS_FIPS_TRANSPORT" ]]; then
+    printf 'ATLAS_FIPS_TRANSPORT=%s\n' "$ATLAS_FIPS_TRANSPORT"
+  fi
+  if [[ -n "$ATLAS_FIPS_VISIBLE" ]]; then
+    printf 'ATLAS_FIPS_VISIBLE=%s\n' "$ATLAS_FIPS_VISIBLE"
+  fi
   if [[ -n "$ATLAS_COMPILER_WORKERS" ]]; then
     printf 'ATLAS_COMPILER_WORKERS=%s\n' "$ATLAS_COMPILER_WORKERS"
   fi
