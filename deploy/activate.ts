@@ -86,7 +86,7 @@ async function getHealth(url = `http://127.0.0.1:${port}`) {
   };
 }
 async function awaitHealth(id: string) {
-  const deadline = Date.now() + 45000;
+  const deadline = Date.now() + 180_000;
   let error: unknown;
   while (Date.now() < deadline) {
     try {
