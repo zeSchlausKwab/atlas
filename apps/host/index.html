@@ -1186,21 +1186,42 @@
                     families, estimated size, and 1-click contribute actions.
                   </p>
                   <div id="net-cell-hosters" class="hc-stack-sm"></div>
-                  <div id="net-cell-actions" class="hc-row" hidden>
-                    <button
-                      id="net-cell-mirror"
-                      class="hc-btn hc-btn-primary hc-btn-sm"
-                      type="button"
-                    >
-                      Mirror this shard
-                    </button>
-                    <button
-                      id="net-cell-compile"
-                      class="hc-btn hc-btn-secondary hc-btn-sm"
-                      type="button"
-                    >
-                      Compile this shard
-                    </button>
+                  <div id="net-cell-actions" class="hc-stack-sm" hidden>
+                    <div class="hc-cell-cap-picker">
+                      <div class="hc-cell-cap-head">
+                        <label for="net-cell-capability" class="hc-inline-label">
+                          Capabilities
+                        </label>
+                        <span id="net-cell-cap-estimate" class="hc-muted hc-text-sm"></span>
+                      </div>
+                      <select
+                        id="net-cell-capability"
+                        name="cellCapability"
+                        class="hc-select-sm hc-cell-cap-select"
+                      >
+                        <option value="geometry" selected>Geometry only (1×)</option>
+                        <option value="geometry-driving">Geometry + Driving (~1.2×)</option>
+                        <option value="nav-driving">Nav + Driving + Search (~1.7×)</option>
+                        <option value="nav-full">Full Nav · 3-mode + Search (~2.7×)</option>
+                        <option value="full-stack">Full Stack · All Capabilities (~5.5×)</option>
+                      </select>
+                    </div>
+                    <div class="hc-row">
+                      <button
+                        id="net-cell-mirror"
+                        class="hc-btn hc-btn-primary hc-btn-sm"
+                        type="button"
+                      >
+                        Mirror this shard
+                      </button>
+                      <button
+                        id="net-cell-compile"
+                        class="hc-btn hc-btn-secondary hc-btn-sm"
+                        type="button"
+                      >
+                        Compile this shard
+                      </button>
+                    </div>
                   </div>
                 </aside>
               </div>
@@ -1218,8 +1239,13 @@
                 </div>
               </div>
 
-              <form id="net-planner-form" class="hc-stack" novalidate>
-                <div class="hc-grid-3">
+              <form
+                id="net-planner-form"
+                class="hc-stack"
+                aria-labelledby="net-planner-heading"
+                novalidate
+              >
+                <div class="hc-grid-2">
                   <div class="hc-field">
                     <label for="net-budget-gb">Storage budget (GB)</label>
                     <span id="net-budget-gb-hint" class="hc-hint">
@@ -1227,6 +1253,7 @@
                     </span>
                     <input
                       id="net-budget-gb"
+                      name="budgetGb"
                       type="number"
                       min="5"
                       max="10000"
@@ -1244,11 +1271,33 @@
                   </div>
 
                   <div class="hc-field">
+                    <label for="net-capability-select">Capabilities</label>
+                    <span id="net-capability-hint" class="hc-hint">
+                      Capabilities compiled into new shards (size scales vs geometry).
+                    </span>
+                    <select
+                      id="net-capability-select"
+                      name="capability"
+                      aria-describedby="net-capability-hint"
+                    >
+                      <option value="geometry" selected>Geometry only (1×)</option>
+                      <option value="geometry-driving">Geometry + Driving (~1.2×)</option>
+                      <option value="nav-driving">Nav + Driving + Search (~1.7×)</option>
+                      <option value="nav-full">Full Nav · 3-mode + Search (~2.7×)</option>
+                      <option value="full-stack">Full Stack · All Capabilities (~5.5×)</option>
+                    </select>
+                  </div>
+
+                  <div class="hc-field">
                     <label for="net-strategy">Contribution strategy</label>
                     <span id="net-strategy-hint" class="hc-hint">
                       Prioritize fragile mirrors or fill regional gaps.
                     </span>
-                    <select id="net-strategy" aria-describedby="net-strategy-hint">
+                    <select
+                      id="net-strategy"
+                      name="strategy"
+                      aria-describedby="net-strategy-hint"
+                    >
                       <option value="strengthen-fragile">Strengthen 1-hoster cells first</option>
                       <option value="fill-gaps">Fill uncovered gaps near my region</option>
                       <option value="complete-continent">Complete Europe / World Geometry</option>
@@ -1260,7 +1309,11 @@
                     <span id="net-continent-hint" class="hc-hint">
                       Scope plan to one continent or all inhabited cells.
                     </span>
-                    <select id="net-continent-select" aria-describedby="net-continent-hint">
+                    <select
+                      id="net-continent-select"
+                      name="continent"
+                      aria-describedby="net-continent-hint"
+                    >
                       <option value="">All inhabited continents</option>
                       <option value="europe">Europe</option>
                       <option value="north-america">North America</option>

@@ -257,9 +257,13 @@ export interface CoverageCell {
   localMapId?: string;
   estimatedBytes: number;
   estimatedGeometryBytes: number;
+  estimatedGeometryDrivingBytes?: number;
+  estimatedNavDrivingBytes?: number;
+  estimatedNavFullBytes?: number;
   estimatedFullStackBytes: number;
   canMirror: boolean;
   canCompile: boolean;
+  canCompileForContinent?: boolean;
   mirrorSourceId?: string;
   hosters: CoverageHoster[];
 }
@@ -305,6 +309,7 @@ export interface ContributePlanItem {
   label?: string;
   continent?: string;
   action: "mirror" | "compile";
+  family?: string;
   estimatedBytes: number;
   hosterCount?: number;
   sourceId?: string;

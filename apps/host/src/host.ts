@@ -101,7 +101,8 @@ async function startHostConsole() {
     validation,
     refreshPreparations,
     onCoverageLoaded: (cov) => builder.updateFromCoverage(cov),
-    onCompileShard: (shard) => builder.preloadShardForCompile(shard),
+    onCompileShard: (shard, template) =>
+      builder.preloadShardForCompile(shard, template),
   });
 
   const syncClientDelivery = async () => {

@@ -4,6 +4,7 @@ import {
   createEl,
   safeHttpUrl,
   truncateNpub,
+  type ContributePlanItem,
   type ContributePlanResponse,
   type CoverageCell,
   type FederationSummaryResponse,
@@ -19,6 +20,278 @@ import type { ValidationController } from "./host-validation";
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 export type HeatmapTier = 0 | 1 | 2 | 3;
+
+export type CapabilityProfileId =
+  | "geometry"
+  | "geometry-driving"
+  | "nav-driving"
+  | "nav-full"
+  | "full-stack";
+
+export type CapabilityCreateTemplateId =
+  | "world-geometry"
+  | "world-geometry-driving"
+  | "world-nav-driving"
+  | "regional-nav"
+  | "regional-full";
+
+export interface CapabilityProfileMeta {
+  id: CapabilityProfileId;
+  optionLabel: string;
+  shortLabel: string;
+  ratio: number;
+  template: CapabilityCreateTemplateId;
+}
+
+export const CAPABILITY_PROFILES: readonly CapabilityProfileMeta[] = [
+  {
+    id: "geometry",
+    optionLabel: "Geometry only (1×)",
+    shortLabel: "Geometry",
+    ratio: 1.0,
+    template: "world-geometry",
+  },
+  {
+    id: "geometry-driving",
+    optionLabel: "Geometry + Driving (~1.2×)",
+    shortLabel: "Geom + Driving",
+    ratio: 1.2,
+    template: "world-geometry-driving",
+  },
+  {
+    id: "nav-driving",
+    optionLabel: "Nav + Driving + Search (~1.7×)",
+    shortLabel: "Nav + Driving",
+    ratio: 1.68,
+    template: "world-nav-driving",
+  },
+  {
+    id: "nav-full",
+    optionLabel: "Full Nav · 3-mode + Search (~2.7×)",
+    shortLabel: "Full Nav",
+    ratio: 2.7,
+    template: "regional-nav",
+  },
+  {
+    id: "full-stack",
+    optionLabel: "Full Stack · All Capabilities (~5.5×)",
+    shortLabel: "Full Stack",
+    ratio: 5.5,
+    template: "regional-full",
+  },
+] as const;
+
+export function normalizeCapabilityProfile(raw: unknown): CapabilityProfileId {
+  switch (raw) {
+    case "geometry":
+    case "geometry-driving":
+    case "nav-driving":
+    case "nav-full":
+    case "full-stack":
+      return raw;
+    case "routing":
+      return "nav-full";
+    default:
+      return "geometry";
+  }
+}
+
+export function capabilityProfileMeta(
+  capability: string | undefined | null,
+): CapabilityProfileMeta {
+  const id = normalizeCapabilityProfile(capability);
+  return CAPABILITY_PROFILES.find((p) => p.id === id) ?? CAPABILITY_PROFILES[0]!;
+}
+
+export function capabilityShortLabel(family: string | undefined | null): string {
+  if (!family) return "Geometry";
+  if (family === "terrain") return "Terrain";
+  if (family === "routing") return "Routing";
+  const found = CAPABILITY_PROFILES.find((p) => p.id === family);
+  return found ? found.shortLabel : family;
+}
+
+export function capabilityToCreateTemplate(
+  capability: string | undefined | null,
+): CapabilityCreateTemplateId {
+  return capabilityProfileMeta(capability).template;
+}
+
+export function estimateCellCapabilityBytes(
+  cell: Pick<
+    CoverageCell,
+    | "estimatedBytes"
+    | "estimatedGeometryBytes"
+    | "estimatedGeometryDrivingBytes"
+    | "estimatedNavDrivingBytes"
+    | "estimatedNavFullBytes"
+    | "estimatedFullStackBytes"
+  >,
+  capability: string | undefined | null,
+): number {
+  const profile = capabilityProfileMeta(capability);
+  const positive = (v: unknown): number | null =>
+    typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+  const baseGeom =
+    positive(cell.estimatedGeometryBytes) ?? positive(cell.estimatedBytes) ?? 0;
+
+  switch (profile.id) {
+    case "geometry":
+      return positive(cell.estimatedGeometryBytes) ?? Math.round(baseGeom * profile.ratio);
+    case "geometry-driving":
+      return positive(cell.estimatedGeometryDrivingBytes) ?? Math.round(baseGeom * profile.ratio);
+    case "nav-driving":
+      return positive(cell.estimatedNavDrivingBytes) ?? Math.round(baseGeom * profile.ratio);
+    case "nav-full":
+      return positive(cell.estimatedNavFullBytes) ?? Math.round(baseGeom * profile.ratio);
+    case "full-stack":
+      return positive(cell.estimatedFullStackBytes) ?? Math.round(baseGeom * profile.ratio);
+  }
+}
+
+export function familiesSatisfyCapability(
+  families: readonly string[] | undefined,
+  capability: CapabilityProfileId,
+): boolean {
+  if (!families?.length) return false;
+  const hasGeometry = families.some(
+    (f) => f.startsWith("tile:") || f === "vector-rendering" || f === "geometry",
+  );
+  const hasDriving = families.some(
+    (f) => f === "routing:driving" || f === "routing-driving" || f === "routing",
+  );
+  const hasCycling = families.some(
+    (f) => f === "routing:cycling" || f === "routing-cycling",
+  );
+  const hasWalking = families.some(
+    (f) => f === "routing:walking" || f === "routing-walking",
+  );
+  const hasThreeModeRouting = hasDriving && hasCycling && hasWalking;
+  const hasSearch = families.some(
+    (f) => f.startsWith("search") || f === "address-search",
+  );
+  const hasFullStackExtras = families.some(
+    (f) =>
+      f === "objects" ||
+      f === "source-objects" ||
+      f === "ai-scene" ||
+      f.startsWith("ai:") ||
+      f === "boundaries" ||
+      f.startsWith("features:") ||
+      f === "feature-extraction",
+  );
+
+  switch (capability) {
+    case "geometry":
+      return hasGeometry;
+    case "geometry-driving":
+      return hasGeometry && hasDriving;
+    case "nav-driving":
+      return hasGeometry && hasDriving && hasSearch;
+    case "nav-full":
+      return hasGeometry && hasThreeModeRouting && hasSearch;
+    case "full-stack":
+      return hasGeometry && hasThreeModeRouting && hasSearch && hasFullStackExtras;
+  }
+}
+
+export function canCompileCellForCapability(
+  cell: Pick<CoverageCell, "localHosted" | "canCompile" | "canCompileForContinent">,
+  coverage: Pick<NetworkCoverageResponse, "localPbfSources"> | null,
+): boolean {
+  if (typeof cell.canCompileForContinent === "boolean") {
+    return cell.canCompileForContinent;
+  }
+  const hasAnyLocalPbf = (coverage?.localPbfSources?.length ?? 0) > 0;
+  if (cell.localHosted) {
+    return Boolean(cell.canCompile || hasAnyLocalPbf);
+  }
+  return Boolean(cell.canCompile ?? hasAnyLocalPbf);
+}
+
+export interface CellCompileActionState {
+  capability: CapabilityProfileId;
+  template: CapabilityCreateTemplateId;
+  estimatedBytes: number;
+  estimateText: string;
+  canCompileLocally: boolean;
+  localAlreadyCovers: boolean;
+  isUpgrade: boolean;
+  shouldCompileDirectly: boolean;
+  buttonLabel: string;
+}
+
+export function describeCellCompileAction(
+  cell: Pick<
+    CoverageCell,
+    | "localHosted"
+    | "canCompile"
+    | "canCompileForContinent"
+    | "estimatedBytes"
+    | "estimatedGeometryBytes"
+    | "estimatedGeometryDrivingBytes"
+    | "estimatedNavDrivingBytes"
+    | "estimatedNavFullBytes"
+    | "estimatedFullStackBytes"
+    | "hosters"
+  >,
+  capabilityInput: string | undefined | null,
+  coverage: Pick<NetworkCoverageResponse, "localPbfSources"> | null,
+): CellCompileActionState {
+  const capability = normalizeCapabilityProfile(capabilityInput);
+  const template = capabilityToCreateTemplate(capability);
+  const estimatedBytes = estimateCellCapabilityBytes(cell, capability);
+  const localHoster = cell.hosters.find((h) => h.local);
+  const localAlreadyCovers = Boolean(
+    cell.localHosted &&
+      (localHoster?.families?.length
+        ? familiesSatisfyCapability(localHoster.families, capability)
+        : capability === "geometry"),
+  );
+  const isUpgrade = Boolean(cell.localHosted && !localAlreadyCovers);
+  const canCompileLocally = canCompileCellForCapability(cell, coverage);
+  const shouldCompileDirectly = Boolean(
+    canCompileLocally && (!cell.localHosted || isUpgrade),
+  );
+  const buttonLabel = shouldCompileDirectly
+    ? isUpgrade
+      ? "Upgrade shard"
+      : "Compile this shard"
+    : "Open in Create…";
+  const estimateText =
+    estimatedBytes > 0
+      ? localAlreadyCovers
+        ? `~${storageSize(estimatedBytes)} · hosted`
+        : isUpgrade
+          ? `~${storageSize(estimatedBytes)} · upgrade`
+          : `~${storageSize(estimatedBytes)}`
+      : "";
+
+  return {
+    capability,
+    template,
+    estimatedBytes,
+    estimateText,
+    canCompileLocally,
+    localAlreadyCovers,
+    isUpgrade,
+    shouldCompileDirectly,
+    buttonLabel,
+  };
+}
+
+export function buildContributeItemsPayload(
+  plan: Pick<ContributePlanResponse, "items" | "family">,
+  fallbackFamily?: string | null,
+): ContributePlanItem[] {
+  const defaultFamily = normalizeCapabilityProfile(
+    plan.family || fallbackFamily,
+  );
+  return plan.items.map((item) => ({
+    ...item,
+    family: item.family || defaultFamily,
+  }));
+}
 
 export function normalizeCellTier(cell: Pick<CoverageCell, "hosterCount" | "tier">): HeatmapTier {
   if (typeof cell.hosterCount === "number" && Number.isFinite(cell.hosterCount)) {
@@ -216,12 +489,13 @@ export function countContributeQueued(res: {
 export function createNetworkController(options: {
   validation: ValidationController;
   onCoverageLoaded?: (data: NetworkCoverageResponse) => void;
-  onCompileShard?: (shard: string) => void;
+  onCompileShard?: (shard: string, template?: CapabilityCreateTemplateId) => void;
   refreshPreparations: () => Promise<void>;
 }) {
   let activeFamily = "all";
   let coverage: NetworkCoverageResponse | null = null;
   let selectedShard: string | null = null;
+  let selectedCell: CoverageCell | null = null;
   let currentPlan: ContributePlanResponse | null = null;
   let loading = false;
 
@@ -244,6 +518,10 @@ export function createNetworkController(options: {
   const cellMetaEl = document.getElementById("net-cell-meta");
   const cellHostersEl = document.getElementById("net-cell-hosters");
   const cellActionsEl = document.getElementById("net-cell-actions");
+  const cellCapabilitySelect = document.getElementById(
+    "net-cell-capability",
+  ) as HTMLSelectElement | null;
+  const cellCapEstimateEl = document.getElementById("net-cell-cap-estimate");
   const cellMirrorBtn = document.getElementById(
     "net-cell-mirror",
   ) as HTMLButtonElement | null;
@@ -257,6 +535,9 @@ export function createNetworkController(options: {
   const budgetInput = document.getElementById(
     "net-budget-gb",
   ) as HTMLInputElement | null;
+  const capabilitySelect = document.getElementById(
+    "net-capability-select",
+  ) as HTMLSelectElement | null;
   const strategySelect = document.getElementById(
     "net-strategy",
   ) as HTMLSelectElement | null;
@@ -386,13 +667,71 @@ export function createNetworkController(options: {
     );
   }
 
+  function syncCellCompileControl(cell: CoverageCell) {
+    const action = describeCellCompileAction(
+      cell,
+      cellCapabilitySelect?.value,
+      coverage,
+    );
+    setText(cellCapEstimateEl, action.estimateText);
+
+    if (cellCompileBtn) {
+      cellCompileBtn.disabled = false;
+      cellCompileBtn.textContent = action.buttonLabel;
+      cellCompileBtn.onclick = async () => {
+        if (!action.shouldCompileDirectly && options.onCompileShard) {
+          options.onCompileShard(cell.shard, action.template);
+          return;
+        }
+        cellCompileBtn.disabled = true;
+        try {
+          const res = await storageRequest("/admin/network/contribute", {
+            items: [
+              {
+                shard: cell.shard,
+                action: "compile",
+                family: action.capability,
+              },
+            ],
+            autoPruneScratch: true,
+            autoUpdateManifest: true,
+          });
+          const { builds } = countContributeQueued(res ?? {});
+          if (
+            builds === 0 &&
+            Array.isArray(res?.skipped) &&
+            res.skipped.length > 0
+          ) {
+            reportHostNotice(
+              `${cell.shard}: ${res.skipped[0]?.reason ?? "Already hosted or queued."}`,
+              "Network",
+            );
+            cellCompileBtn.disabled = false;
+          } else {
+            reportHostNotice(
+              `Queued ${action.isUpgrade ? "upgrade" : "compile"} (${capabilityShortLabel(action.capability)}) for ${cell.shard}.`,
+              "Network",
+            );
+          }
+          await options.refreshPreparations();
+          openActivityDrawer();
+        } catch (err) {
+          reportHostError(err, "Compile shard");
+          cellCompileBtn.disabled = false;
+        }
+      };
+    }
+  }
+
   function renderCellDetail(cell: CoverageCell | null) {
+    selectedCell = cell;
     if (!cell) {
       setText(cellTitleEl, "Select a land cell");
       setText(
         cellMetaEl,
         "Click any inhabited z5 cell on the heatmap to view hosters, families, estimated size, and 1-click contribute actions.",
       );
+      setText(cellCapEstimateEl, "");
       cellHostersEl?.replaceChildren();
       if (cellActionsEl) cellActionsEl.hidden = true;
       return;
@@ -487,32 +826,7 @@ export function createNetworkController(options: {
       };
     }
 
-    if (cellCompileBtn) {
-      cellCompileBtn.disabled = false;
-      cellCompileBtn.textContent = cell.canCompile
-        ? "Compile this shard"
-        : "Open in Create…";
-      cellCompileBtn.onclick = async () => {
-        if (!cell.canCompile && options.onCompileShard) {
-          options.onCompileShard(cell.shard);
-          return;
-        }
-        cellCompileBtn.disabled = true;
-        try {
-          await storageRequest("/admin/network/contribute", {
-            items: [{ shard: cell.shard, action: "compile" }],
-            autoPruneScratch: true,
-            autoUpdateManifest: true,
-          });
-          reportHostNotice(`Queued compile for ${cell.shard}.`, "Network");
-          await options.refreshPreparations();
-          openActivityDrawer();
-        } catch (err) {
-          reportHostError(err, "Compile shard");
-          cellCompileBtn.disabled = false;
-        }
-      };
-    }
+    syncCellCompileControl(cell);
   }
 
   function renderHeatmap() {
@@ -580,6 +894,12 @@ export function createNetworkController(options: {
 
   refreshBtn?.addEventListener("click", () => void refresh(true));
 
+  cellCapabilitySelect?.addEventListener("change", () => {
+    if (selectedCell) {
+      syncCellCompileControl(selectedCell);
+    }
+  });
+
   peersForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!options.validation.validateForm(peersForm)) return;
@@ -640,16 +960,17 @@ export function createNetworkController(options: {
     const budgetGb = Number(budgetInput?.value ?? 50);
     const strategy = strategySelect?.value ?? "strengthen-fragile";
     const continent = continentSelect?.value || undefined;
+    const selectedFamily = normalizeCapabilityProfile(capabilitySelect?.value);
     setText(planStatusEl, "Calculating highest-impact shards for your budget…");
     if (planPreviewEl) planPreviewEl.hidden = true;
     try {
-      const plan = await storageRequest("/admin/network/contribute-plan", {
+      const plan = (await storageRequest("/admin/network/contribute-plan", {
         budgetGb,
         strategy,
         continent,
-        family: activeFamily === "all" ? "geometry" : activeFamily,
+        family: selectedFamily,
         preferMirror: true,
-      }) as ContributePlanResponse;
+      })) as ContributePlanResponse;
       currentPlan = plan;
       if (!plan.items?.length) {
         setText(
@@ -660,9 +981,10 @@ export function createNetworkController(options: {
       }
       setText(planStatusEl, "");
       if (planPreviewEl) planPreviewEl.hidden = false;
+      const planFamily = plan.family || selectedFamily;
       setText(
         planSummaryEl,
-        `${plan.items.length} shards · ~${plan.totalEstimatedGb.toFixed(1)} GB (budget ${plan.budgetGb} GB)`,
+        `${plan.items.length} ${plan.items.length === 1 ? "shard" : "shards"} · ${capabilityShortLabel(planFamily)} · ~${plan.totalEstimatedGb.toFixed(1)} GB (budget ${plan.budgetGb} GB)`,
       );
       setText(
         planBreakdownEl,
@@ -673,11 +995,13 @@ export function createNetworkController(options: {
         for (const item of plan.items) {
           const li = createEl("li", undefined, "hc-plan-item");
           const top = createEl("div", undefined, "hc-row");
+          const itemCapLabel = capabilityShortLabel(item.family || planFamily);
+          const actionLabel = item.action === "mirror" ? "Mirror" : "Compile";
           top.append(
             createEl("strong", item.shard),
             createEl(
               "span",
-              item.action === "mirror" ? "Mirror" : "Compile",
+              `${actionLabel} · ${itemCapLabel}`,
               item.action === "mirror"
                 ? "hc-pill hc-pill-info"
                 : "hc-pill hc-pill-accent",
@@ -706,8 +1030,12 @@ export function createNetworkController(options: {
     planQueueBtn.disabled = true;
     setText(planStatusEl, "Queueing contribution plan…");
     try {
+      const items = buildContributeItemsPayload(
+        currentPlan,
+        capabilitySelect?.value,
+      );
       const res = await storageRequest("/admin/network/contribute", {
-        items: currentPlan.items,
+        items,
         autoPruneScratch: true,
         autoUpdateManifest: true,
       });
