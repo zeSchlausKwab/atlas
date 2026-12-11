@@ -49,7 +49,15 @@ import {
   checkStorageEstimate,
   StorageWarning,
   DISK_RESERVE,
+  BUILD_DISK_FLOOR,
+  batchPreparationSpace,
+  estimateShardAllowance,
+  type StorageWarningBreakdown,
 } from "../../packages/provisioning/src/capacity";
+import {
+  sourceBoundsForKind,
+  sourceCoversContinent,
+} from "../../packages/provisioning/src/source-cache";
 import { AtlasReader } from "../../packages/format/src/reader";
 import { PackageSource } from "./package-source";
 import {
@@ -78,17 +86,28 @@ import {
   FORMAT_VERSION,
   HEADER_FLAG_ZSTD_INDEX,
   HEADER_SIZE,
+  TRANSPORT_MODES,
   decodeIndex,
   parseHeader,
   type DataFamilyV4,
   type Manifest,
   type TilePackDescriptor,
+  type TransportMode,
 } from "../../packages/format/src/index";
+import { FEATURE_KINDS } from "../../packages/features/src/index";
 import { compareUtf8 } from "../../packages/format/src/merkle";
 import {
   CANONICAL_ROUTING_PADDING_CELLS,
   isCanonicalZ5ShardId,
+  parseZ5ShardId,
+  shardBounds,
 } from "../../packages/provisioning/src/shards";
+import {
+  CONTINENTS,
+  getZ5LandCell,
+  isValidContinentId,
+  type ContinentId,
+} from "../../packages/provisioning/src/z5-land-mask";
 import {
   availability,
   validateSelection,
@@ -134,6 +153,233 @@ function oceanBasemapWorkspaceAllowance(spec: OceanBasemapPlan): number {
     Math.min(1.5 * 1024 ** 3, 1.2 * 1024 ** 3 * Math.pow(areaFraction, 0.6)),
   );
   return DISK_RESERVE + Math.round(estimatedOutput * 2 + 1024 ** 3);
+}
+
+type CachedSourceSummary = Awaited<ReturnType<typeof verifiedSources>>[number];
+
+function continentLabelFor(continent: ContinentId): string {
+  return CONTINENTS.find((c) => c.id === continent)?.label ?? continent;
+}
+
+function boundsContains(
+  outer: [number, number, number, number],
+  inner: [number, number, number, number],
+): boolean {
+  return (
+    outer[0] <= inner[0] &&
+    outer[2] >= inner[2] &&
+    outer[1] <= inner[1] &&
+    outer[3] >= inner[3]
+  );
+}
+
+function selectCachedSourceForContinent(
+  continent: ContinentId,
+  cachedList: readonly CachedSourceSummary[],
+  canonicalSha256?: string,
+): CachedSourceSummary | undefined {
+  const covering = cachedList.filter((s) =>
+    sourceCoversContinent(s.kind, continent),
+  );
+  if (covering.length === 0) return undefined;
+  const exactKind = continent === "oceania" ? "australia-oceania" : continent;
+  return (
+    (canonicalSha256
+      ? covering.find((s) => s.sha256 === canonicalSha256)
+      : undefined) ??
+    covering.find((s) => s.kind === exactKind) ??
+    covering.find((s) => s.kind === "planet") ??
+    covering[0]
+  );
+}
+
+function selectCachedSourceForShard(
+  shard: string,
+  cachedList: readonly CachedSourceSummary[],
+  canonicalSha256?: string,
+): { source?: CachedSourceSummary; missingContinent?: ContinentId } {
+  const cell = getZ5LandCell(shard);
+  if (cell) {
+    const source = selectCachedSourceForContinent(
+      cell.continent,
+      cachedList,
+      canonicalSha256,
+    );
+    return source ? { source } : { missingContinent: cell.continent };
+  }
+  const { z, x, y } = parseZ5ShardId(shard);
+  const bbox = shardBounds(z, x, y);
+  const covering = cachedList.filter((s) => {
+    if (s.kind === "planet") return true;
+    const sb = sourceBoundsForKind(s.kind);
+    return sb ? boundsContains(sb, bbox) : false;
+  });
+  if (covering.length === 0) return {};
+  const source =
+    (canonicalSha256
+      ? covering.find((s) => s.sha256 === canonicalSha256)
+      : undefined) ??
+    covering.find((s) => s.kind === "planet") ??
+    covering[0];
+  return { source };
+}
+
+function requiredCapabilitiesForTemplate(
+  template: BatchTemplateId,
+  overrides?: BatchOverrides,
+): {
+  needsGeometry: boolean;
+  profiles: readonly TransportMode[];
+  search: boolean;
+  reverse: boolean;
+  aiScene: boolean;
+  featureKinds: readonly string[];
+} {
+  const needsGeometry = (overrides?.layers?.length ?? 1) > 0;
+  switch (template) {
+    case "world-geometry":
+      return {
+        needsGeometry,
+        profiles: overrides?.profiles ?? [],
+        search: overrides?.search ?? false,
+        reverse: overrides?.reverse ?? false,
+        aiScene: overrides?.aiScene ?? false,
+        featureKinds: overrides?.featureKinds ?? [],
+      };
+    case "world-geometry-driving":
+      return {
+        needsGeometry,
+        profiles: overrides?.profiles ?? ["driving"],
+        search: overrides?.search ?? false,
+        reverse: overrides?.reverse ?? false,
+        aiScene: overrides?.aiScene ?? false,
+        featureKinds: overrides?.featureKinds ?? [],
+      };
+    case "world-nav-driving":
+      return {
+        needsGeometry,
+        profiles: overrides?.profiles ?? ["driving"],
+        search: overrides?.search ?? true,
+        reverse: overrides?.reverse ?? true,
+        aiScene: overrides?.aiScene ?? false,
+        featureKinds: overrides?.featureKinds ?? [],
+      };
+    case "regional-nav":
+      return {
+        needsGeometry,
+        profiles: overrides?.profiles ?? TRANSPORT_MODES,
+        search: overrides?.search ?? true,
+        reverse: overrides?.reverse ?? true,
+        aiScene: overrides?.aiScene ?? false,
+        featureKinds: overrides?.featureKinds ?? [],
+      };
+    case "regional-full":
+      return {
+        needsGeometry,
+        profiles: overrides?.profiles ?? TRANSPORT_MODES,
+        search: overrides?.search ?? true,
+        reverse: overrides?.reverse ?? true,
+        aiScene: overrides?.aiScene ?? true,
+        featureKinds: overrides?.featureKinds ?? FEATURE_KINDS,
+      };
+    default:
+      return {
+        needsGeometry: false,
+        profiles: [],
+        search: false,
+        reverse: false,
+        aiScene: false,
+        featureKinds: [],
+      };
+  }
+}
+
+/** Return true iff an existing hosted/queued shard already includes every capability required by `template` (and optional `overrides`). */
+export function jobSatisfiesBatchTemplate(
+  job: Pick<PreparationJob, "selection" | "manifest">,
+  template: BatchTemplateId,
+  overrides?: BatchOverrides,
+): boolean {
+  const req = requiredCapabilitiesForTemplate(template, overrides);
+  const sel = job.selection;
+  const m = job.manifest;
+  const famIds = new Set((m?.families ?? []).map((f) => f.id));
+  const caps = new Set(m?.capabilities ?? []);
+
+  const hasGeometry =
+    (sel?.layers?.length ?? 0) > 0 ||
+    Boolean(m?.tileLayers?.length) ||
+    caps.has("vector-rendering") ||
+    [...famIds].some((id) => id.startsWith("tile:"));
+  if (req.needsGeometry && !hasGeometry) return false;
+
+  const existingProfiles = new Set<string>(sel?.profiles ?? []);
+  if (m?.transport?.profiles) {
+    for (const [mode, prof] of Object.entries(m.transport.profiles)) {
+      if (prof) existingProfiles.add(mode);
+    }
+  }
+  for (const cap of caps) {
+    if (cap.startsWith("routing:")) {
+      existingProfiles.add(cap.slice("routing:".length));
+    } else if (cap.startsWith("routing-")) {
+      existingProfiles.add(cap.slice("routing-".length));
+    }
+  }
+  for (const id of famIds) {
+    if (id.startsWith("routing:")) {
+      existingProfiles.add(id.slice("routing:".length));
+    }
+  }
+  for (const mode of req.profiles) {
+    if (!existingProfiles.has(mode)) return false;
+  }
+
+  const hasSearch =
+    Boolean(sel?.search) ||
+    caps.has("location-search") ||
+    caps.has("search") ||
+    caps.has("address-search") ||
+    [...famIds].some((id) => id.startsWith("search"));
+  if (req.search && !hasSearch) return false;
+
+  const hasReverse =
+    Boolean(sel?.reverse) ||
+    caps.has("reverse-street") ||
+    famIds.has("reverse") ||
+    [...famIds].some((id) => id.startsWith("search:street"));
+  if (req.reverse && !hasReverse) return false;
+
+  const hasAiScene =
+    Boolean(sel?.aiScene) ||
+    caps.has("ai-scene") ||
+    famIds.has("ai-scene") ||
+    [...famIds].some((id) => id.startsWith("ai:"));
+  if (req.aiScene && !hasAiScene) return false;
+
+  const existingFeatureKinds = new Set<string>([
+    ...(sel?.featureKinds ?? []),
+    ...(m?.featureKinds ?? []),
+  ]);
+  if (
+    famIds.has("objects") ||
+    famIds.has("source-objects") ||
+    famIds.has("features:objects")
+  ) {
+    existingFeatureKinds.add("objects");
+  }
+  if (famIds.has("boundaries") || famIds.has("features:boundaries")) {
+    existingFeatureKinds.add("boundaries");
+  }
+  for (const id of famIds) {
+    if (id.startsWith("features:")) {
+      existingFeatureKinds.add(id.slice("features:".length));
+    }
+  }
+  for (const kind of req.featureKinds) {
+    if (!existingFeatureKinds.has(kind)) return false;
+  }
+  return true;
 }
 
 export interface BatchJobMetadata {
@@ -405,6 +651,8 @@ export interface PreparationsOptions {
   events?: AdminEventBus;
   /** Optional provider returning the active pinned monthly canonical PBF snapshot announcement. */
   getActiveCanonicalPin?: () => VerifiedSnapshotAnnouncement | null;
+  /** Optional filesystem storage reader override (primarily for deterministic unit tests). */
+  readStorage?: typeof readStorage;
 }
 
 /** Fixed-capacity ring buffer capturing the trailing bytes of child stderr without unbounded RAM growth. */
@@ -539,6 +787,7 @@ export class Preparations {
   private readonly cancelKillTimeoutMs: number;
   private readonly stderrRingBytes: number;
   private readonly workerPath: string;
+  private readonly readDisk: typeof readStorage;
   private constructor(
     readonly directory: string,
     readonly sourcePath: string | undefined,
@@ -560,6 +809,7 @@ export class Preparations {
     this.workerPath =
       options.workerPath ??
       new URL("./preparation-worker.ts", import.meta.url).pathname;
+    this.readDisk = options.readStorage ?? readStorage;
     if (options.events) {
       const bus = options.events;
       this.onChange = (reason, immediate, id) =>
@@ -1722,6 +1972,7 @@ export class Preparations {
                   ? (await this.planAmendment(amendment))
                       .estimatedWorkspaceBytes
                   : hostPreparationSpace(selection.maxBytes, {
+                      shard,
                       cached: !!cached,
                       partitioned,
                       resume: !!previous?.resumeCheckpoint,
@@ -1732,6 +1983,7 @@ export class Preparations {
                             kind:
                               cached.kind === "planet" ? "planet" : "regional",
                             bytes: cached.bytes,
+                            bounds: sourceBoundsForKind(cached.kind),
                           }
                         : plan
                           ? {
@@ -1748,7 +2000,30 @@ export class Preparations {
                       sourceBytes: plan?.bytes,
                       atlasBytes: atlasFileSize,
                     });
-    const disk = await readStorage(this.directory);
+    let storageBreakdown: StorageWarningBreakdown | undefined;
+    if (
+      !naturalEarth &&
+      !oceanBasemap &&
+      !compositionInputs &&
+      !rasterPlan &&
+      !archiveImport &&
+      !imageImport &&
+      !capabilityPlan &&
+      !amendment &&
+      selection.maxBytes === NO_SIZE_LIMIT &&
+      !previous?.resumeCheckpoint &&
+      shard &&
+      isCanonicalZ5ShardId(shard)
+    ) {
+      const shardEst = estimateShardAllowance(shard, selection);
+      storageBreakdown = {
+        outputBytes: shardEst.outputBytes,
+        scratchBytes: shardEst.scratchBytes,
+        reserveBytes: shardEst.reserveBytes,
+        shardCount: 1,
+      };
+    }
+    const disk = await this.readDisk(this.directory);
     const jobId = previous?.id ?? crypto.randomUUID();
     const lane = laneForJob({
       cachedSource: cached,
@@ -1769,7 +2044,13 @@ export class Preparations {
         disk.availableBytes,
         allowStorageRisk,
       );
-    else checkStorageEstimate(needed, disk.availableBytes, allowStorageRisk);
+    else
+      checkStorageEstimate(
+        needed,
+        disk.availableBytes,
+        allowStorageRisk,
+        storageBreakdown,
+      );
     if (!start) {
       const job: PreparationJob = {
         id: jobId,
@@ -2515,59 +2796,77 @@ export class Preparations {
     const isWorldOcean = template === "world-ocean";
     const activePin = this.getActiveCanonicalPin?.() ?? null;
     const canonicalSha256 = activePin?.content.planet.sha256;
-    let cachedSource:
-      | Awaited<ReturnType<typeof verifiedSources>>[number]
-      | undefined;
-    if (!isWorldOcean) {
-      const cachedList = await verifiedSources(this.sourceDirectory);
-      cachedSource =
-        typeof raw.cachedSourceId === "string" && raw.cachedSourceId.trim()
-          ? cachedList.find((s) => s.id === raw.cachedSourceId)
-          : undefined;
-      if (
-        typeof raw.cachedSourceId === "string" &&
-        raw.cachedSourceId.trim() &&
-        !cachedSource
-      ) {
-        throw new Error(
-          `Verified cached PBF source not found: ${raw.cachedSourceId}`,
-        );
-      }
-      if (!cachedSource && template !== "world-overview") {
-        const scopeContinent =
-          typeof raw.continent === "string"
-            ? raw.continent.trim().toLowerCase()
-            : "";
-        const continentKind =
-          scopeContinent === "oceania" ? "australia-oceania" : scopeContinent;
-        cachedSource =
-          (canonicalSha256
-            ? cachedList.find((s) => s.sha256 === canonicalSha256)
-            : undefined) ??
-          (continentKind
-            ? cachedList.find((s) => s.kind === continentKind)
-            : undefined) ??
-          cachedList.find((s) => s.kind === "planet") ??
-          cachedList[0];
-      } else if (
-        !cachedSource &&
-        template === "world-overview" &&
-        raw.useNaturalEarth !== true
-      ) {
-        cachedSource =
-          (canonicalSha256
-            ? cachedList.find(
-                (s) => s.kind === "planet" && s.sha256 === canonicalSha256,
-              )
-            : undefined) ?? cachedList.find((s) => s.kind === "planet");
+    const cachedList: CachedSourceSummary[] = !isWorldOcean
+      ? await verifiedSources(this.sourceDirectory)
+      : [];
+    const explicitCachedSourceId =
+      typeof raw.cachedSourceId === "string" && raw.cachedSourceId.trim()
+        ? raw.cachedSourceId.trim()
+        : undefined;
+    const explicitCachedSource = explicitCachedSourceId
+      ? cachedList.find((s) => s.id === explicitCachedSourceId)
+      : undefined;
+    if (explicitCachedSourceId && !explicitCachedSource) {
+      throw new Error(
+        `Verified cached PBF source not found: ${raw.cachedSourceId}`,
+      );
+    }
+
+    let defaultCachedSource: CachedSourceSummary | undefined =
+      explicitCachedSource;
+    if (!isWorldOcean && !defaultCachedSource && cachedList.length > 0) {
+      if (template === "world-overview") {
+        if (raw.useNaturalEarth !== true) {
+          defaultCachedSource =
+            (canonicalSha256
+              ? cachedList.find(
+                  (s) => s.kind === "planet" && s.sha256 === canonicalSha256,
+                )
+              : undefined) ?? cachedList.find((s) => s.kind === "planet");
+        }
+      } else {
+        const requestedContinents = new Set<ContinentId>();
+        if (Array.isArray(raw.shards) && raw.shards.length > 0) {
+          for (const s of raw.shards) {
+            if (typeof s === "string" && isCanonicalZ5ShardId(s)) {
+              const cell = getZ5LandCell(s);
+              if (cell) requestedContinents.add(cell.continent);
+            }
+          }
+        } else {
+          const scopeCandidate = raw.continent ?? raw.scope;
+          if (isValidContinentId(scopeCandidate)) {
+            requestedContinents.add(scopeCandidate);
+          }
+        }
+        if (requestedContinents.size === 1) {
+          const [onlyContinent] = requestedContinents;
+          defaultCachedSource = selectCachedSourceForContinent(
+            onlyContinent!,
+            cachedList,
+            canonicalSha256,
+          );
+        } else {
+          defaultCachedSource =
+            (canonicalSha256
+              ? cachedList.find(
+                  (s) => s.kind === "planet" && s.sha256 === canonicalSha256,
+                )
+              : undefined) ?? cachedList.find((s) => s.kind === "planet");
+        }
       }
     }
 
     const useNaturalEarth =
       template === "world-overview" &&
-      (raw.useNaturalEarth === true || !cachedSource);
+      (raw.useNaturalEarth === true || !defaultCachedSource);
 
-    if (!useNaturalEarth && !isWorldOcean && !cachedSource && !this.source) {
+    if (
+      !useNaturalEarth &&
+      !isWorldOcean &&
+      cachedList.length === 0 &&
+      !this.source
+    ) {
       throw new Error(
         "No verified local OSM PBF source found. Download or register a Planet/Regional PBF in Source files first.",
       );
@@ -2597,20 +2896,29 @@ export class Preparations {
       );
     }
 
+    const overrides =
+      raw.overrides && typeof raw.overrides === "object"
+        ? (raw.overrides as BatchOverrides)
+        : undefined;
     const existingShards = new Set<string>();
     for (const job of this.jobs.values()) {
+      const jobShard = job.shard ?? job.manifest?.shard;
       if (
-        job.shard &&
+        jobShard &&
         ["ready", "queued", "running"].includes(job.state) &&
-        job.served !== false
+        job.served !== false &&
+        jobSatisfiesBatchTemplate(job, template, overrides)
       ) {
-        existingShards.add(job.shard);
+        existingShards.add(jobShard);
       }
     }
 
-    const snapshot = isWorldOcean
+    const initialSnapshot = isWorldOcean
       ? ocean!.sha256
-      : (cachedSource?.sha256 ?? this.source?.snapshot ?? "0".repeat(64));
+      : (defaultCachedSource?.sha256 ??
+        cachedList[0]?.sha256 ??
+        this.source?.snapshot ??
+        "0".repeat(64));
     const plan = buildBatchPlan({
       template,
       scope: raw.scope as any,
@@ -2620,7 +2928,7 @@ export class Preparations {
         ? (raw.polygon as [number, number][])
         : undefined,
       name: typeof raw.name === "string" ? raw.name : undefined,
-      snapshot,
+      snapshot: initialSnapshot,
       activeCanonicalPin:
         !isWorldOcean && !useNaturalEarth ? activePin : undefined,
       ...(ocean ? { ocean: { sha256: ocean.sha256 } } : {}),
@@ -2647,17 +2955,88 @@ export class Preparations {
           : true,
       existingShards,
       useNaturalEarth,
-      overrides:
-        raw.overrides && typeof raw.overrides === "object"
-          ? (raw.overrides as BatchOverrides)
-          : undefined,
+      overrides,
     });
+
+    // Resolve a covering cached PBF source per item BEFORE disk admission or queueing.
+    // Never silently grab an unrelated continent's PBF for a shard outside its coverage.
+    const itemSources: Array<CachedSourceSummary | undefined> = [];
+    for (const item of plan.items) {
+      if (item.naturalEarth || item.oceanBasemap) {
+        itemSources.push(undefined);
+        continue;
+      }
+      if (explicitCachedSource) {
+        itemSources.push(explicitCachedSource);
+        continue;
+      }
+      if (cachedList.length === 0) {
+        itemSources.push(undefined);
+        continue;
+      }
+      if (item.shard && isCanonicalZ5ShardId(item.shard)) {
+        const resolved = selectCachedSourceForShard(
+          item.shard,
+          cachedList,
+          canonicalSha256,
+        );
+        if (!resolved.source) {
+          if (resolved.missingContinent) {
+            const label = continentLabelFor(resolved.missingContinent);
+            throw new Error(
+              `No locally cached OSM PBF covers ${label} (needed for shard ${item.shard}). Download the ${label} or Planet PBF in Source files first.`,
+            );
+          }
+          throw new Error(
+            `No locally cached OSM PBF covers shard ${item.shard}. Download a Planet PBF in Source files first.`,
+          );
+        }
+        itemSources.push(resolved.source);
+      } else {
+        const fallback =
+          defaultCachedSource ??
+          (canonicalSha256
+            ? cachedList.find((s) => s.sha256 === canonicalSha256)
+            : undefined) ??
+          cachedList.find((s) => s.kind === "planet") ??
+          cachedList.find((s) => s.kind === "regional") ??
+          cachedList[0];
+        if (!fallback) {
+          throw new Error(
+            "No verified local OSM PBF source found. Download or register a Planet/Regional PBF in Source files first.",
+          );
+        }
+        itemSources.push(fallback);
+      }
+    }
+
+    // Ensure each item's selection snapshot matches its resolved cached PBF source.
+    for (let idx = 0; idx < plan.items.length; idx++) {
+      const src = itemSources[idx];
+      if (src && plan.items[idx]!.selection.snapshot !== src.sha256) {
+        plan.items[idx]!.selection = {
+          ...plan.items[idx]!.selection,
+          snapshot: src.sha256,
+        };
+      }
+    }
 
     const batchId = crypto.randomUUID();
     const allowStorageRisk = raw.allowStorageRisk === true;
+    const uniqueSources = [
+      ...new Map(
+        itemSources
+          .filter((s): s is CachedSourceSummary => Boolean(s))
+          .map((s) => [s.id, s]),
+      ).values(),
+    ];
+    const primarySource =
+      uniqueSources.length === 1
+        ? uniqueSources[0]
+        : (defaultCachedSource ?? uniqueSources[0]);
     const compatibility =
-      !isWorldOcean && !useNaturalEarth && cachedSource
-        ? classifySourceCompatibility(cachedSource.sha256, activePin)
+      !isWorldOcean && !useNaturalEarth && primarySource
+        ? classifySourceCompatibility(primarySource.sha256, activePin)
         : undefined;
     const canonicalRevision =
       compatibility?.revision ??
@@ -2671,29 +3050,110 @@ export class Preparations {
       raw.compatibilityTier === "unpinned"
         ? raw.compatibilityTier
         : undefined);
-    const batchMeta: BatchJobMetadata = {
-      batchId,
-      template: plan.template,
-      autoPruneScratch: plan.autoPruneScratch,
-      autoUpdateManifest: plan.autoUpdateManifest,
-      manifestCollection: plan.manifestCollection,
-      manifestRevision: plan.manifestRevision,
-      ...(canonicalRevision ? { canonicalRevision } : {}),
-      ...(compatibilityTier ? { compatibilityTier } : {}),
-    };
+    const explicitManifestRev =
+      typeof raw.manifestRevision === "string" && raw.manifestRevision.trim()
+        ? raw.manifestRevision.trim()
+        : undefined;
+    const manifestRevision =
+      explicitManifestRev ??
+      (compatibilityTier === "canonical-monthly" && canonicalRevision
+        ? canonicalRevision
+        : plan.manifestRevision);
+
+    // Upfront aggregate batch storage admission: check total output + peak scratch + floor ONCE
+    // before calling this.create() so shard #1 never re-throws an inflated warning or half-queues a batch.
+    if (plan.items.length > 0) {
+      const batchSpaceItems = plan.items.map((item, idx) => {
+        if (item.shard && isCanonicalZ5ShardId(item.shard)) {
+          const est = estimateShardAllowance(item.shard, item.selection);
+          return {
+            outputBytes: est.outputBytes,
+            scratchBytes: est.scratchBytes,
+          };
+        }
+        if (item.naturalEarth) {
+          return {
+            outputBytes: item.estimatedBytes,
+            scratchBytes: WORLD_WORKSPACE_ALLOWANCE,
+          };
+        }
+        if (item.oceanBasemap) {
+          const total = oceanBasemapWorkspaceAllowance(item.oceanBasemap);
+          return {
+            outputBytes: item.estimatedBytes,
+            scratchBytes: Math.max(
+              0,
+              total - BUILD_DISK_FLOOR - item.estimatedBytes,
+            ),
+          };
+        }
+        const itemSource = itemSources[idx];
+        const itemPartitioned =
+          !!itemSource && !!planCachedBuild(item.selection).partitioned;
+        const itemNeeded = hostPreparationSpace(item.selection.maxBytes, {
+          cached: !!itemSource,
+          partitioned: itemPartitioned,
+          selection: item.selection,
+          estimateSource: itemSource
+            ? {
+                kind: itemSource.kind === "planet" ? "planet" : "regional",
+                bytes: itemSource.bytes,
+                bounds: sourceBoundsForKind(itemSource.kind),
+              }
+            : undefined,
+          atlasBytes: this.sourcePath ? Bun.file(this.sourcePath).size : 0,
+        });
+        return {
+          outputBytes: item.estimatedBytes,
+          scratchBytes: Math.max(
+            0,
+            itemNeeded - BUILD_DISK_FLOOR - item.estimatedBytes,
+          ),
+        };
+      });
+      const batchEst = batchPreparationSpace(
+        batchSpaceItems,
+        plan.autoPruneScratch,
+      );
+      const disk = await this.readDisk(this.directory);
+      checkStorageEstimate(
+        batchEst.estimatedBytes,
+        disk.availableBytes,
+        allowStorageRisk,
+        batchEst,
+      );
+    }
 
     const jobs: PreparationJob[] = [];
-    for (const item of plan.items) {
+    for (let idx = 0; idx < plan.items.length; idx++) {
+      const item = plan.items[idx]!;
+      const itemSource = itemSources[idx];
+      const itemCompat =
+        !item.naturalEarth && !item.oceanBasemap && itemSource
+          ? classifySourceCompatibility(itemSource.sha256, activePin)
+          : compatibility;
+      const itemCanonicalRev = itemCompat?.revision ?? canonicalRevision;
+      const itemCompatTier = itemCompat?.tier ?? compatibilityTier;
+      const itemBatchMeta: BatchJobMetadata = {
+        batchId,
+        template: plan.template,
+        autoPruneScratch: plan.autoPruneScratch,
+        autoUpdateManifest: plan.autoUpdateManifest,
+        manifestCollection: plan.manifestCollection,
+        manifestRevision,
+        ...(itemCanonicalRev ? { canonicalRevision: itemCanonicalRev } : {}),
+        ...(itemCompatTier ? { compatibilityTier: itemCompatTier } : {}),
+      };
       const payload: Record<string, unknown> = {
         ...item.selection,
         ...(item.shard ? { shard: item.shard } : {}),
         ...(item.naturalEarth ? { naturalEarth: true } : {}),
         ...(item.oceanBasemap ? { oceanBasemap: item.oceanBasemap } : {}),
-        ...(!item.naturalEarth && !item.oceanBasemap && cachedSource
-          ? { cachedSourceId: cachedSource.id }
+        ...(!item.naturalEarth && !item.oceanBasemap && itemSource
+          ? { cachedSourceId: itemSource.id }
           : {}),
-        allowStorageRisk,
-        batchMeta,
+        allowStorageRisk: true,
+        batchMeta: itemBatchMeta,
         autoPruneScratch: plan.autoPruneScratch,
       };
       const queued = await this.create(payload);
@@ -2710,7 +3170,7 @@ export class Preparations {
       autoPruneScratch: plan.autoPruneScratch,
       autoUpdateManifest: plan.autoUpdateManifest,
       manifestCollection: plan.manifestCollection,
-      manifestRevision: plan.manifestRevision,
+      manifestRevision,
       ...(canonicalRevision ? { canonicalRevision } : {}),
       ...(compatibilityTier ? { compatibilityTier } : {}),
       jobs,

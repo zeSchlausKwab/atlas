@@ -2,7 +2,7 @@ import { FipsHosting, mapRpcHandler } from "./fips-hosting";
 import { NativeFipsManager } from "./native-fips";
 import { ServerIdentity } from "./identity";
 import { HttpsDeliveryManager } from "./https-test";
-import { Federation } from "./federation";
+import { Federation, templateForCoverageFamily } from "./federation";
 import { ArchiveUploads } from "./archive-uploads";
 import { IMAGE_MAX_BYTES } from "../../packages/raster/src/image-plan";
 import { limitedBody } from "./request-body";
@@ -12,6 +12,7 @@ import type { MapOffer } from "../../packages/format/src/catalog";
 import { SourceCache } from "./source-cache";
 import { verifiedSources } from "./verified-sources";
 import { cachedSourceDate } from "../../packages/provisioning/src/cached-build";
+import { sourceBoundsForKind } from "../../packages/provisioning/src/source-cache";
 import {
   MapAccessStore,
   type MapExposure,
@@ -253,14 +254,18 @@ const federation = await Federation.open(
   archiveUploads,
   {
     localPbfs: async () =>
-      (await verifiedSources(sourceCache.directory)).map((s) => ({
-        id: s.id,
-        kind: s.kind,
-        name: s.name,
-        sha256: s.sha256,
-        bytes: s.bytes,
-        sourceDate: cachedSourceDate(s),
-      })),
+      (await verifiedSources(sourceCache.directory)).map((s) => {
+        const bounds = sourceBoundsForKind(s.kind);
+        return {
+          id: s.id,
+          kind: s.kind,
+          name: s.name,
+          sha256: s.sha256,
+          bytes: s.bytes,
+          ...(bounds ? { bounds } : {}),
+          sourceDate: cachedSourceDate(s),
+        };
+      }),
     storageDir: dataDir,
     defaultRelays: () => discovery.relayUrls,
     localIdentity: () => ({
@@ -272,12 +277,7 @@ const federation = await Federation.open(
     localV4Publications: () => discovery.v4ShardPublications(),
     localRootManifests: () => discovery.publishedRootManifests(),
     queueShardBuilds: async (req) => {
-      const template =
-        req.family === "full-stack"
-          ? "regional-full"
-          : req.family === "routing"
-            ? "regional-nav"
-            : "world-geometry";
+      const template = templateForCoverageFamily(req.family);
       const batch = await preparations.createBatch({
         template,
         shards: req.shards,

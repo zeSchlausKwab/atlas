@@ -51,6 +51,8 @@ import {
   type ContinentId,
   type CoverageFamilyFilter,
 } from "../../packages/provisioning/src/z5-land-mask";
+import { sourceCoversContinent } from "../../packages/provisioning/src/source-cache";
+import type { BatchTemplateId } from "../../packages/provisioning/src/batch-shards";
 import { encodeNpub } from "./identity";
 import { limitedBody } from "./request-body";
 import {
@@ -137,9 +139,13 @@ export interface NetworkCoverageCell {
   localMapId?: string;
   estimatedBytes: number;
   estimatedGeometryBytes: number;
+  estimatedGeometryDrivingBytes: number;
+  estimatedNavDrivingBytes: number;
+  estimatedNavFullBytes: number;
   estimatedFullStackBytes: number;
   canMirror: boolean;
   canCompile: boolean;
+  canCompileForContinent: boolean;
   mirrorSourceId?: string;
   hosters: NetworkCoverageHoster[];
 }
@@ -264,10 +270,33 @@ export interface FederationOptions {
 const VALID_COVERAGE_FAMILIES: readonly CoverageFamilyFilter[] = [
   "all",
   "geometry",
+  "geometry-driving",
+  "nav-driving",
   "routing",
+  "nav-full",
   "full-stack",
   "terrain",
 ];
+
+/** Map a Network Coverage / Donate Storage capability filter to its canonical batch template. */
+export function templateForCoverageFamily(
+  family: CoverageFamilyFilter,
+): BatchTemplateId {
+  switch (family) {
+    case "full-stack":
+      return "regional-full";
+    case "nav-full":
+    case "routing":
+      return "regional-nav";
+    case "nav-driving":
+      return "world-nav-driving";
+    case "geometry-driving":
+      return "world-geometry-driving";
+    case "geometry":
+    default:
+      return "world-geometry";
+  }
+}
 
 function extractServerMetaFromEvent(event: Event): {
   name?: string;
@@ -323,7 +352,12 @@ function extractFamilyIdsFromEventAndManifest(
         fams.add(cap);
       } else if (cap.startsWith("routing-")) {
         fams.add(`routing:${cap.slice("routing-".length)}`);
-      } else if (cap === "search" || cap === "address-search") {
+      } else if (
+        cap === "search" ||
+        cap === "address-search" ||
+        cap === "location-search" ||
+        cap === "reverse-street"
+      ) {
         fams.add("search:places");
       } else if (cap === "ai-scene") {
         fams.add("ai:scene");
@@ -333,11 +367,16 @@ function extractFamilyIdsFromEventAndManifest(
         fams.add("dem:terrain");
       }
     }
+    for (const kind of manifest.featureKinds ?? []) {
+      if (kind === "objects") fams.add("objects");
+      else if (kind === "boundaries") fams.add("boundaries");
+      else fams.add(`features:${kind}`);
+    }
   }
   return [...fams].sort();
 }
 
-function matchesCoverageFamily(
+export function matchesCoverageFamily(
   families: readonly string[],
   filter: CoverageFamilyFilter,
 ): boolean {
@@ -345,16 +384,33 @@ function matchesCoverageFamily(
   const hasGeometry = families.some(
     (f) => f.startsWith("tile:") || f === "vector-rendering" || f === "geometry",
   );
-  const hasRouting = families.some(
-    (f) => f.startsWith("routing:") || f.startsWith("routing-"),
+  const hasDrivingMode = families.some(
+    (f) => f === "routing:driving" || f === "routing-driving",
   );
-  const hasSearchOrObjects = families.some(
+  const hasCyclingMode = families.some(
+    (f) => f === "routing:cycling" || f === "routing-cycling",
+  );
+  const hasWalkingMode = families.some(
+    (f) => f === "routing:walking" || f === "routing-walking",
+  );
+  const hasGenericRouting = families.some((f) => f === "routing");
+  const hasDriving = hasDrivingMode || hasGenericRouting;
+  const hasAnyRouting =
+    hasGenericRouting ||
+    families.some((f) => f.startsWith("routing:") || f.startsWith("routing-"));
+  const hasAllThreeRouting = hasDrivingMode && hasCyclingMode && hasWalkingMode;
+  const hasSearch = families.some(
+    (f) => f.startsWith("search") || f === "location-search",
+  );
+  const hasFullExtras = families.some(
     (f) =>
-      f.startsWith("search") ||
-      f.startsWith("features:") ||
-      f.startsWith("ai:") ||
       f === "objects" ||
-      f.startsWith("poi:"),
+      f === "source-objects" ||
+      f === "ai-scene" ||
+      f.startsWith("ai:") ||
+      f === "boundaries" ||
+      f === "features" ||
+      f.startsWith("features:"),
   );
   const hasTerrain = families.some(
     (f) => f.startsWith("dem:") || f === "terrain" || f === "elevation",
@@ -362,10 +418,16 @@ function matchesCoverageFamily(
   switch (filter) {
     case "geometry":
       return hasGeometry;
+    case "geometry-driving":
+      return hasGeometry && hasDriving;
+    case "nav-driving":
+      return hasGeometry && hasDriving && hasSearch;
     case "routing":
-      return hasRouting;
+      return hasAnyRouting;
+    case "nav-full":
+      return hasGeometry && hasAllThreeRouting && hasSearch;
     case "full-stack":
-      return hasGeometry && hasRouting && hasSearchOrObjects;
+      return hasGeometry && hasAllThreeRouting && hasSearch && hasFullExtras;
     case "terrain":
       return hasTerrain;
     default:
@@ -1477,7 +1539,6 @@ export class Federation {
 
     const localPbfs = (await this.options.localPbfs?.()) ?? [];
     const localPlanetPbfAvailable = localPbfs.some((p) => p.kind === "planet");
-    const hasAnyPbf = localPbfs.length > 0;
 
     let coveredCells = 0;
     let fragileCells = 0;
@@ -1547,6 +1608,10 @@ export class Federation {
         if (hosterCount === 1) singleHosterReliantCells++;
       }
 
+      const hasMatchingPbf = localPbfs.some((p) =>
+        sourceCoversContinent(p.kind, land.continent, p.bounds),
+      );
+
       return {
         shard: land.shard,
         x: land.x,
@@ -1560,9 +1625,13 @@ export class Federation {
         ...(localHoster?.mapId ? { localMapId: localHoster.mapId } : {}),
         estimatedBytes: estimateZ5ShardBytes(land, family),
         estimatedGeometryBytes: land.estimatedGeometryBytes,
+        estimatedGeometryDrivingBytes: land.estimatedGeometryDrivingBytes,
+        estimatedNavDrivingBytes: land.estimatedNavDrivingBytes,
+        estimatedNavFullBytes: land.estimatedNavFullBytes,
         estimatedFullStackBytes: land.estimatedFullStackBytes,
         canMirror: Boolean(mirrorCandidate),
-        canCompile: !localHosted && hasAnyPbf,
+        canCompile: !localHosted && hasMatchingPbf,
+        canCompileForContinent: hasMatchingPbf,
         ...(mirrorCandidate?.sourceId
           ? { mirrorSourceId: mirrorCandidate.sourceId }
           : {}),
@@ -1686,8 +1755,19 @@ export class Federation {
 
     for (const cell of sorted) {
       if (totalEstimatedBytes + cell.estimatedBytes > budgetBytes) continue;
-      const action: "mirror" | "compile" =
-        preferMirror && cell.canMirror ? "mirror" : "compile";
+      // Never propose compile unless a locally cached PBF actually covers this cell's continent.
+      const action: "mirror" | "compile" | null = preferMirror
+        ? cell.canMirror
+          ? "mirror"
+          : cell.canCompileForContinent
+            ? "compile"
+            : null
+        : cell.canCompileForContinent
+          ? "compile"
+          : cell.canMirror
+            ? "mirror"
+            : null;
+      if (!action) continue;
       const mirrorHoster = cell.hosters.find(
         (h) => !h.local && h.canMirror && h.sourceId,
       );
@@ -1723,9 +1803,17 @@ export class Federation {
     }
 
     const totalEstimatedGb = +(totalEstimatedBytes / GIB).toFixed(2);
+    const hasCoveringPbfForScope =
+      continent !== null
+        ? coverage.cells.some(
+            (c) => c.continent === continent && c.canCompileForContinent,
+          )
+        : coverage.cells.some((c) => c.canCompileForContinent);
     const impactSummary =
       items.length === 0
-        ? `No unhosted shards fit within ${budgetGb} GB for the selected scope.`
+        ? !hasCoveringPbfForScope && !candidates.some((c) => c.canMirror)
+          ? "No mirrorable shards or matching local OSM PBF found for the selected scope. Download a matching continent or Planet PBF in Source files first."
+          : `No unhosted shards fit within ${budgetGb} GB for the selected scope.`
         : `Adds ${items.length} shard${items.length === 1 ? "" : "s"} (${totalEstimatedGb} GiB): strengthens ${fragileStrengthened} fragile cell${fragileStrengthened === 1 ? "" : "s"} and fills ${gapsFilled} uncovered gap${gapsFilled === 1 ? "" : "s"} (${mirrorCount} mirror, ${compileCount} compile).`;
 
     return {
@@ -1746,6 +1834,7 @@ export class Federation {
   /** Execute a confirmed contribution plan (mirrors via Federation + compiles via Preparations batch queue). */
   async executeNetworkContribution(body: {
     items?: unknown;
+    family?: unknown;
     cachedSourceId?: string;
     autoPruneScratch?: boolean;
     autoUpdateManifest?: boolean;
@@ -1769,6 +1858,11 @@ export class Federation {
     const compileByFamily = new Map<CoverageFamilyFilter, string[]>();
     const skipped: Array<{ shard: string; reason: string }> = [];
     const allowStorageRisk = body.allowStorageRisk === true;
+    const defaultFamily: CoverageFamilyFilter =
+      VALID_COVERAGE_FAMILIES.includes(body.family as CoverageFamilyFilter) &&
+      body.family !== "all"
+        ? (body.family as CoverageFamilyFilter)
+        : "geometry";
 
     for (const rawItem of body.items) {
       if (!rawItem || typeof rawItem !== "object") continue;
@@ -1779,11 +1873,11 @@ export class Federation {
         continue;
       }
       const action = item.action === "mirror" ? "mirror" : "compile";
-      const family: CoverageFamilyFilter = VALID_COVERAGE_FAMILIES.includes(
-        item.family as CoverageFamilyFilter,
-      )
-        ? (item.family as CoverageFamilyFilter)
-        : "geometry";
+      const family: CoverageFamilyFilter =
+        VALID_COVERAGE_FAMILIES.includes(item.family as CoverageFamilyFilter) &&
+        item.family !== "all"
+          ? (item.family as CoverageFamilyFilter)
+          : defaultFamily;
       if (action === "mirror") {
         const sourceId =
           typeof item.sourceId === "string" && item.sourceId.trim()

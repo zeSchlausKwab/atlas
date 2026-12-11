@@ -1,4 +1,5 @@
 import { DISK_RESERVE } from "./capacity";
+import type { ContinentId } from "./z5-land-mask";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, open, rename, rm, stat } from "node:fs/promises";
@@ -32,6 +33,8 @@ interface GeofabrikCatalogEntry {
   slug: string;
   /** Initial download.geofabrik.de entry URL. */
   entryUrl: string;
+  /** Approximate geographic `[west, south, east, north]` coverage bounds. */
+  bounds: [number, number, number, number];
 }
 
 export const GEOFABRIK_SOURCE_CATALOG: Record<
@@ -44,6 +47,7 @@ export const GEOFABRIK_SOURCE_CATALOG: Record<
     dir: "europe",
     slug: "europe",
     entryUrl: "https://download.geofabrik.de/europe-latest.osm.pbf",
+    bounds: [-32, 32, 60, 75],
   },
   "north-america": {
     kind: "north-america",
@@ -51,6 +55,7 @@ export const GEOFABRIK_SOURCE_CATALOG: Record<
     dir: "north-america",
     slug: "north-america",
     entryUrl: "https://download.geofabrik.de/north-america-latest.osm.pbf",
+    bounds: [-180, 7, -11, 84],
   },
   "south-america": {
     kind: "south-america",
@@ -58,6 +63,7 @@ export const GEOFABRIK_SOURCE_CATALOG: Record<
     dir: "south-america",
     slug: "south-america",
     entryUrl: "https://download.geofabrik.de/south-america-latest.osm.pbf",
+    bounds: [-92, -56, -34, 13],
   },
   "central-america": {
     kind: "central-america",
@@ -65,6 +71,7 @@ export const GEOFABRIK_SOURCE_CATALOG: Record<
     dir: "central-america",
     slug: "central-america",
     entryUrl: "https://download.geofabrik.de/central-america-latest.osm.pbf",
+    bounds: [-93, 7, -77, 19],
   },
   africa: {
     kind: "africa",
@@ -72,6 +79,7 @@ export const GEOFABRIK_SOURCE_CATALOG: Record<
     dir: "africa",
     slug: "africa",
     entryUrl: "https://download.geofabrik.de/africa-latest.osm.pbf",
+    bounds: [-26, -36, 58, 38],
   },
   asia: {
     kind: "asia",
@@ -79,6 +87,7 @@ export const GEOFABRIK_SOURCE_CATALOG: Record<
     dir: "asia",
     slug: "asia",
     entryUrl: "https://download.geofabrik.de/asia-latest.osm.pbf",
+    bounds: [25, -11, 180, 78],
   },
   "australia-oceania": {
     kind: "australia-oceania",
@@ -86,6 +95,7 @@ export const GEOFABRIK_SOURCE_CATALOG: Record<
     dir: "australia-oceania",
     slug: "australia-oceania",
     entryUrl: "https://download.geofabrik.de/australia-oceania-latest.osm.pbf",
+    bounds: [110, -48, 180, 22],
   },
   dach: {
     kind: "dach",
@@ -93,8 +103,70 @@ export const GEOFABRIK_SOURCE_CATALOG: Record<
     dir: "europe/dach",
     slug: "dach",
     entryUrl: "https://download.geofabrik.de/europe/dach-latest.osm.pbf",
+    bounds: [5.8, 45.8, 17.2, 55.1],
   },
 };
+
+const PLANET_BOUNDS: [number, number, number, number] = [-180, -85, 180, 85];
+
+const CONTINENT_CATALOG_KIND: Record<ContinentId, GeofabrikContinentKind> = {
+  europe: "europe",
+  "north-america": "north-america",
+  "south-america": "south-america",
+  africa: "africa",
+  asia: "asia",
+  oceania: "australia-oceania",
+};
+
+function boundsIntersect(
+  a: [number, number, number, number],
+  b: [number, number, number, number],
+): boolean {
+  return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+}
+
+/** Return geographic `[west, south, east, north]` coverage bounds for a cached PBF source kind. */
+export function sourceBoundsForKind(
+  kind: SourceKind,
+): [number, number, number, number] | undefined {
+  if (kind === "planet") return [...PLANET_BOUNDS];
+  if (kind === "regional") return undefined;
+  const entry = GEOFABRIK_SOURCE_CATALOG[kind];
+  return entry ? [...entry.bounds] : undefined;
+}
+
+/** Return true iff a cached PBF source of `kind` covers the given canonical `continent`. */
+export function sourceCoversContinent(
+  kind: SourceKind,
+  continent: ContinentId,
+  bounds?: [number, number, number, number],
+): boolean {
+  if (kind === "planet") return true;
+  switch (kind) {
+    case "europe":
+    case "dach":
+      return continent === "europe";
+    case "north-america":
+    case "central-america":
+      return continent === "north-america";
+    case "south-america":
+      return continent === "south-america";
+    case "africa":
+      return continent === "africa";
+    case "asia":
+      return continent === "asia";
+    case "australia-oceania":
+      return continent === "oceania";
+    case "regional": {
+      if (!bounds) return false;
+      const targetBounds =
+        GEOFABRIK_SOURCE_CATALOG[CONTINENT_CATALOG_KIND[continent]].bounds;
+      return boundsIntersect(bounds, targetBounds);
+    }
+    default:
+      return false;
+  }
+}
 export interface CachedSource {
   id: string;
   kind: SourceKind;
