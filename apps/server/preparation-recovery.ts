@@ -15,7 +15,7 @@ const delays = [60_000, 5 * 60_000, 15 * 60_000];
 /** Fail closed for deterministic data errors. A retry is recovery, never evidence of a bug fix. */
 export function retryableFailure(error: string) {
   if (
-    /disk|space|ENOSPC|quota|budget|limit|corrupt|malformed|checksum|hash mismatch|snapshot changed|invalid|missing|not found|permission|denied/i.test(
+    /disk|space|ENOSPC|quota|budget|limit|memory guard|protect live|corrupt|malformed|checksum|hash mismatch|snapshot changed|invalid|missing|not found|permission|denied/i.test(
       error,
     )
   )

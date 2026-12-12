@@ -25,6 +25,7 @@ import {
 import { familySelection } from "../../packages/provisioning/src/families";
 import { downloadPbf } from "../../packages/provisioning/src/download";
 import { stat } from "node:fs/promises";
+import { createBuildMemoryWatchdog } from "./memory-guard";
 import { readStorage } from "./storage";
 import { DISK_RESERVE } from "../../packages/provisioning/src/capacity";
 import {
@@ -162,7 +163,7 @@ process.on(
         lastStage = p.stage ?? "";
       }
     };
-    let diskError: Error | undefined,
+    let guardError: Error | undefined,
       checkingDisk = false;
     const checkDisk = async () => {
       if (checkingDisk || abort.signal.aborted) return;
@@ -176,13 +177,29 @@ process.on(
             `Preparation stopped to preserve ${DISK_RESERVE / 1024 ** 3} GiB free. Source files and reusable checkpoints are retained.`,
           );
       } catch (e) {
-        diskError = e instanceof Error ? e : new Error(String(e));
-        abort.abort(diskError);
+        guardError ??= e instanceof Error ? e : new Error(String(e));
+        abort.abort(guardError);
       } finally {
         checkingDisk = false;
       }
     };
     const diskTimer = setInterval(() => void checkDisk(), 1000);
+    // Guard heavy PBF/compiler builds from pushing a shared systemd cgroup past MemoryHigh
+    // and stalling the live HTTP server. Archive imports & small exports skip this guard.
+    const isCompilerBuild = Boolean(
+      data.cachedSource ||
+        data.sourcePlan ||
+        data.capabilityChange ||
+        data.amendment,
+    );
+    const memoryWatchdog = isCompilerBuild
+      ? createBuildMemoryWatchdog((err) => {
+          if (abort.signal.aborted) return;
+          guardError ??= err;
+          abort.abort(err);
+        })
+      : undefined;
+    memoryWatchdog?.start();
     try {
       if (data.workspace) {
         await initializeWorkspace(data.workspace, dirname(output));
@@ -612,15 +629,16 @@ process.on(
       ])
         await rm(path, { force: true }).catch(() => {});
       final = {
-        type: abort.signal.aborted && !diskError ? "cancelled" : "failed",
-        error: diskError
-          ? diskError.message
+        type: abort.signal.aborted && !guardError ? "cancelled" : "failed",
+        error: guardError
+          ? guardError.message
           : abort.signal.aborted
             ? "Preparation cancelled."
             : String(error),
       };
     } finally {
       clearInterval(diskTimer);
+      memoryWatchdog?.stop();
       await result?.close();
       await file?.close();
       await targetFile?.close();

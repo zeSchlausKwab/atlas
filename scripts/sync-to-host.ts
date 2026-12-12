@@ -386,12 +386,14 @@ async function uploadArchiveResumable(
 
   while (offset < map.bytes) {
     const end = Math.min(map.bytes, offset + chunkSize);
-    const slice = await file.slice(offset, end).arrayBuffer();
+    const chunkBytes = new Uint8Array(await file.slice(offset, end).arrayBuffer());
     let uploadedChunk = false;
     let lastErr: unknown;
 
-    for (let attempt = 1; attempt <= 5; attempt++) {
+    for (let attempt = 1; attempt <= 8; attempt++) {
       try {
+        // Allocate a fresh view copy per attempt so Bun fetch never throws "Body already used" on retry.
+        const attemptBody = chunkBytes.slice();
         const putRes = await adminFetch(
           targetOrigin,
           token,
@@ -399,7 +401,7 @@ async function uploadArchiveResumable(
           {
             method: "PUT",
             headers: { "Content-Type": "application/octet-stream" },
-            body: slice,
+            body: attemptBody,
             signal: AbortSignal.timeout(120_000),
           },
         );
@@ -425,15 +427,15 @@ async function uploadArchiveResumable(
       } catch (err) {
         lastErr = err;
         console.warn(
-          `  Chunk retry ${attempt}/5 at offset ${offset}: ${err instanceof Error ? err.message : String(err)}`,
+          `  Chunk retry ${attempt}/8 at offset ${offset}: ${err instanceof Error ? err.message : String(err)}`,
         );
-        await Bun.sleep(1500 * attempt);
+        await Bun.sleep(Math.min(15_000, 1500 * attempt));
         try {
           const check = await adminFetch(
             targetOrigin,
             token,
             `/admin/imports/${session.id}`,
-            { signal: AbortSignal.timeout(10_000) },
+            { signal: AbortSignal.timeout(15_000) },
           );
           if (check.ok) {
             const cur = (await check.json()) as IncompleteUpload;
